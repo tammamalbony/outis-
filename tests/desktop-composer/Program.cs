@@ -54,6 +54,16 @@ internal static class Program
         var pending = DesktopChat.ParseTurns([("user", ""), ("text", "Test prompt"), ("end", ""), ("assistant", "")]);
         Require(pending.Response is null, "A pending response cannot match the test reply.");
         Console.WriteLine("PASS Transcript parsing: respects message boundaries and excludes surrounding controls.");
+        const string expectedTitle = "AgentSync test 123";
+        Require(DesktopChat.HasExactSearchTitle("Preview and shortcut", expectedTitle, expectedTitle),
+            "A nested exact title should match even when Windows adds a preview to the row.");
+        Require(!DesktopChat.HasExactSearchTitle(expectedTitle + "4", expectedTitle + "4", expectedTitle),
+            "A title prefix must never match a different chat.");
+        Require(DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(110, 80, 400, 55)),
+            "An option below the search field should be in the result area.");
+        Require(!DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(1, 80, 80, 55)),
+            "A chat in the sidebar must not be treated as a search result.");
+        Console.WriteLine("PASS Search result matching: nested exact titles, prefix rejection, and result area.");
         CheckAutoRun().GetAwaiter().GetResult();
 
         const string placeholder = "Work with Codex\r\n\u200B";

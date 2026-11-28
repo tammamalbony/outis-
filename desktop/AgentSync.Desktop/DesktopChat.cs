@@ -224,16 +224,21 @@ internal static partial class DesktopChat
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
         // Limit discovery to the search field's local result container, not the window's chat sidebar.
         var containers = new List<AutomationElement>();
-        for (var depth = 0; depth < 5 && scope is not null && !scope.Equals(window); depth++)
+        for (var depth = 0; depth < 8 && scope is not null && !scope.Equals(window); depth++)
         {
+            if (scope.Current.ControlType == ControlType.Document) break;
             containers.Add(scope);
-            if (scope.Current.ControlType is var type && (type == ControlType.Window || type == ControlType.Document))
-                break;
+            if (scope.Current.ControlType == ControlType.Window) break;
             scope = TreeWalker.ControlViewWalker.GetParent(scope);
         }
+        var searchBounds = field.Current.BoundingRectangle;
+        var scanned = 0;
         Thread.Sleep(450);
         for (var attempt = 0; attempt < 15; attempt++)
         {
@@ -244,12 +249,14 @@ internal static partial class DesktopChat
                     new PropertyCondition(AutomationElement.IsEnabledProperty, true)));
                 foreach (AutomationElement row in rows)
                 {
-                    var type = row.Current.ControlType;
-                    if (type == ControlType.Button && !IsSearchResultButton(row, container)) continue;
-                    if (!row.Current.Name.Equals(query, StringComparison.Ordinal) &&
-                        row.FindFirst(TreeScope.Children, new AndCondition(
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
-                            new PropertyCondition(AutomationElement.NameProperty, query))) is null) continue;
+                    var rowState = row.Current;
+                    if (!IsInsideSearchResults(searchBounds, rowState.BoundingRectangle)) continue;
+                    if (!IsSearchResultRow(row, container)) continue;
+                    scanned++;
+                    var title = row.FindFirst(TreeScope.Descendants, new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                        new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+                    if (!HasExactSearchTitle(rowState.Name, title?.Current.Name, query)) continue;
                     if (results.Any(result => IsWithin(row, result) || IsWithin(result, row))) continue;
                     results.Add(row);
                 }
@@ -266,7 +273,9 @@ internal static partial class DesktopChat
                         new PropertyCondition(AutomationElement.NameProperty, "No results found"),
                         new PropertyCondition(AutomationElement.NameProperty, "No conversations found")))) is not null))
                 return "Search confirmed no results for the exact title.";
-            return "No exact title match was found in the visible search results.";
+            return scanned > 0
+                ? "Search returned rows, but none exposed the exact title."
+                : "No selectable chat rows were exposed by Windows search.";
         }
         if (verifyAbsence) return "The test title still appears in search. Check whether the chat was deleted.";
 
@@ -300,16 +309,51 @@ internal static partial class DesktopChat
         return null;
     }
 
-    private static bool IsSearchResultButton(AutomationElement row, AutomationElement container)
+    internal static bool HasExactSearchTitle(string? rowName, string? title, string expected) =>
+        string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
+        string.Equals(title?.Trim(), expected, StringComparison.Ordinal);
+
+    internal static bool IsInsideSearchResults(System.Windows.Rect search, System.Windows.Rect row)
     {
+        if (search.IsEmpty || row.IsEmpty) return false;
+        var center = row.Left + row.Width / 2;
+        return row.Top >= search.Bottom - 2 && center >= search.Left && center <= search.Right;
+    }
+
+    private static bool IsSearchResultRow(AutomationElement row, AutomationElement container)
+    {
+        var state = row.Current;
+        var type = state.ControlType;
+        if (type == ControlType.ListItem || type == ControlType.DataItem || type == ControlType.MenuItem)
+            return true;
+        if (state.LocalizedControlType.Equals("option", StringComparison.OrdinalIgnoreCase) ||
+            row.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _))
+            return true;
+        if (type == ControlType.Group || type == ControlType.Custom)
+        {
+            if (row.TryGetCurrentPattern(InvokePattern.Pattern, out _)) return true;
+            var shortcut = row.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+            // A rendered command can be a generic container with a keyboard
+            // accelerator rather than an accessibility Invoke action.
+            var key = state.AcceleratorKey;
+            if (!string.IsNullOrEmpty(key) && key.StartsWith("Alt+", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (shortcut is null) return false;
+            return row.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))
+                .Cast<AutomationElement>().Any(element => System.Text.RegularExpressions.Regex.IsMatch(
+                    element.Current.Name, @"^Alt\+\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+        }
         for (var parent = TreeWalker.ControlViewWalker.GetParent(row); parent is not null;
              parent = TreeWalker.ControlViewWalker.GetParent(parent))
         {
-            if (parent.Current.ControlType is var type && (type == ControlType.List || type == ControlType.ListItem ||
-                type == ControlType.DataItem)) return true;
+            var parentType = parent.Current.ControlType;
+            if (parentType == ControlType.List || parentType == ControlType.ListItem ||
+                parentType == ControlType.DataItem) return true;
             if (parent.Equals(container)) break;
         }
-        return false;
+        return row.TryGetCurrentPattern(InvokePattern.Pattern, out _);
     }
 
     private static bool IsWithin(AutomationElement element, AutomationElement ancestor)
