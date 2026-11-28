@@ -8,6 +8,8 @@ internal sealed class DesktopChatLifecycle
     private string? requestedCleanup;
     private HashSet<string>? sidebarBeforeDelete;
     private bool sidebarRemovalObserved;
+    private bool deleteNoticeObserved;
+    private string sidebarDetail = "Sidebar comparison was unavailable.";
 
     internal string Title => $"AgentSync test {marker}";
     internal string Reply => $"AGENTSYNC-{marker}";
@@ -159,7 +161,10 @@ internal sealed class DesktopChatLifecycle
             if (ArchiveWasRequested && DesktopChat.CheckArchiveNotice(Title))
                 return (true, "Archive confirmed by ChatGPT. Delete was unavailable.");
             if (!ArchiveWasRequested && CanConfirmDeletion().Ready)
+            {
+                if (DeleteDialogConfirmed && DesktopChat.CheckDeleteNotice()) deleteNoticeObserved = true;
                 return (true, result + " The test chat closed. Checking search next.");
+            }
             Thread.Sleep(150);
         }
         return ArchiveWasRequested
@@ -183,22 +188,43 @@ internal sealed class DesktopChatLifecycle
     {
         if (ArchiveWasRequested)
             return (true, "Archive confirmed in Step 11. A deletion search does not apply.");
-        if (requestedCleanup?.Contains("Confirmed the new Delete chat dialog.", StringComparison.Ordinal) == true &&
-            sidebarBeforeDelete?.Contains(Title) == true && CanConfirmDeletion().Ready)
+        if (DeleteDialogConfirmed && CanConfirmDeletion().Ready)
         {
-            var after = DesktopChat.ReadCodexSidebarChats();
-            if (after is not null && !after.Contains(Title) && after.Overlaps(sidebarBeforeDelete))
-                sidebarRemovalObserved = true;
+            if (DesktopChat.CheckDeleteNotice()) deleteNoticeObserved = true;
+            if (sidebarBeforeDelete?.Contains(Title) != true)
+                sidebarDetail = "The test title was not visible in the Codex sidebar before deletion.";
+            else if (!sidebarRemovalObserved)
+            {
+                var consecutive = 0;
+                for (var attempt = 0; attempt < 8; attempt++)
+                {
+                    var after = DesktopChat.ReadCodexSidebarChats();
+                    var removed = after is not null && !after.Contains(Title) && after.Overlaps(sidebarBeforeDelete);
+                    consecutive = removed ? consecutive + 1 : 0;
+                    if (consecutive == 2) { sidebarRemovalObserved = true; break; }
+                    Thread.Sleep(150);
+                }
+                sidebarDetail = sidebarRemovalObserved ? "The test title disappeared while other sidebar chats remained." :
+                    "The sidebar did not provide a stable before-and-after comparison.";
+            }
         }
 
         var result = DesktopChat.Search(Title, verifyAbsence: true);
         if (result.StartsWith("Search confirmed no results for the exact title.", StringComparison.Ordinal))
             return (true, result);
-        if (sidebarRemovalObserved && result.Contains("Chat search reported an error", StringComparison.Ordinal))
-            return (true, "ChatGPT search was unavailable. Removal verified independently: the Delete dialog was confirmed, " +
-                "the test chat closed, and its exact title disappeared from the Codex sidebar while other chats remained.");
+        if (result.Contains("Chat search reported an error", StringComparison.Ordinal))
+        {
+            if (deleteNoticeObserved)
+                return (true, "ChatGPT search was unavailable. ChatGPT reported that the verified test chat was deleted.");
+            if (sidebarRemovalObserved)
+                return (true, $"ChatGPT search was unavailable. The Delete dialog was confirmed and the test chat closed. {sidebarDetail}");
+            return (false, $"{result} {sidebarDetail} A deletion notification was not observed.");
+        }
         return (false, result);
     }
+
+    private bool DeleteDialogConfirmed =>
+        requestedCleanup?.Contains("Confirmed the new Delete chat dialog.", StringComparison.Ordinal) == true;
 
     internal static string Normalize(string text) =>
         string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
