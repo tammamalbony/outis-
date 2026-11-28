@@ -1,6 +1,7 @@
 import {browser} from 'wxt/browser';
 import type {Agent} from './core';
 import type {ChatSnapshot} from './agent-bridge';
+import {parseRequirements} from './parser';
 
 const api='http://127.0.0.1:8765';
 export const localMcpTokenKey='agentsync.localMcp.token.v1';
@@ -24,6 +25,59 @@ export function sendLocalMcpHeartbeat(): Promise<void> {
     if (!response.ok) throw new Error('AgentSync heartbeat returned HTTP ' + response.status);
   })().finally(() => { heartbeatRequest = undefined; });
   return heartbeatRequest;
+}
+
+export async function uploadDesktopWorkflow(files: File[]) {
+  if (!files.length) throw new Error('Choose one or more Markdown task files.');
+  const stored = await browser.storage.local.get(localMcpTokenKey);
+  const token = stored[localMcpTokenKey];
+  if (typeof token !== 'string' || !token) {
+    throw new Error('Pair this Chrome profile under Local MCP bridge before uploading.');
+  }
+
+  const uploaded = await Promise.all(files.map(async file => ({
+    name: file.name, content: await file.text(),
+  })));
+  const parsed = uploaded.map(file => {
+    try {
+      return parseRequirements(file.content);
+    } catch (error) {
+      throw new Error(file.name + ': ' + (error instanceof Error ? error.message : String(error)));
+    }
+  });
+  const {repository, baseBranch} = parsed[0].config;
+  if (parsed.some(({config}) => config.repository !== repository || config.baseBranch !== baseBranch)) {
+    throw new Error('All files in a batch must target the same repository and base branch.');
+  }
+
+  const tasks = parsed.flatMap(({features}, fileIndex) => features.map((feature, taskIndex) => ({
+    id: `file-${fileIndex + 1}-task-${taskIndex + 1}`,
+    prompt: feature.markdown,
+  })));
+  const encoded = new TextEncoder().encode(JSON.stringify(uploaded));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded));
+  const batchId = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  const desktopChats = Object.fromEntries(Array.from({length: 6}, (_, agent) => [
+    `A${agent}`, `AgentSync ${repository.slice(0, 120)} ${batchId.slice(0, 16)} A${agent}`,
+  ]));
+  const body = JSON.stringify({
+    batch_id: batchId, files: uploaded, tasks, desktop_chats: desktopChats,
+  });
+  if (new TextEncoder().encode(body).length > 300 * 1024) {
+    throw new Error('The batch exceeds the server upload limit of 300 KiB. Split it into smaller batches.');
+  }
+  const response = await fetch(api + '/api/extension/workflow/batches', {
+    method: 'POST',
+    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+    body,
+    signal: AbortSignal.timeout(15000),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || `Upload failed (HTTP ${response.status}).`);
+  if (result.accepted !== true || result.batch_id !== batchId || result.task_count !== tasks.length) {
+    throw new Error('The server did not confirm this batch. Retry with the same files and order.');
+  }
+  return {taskCount: tasks.length, desktopChats};
 }
 
 export async function storeCompletedChatReply(agent:Agent,snapshot:ChatSnapshot):Promise<{itemId:number;duplicate:boolean}|undefined>{

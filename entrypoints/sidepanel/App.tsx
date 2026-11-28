@@ -1,3 +1,4 @@
+import {uploadDesktopWorkflow} from '../../src/local-mcp-client';
 import { useCallback,useEffect,useState } from 'react';
 import { liveQuery } from 'dexie';
 import { db,importBatch,registerChat,replaceChat,queuePrompt,confirmOrder,markStopped,pauseBatch,pauseAllBatches,cancelOrder,getPendingPrompt,getResumeBrief,authorizeChatSetupRetry } from '../../src/database';
@@ -30,7 +31,7 @@ function saveErrorLog(message:string):ErrorLogEntry[]{const next=[{createdAt:new
 type Snapshot={batches:Batch[];teams:Team[];agents:Agent[];events:Event[];orders:Order[];history:HistoryEntry[];bridgeObservations:AgentBridgeObservation[]};
 const empty:Snapshot={batches:[],teams:[],agents:[],events:[],orders:[],history:[],bridgeObservations:[]};
 export default function App(){
- const [data,setData]=useState(empty),[selected,setSelected]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false),[selectedTaskFile,setSelectedTaskFile]=useState<File|null>(null),[urls,setUrls]=useState<Record<string,string>>({}),[replacementUrls,setReplacementUrls]=useState<Record<string,string>>({}),[custom,setCustom]=useState<Record<string,string>>({}),[activeTab,setActiveTab]=useState<'guide'|'workspace'|'github'|'chatgpt'|'status'|'bridge'|'history'|'permissions'|'timing'|'settings'>('guide'),[errorLogs,setErrorLogs]=useState<ErrorLogEntry[]>(readErrorLogs),[theme,setTheme]=useState<'dark'|'light'>(()=>window.localStorage.getItem(themeKey)==='light'?'light':'dark');
+ const [data,setData]=useState(empty),[selected,setSelected]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false),[selectedTaskFiles,setSelectedTaskFiles]=useState<File[]>([]),[urls,setUrls]=useState<Record<string,string>>({}),[replacementUrls,setReplacementUrls]=useState<Record<string,string>>({}),[custom,setCustom]=useState<Record<string,string>>({}),[activeTab,setActiveTab]=useState<'guide'|'workspace'|'github'|'chatgpt'|'status'|'bridge'|'history'|'permissions'|'timing'|'settings'>('guide'),[errorLogs,setErrorLogs]=useState<ErrorLogEntry[]>(readErrorLogs),[theme,setTheme]=useState<'dark'|'light'>(()=>window.localStorage.getItem(themeKey)==='light'?'light':'dark');
  useEffect(()=>{const s=liveQuery(()=>db.transaction('r',[db.batches,db.teams,db.agents,db.events,db.orders,db.history,db.bridgeObservations],async()=>({batches:await db.batches.toArray(),teams:await db.teams.toArray(),agents:await db.agents.toArray(),events:await db.events.toArray(),orders:await db.orders.toArray(),history:await db.history.toArray(),bridgeObservations:await db.bridgeObservations.toArray()}))).subscribe({next:setData,error:e=>{const message=e instanceof Error?e.message:String(e);setError(message);setErrorLogs(saveErrorLog(`Local data store: ${message}`));}});return()=>s.unsubscribe();},[]);
  const team=data.teams.find(t=>t.id===selected)??data.teams[0], batch=data.batches.find(b=>b.id===team?.batchId);
  const completion=batchCompletion(data.teams,team?.batchId??'');
@@ -48,7 +49,34 @@ export default function App(){
  <section className="panel"><h2>Execution controls</h2><p>Pause existing batches to stop new local prompt handoffs. This cannot stop generation already running in ChatGPT, revoke copied prompts, or block manually opened chats.</p><div className="buttons"><button disabled={busy||!data.batches.length} onClick={()=>{if(window.confirm('Pause every existing batch? Inspect already running chats manually.'))void run(()=>pauseAllBatches('EMERGENCY'),'Existing batches paused.');}}>Emergency pause</button><button disabled={busy||!data.batches.length} onClick={()=>{if(window.confirm('Report a ChatGPT usage limit and pause every existing batch? Resume only when permitted.'))void run(()=>pauseAllBatches('USAGE_LIMIT'),'Usage limit recorded; existing batches paused.');}}>Report usage limit</button></div></section>
  <div id="workflow-monitor"><ChatMonitor agents={data.agents} teams={data.teams} orders={data.orders} observations={data.bridgeObservations} onOpenChat={url=>void run(()=>chatAdapter.openExisting(url))}/></div>
  <A0BridgePanel teams={data.teams} agents={data.agents}/>
- <section id="workflow-import"><label className="import">Choose task file (.md)<input type="file" accept=".md,.markdown,text/markdown,text/plain" disabled={busy} onChange={e=>{const f=e.target.files?.[0];e.target.value='';setSelectedTaskFile(f??null);}}/></label>{selectedTaskFile&&<><p className="setting-status">Selected: {selectedTaskFile.name}</p><button type="button" disabled={busy} onClick={()=>{const access=chatAdapter.ensureChatAccess();void run(async()=>{if(!await access)throw new Error('ChatGPT access was not granted. Your file was not imported.');const f=selectedTaskFile;if(!f)throw new Error('Choose a Markdown task file first.');const batchId=await importBatch(f.name,await f.text());setSelectedTaskFile(null);const first=await db.teams.where('batchId').equals(batchId).first();if(first)setSelected(first.id);await chatAdapter.startA0PlanningBatch(batchId);},'A0 finished planning. Review its reply, discuss any blockers with A0, then paste the plan here.');}}>Import &amp; start A0</button></>}</section>
+ <section id="workflow-import">
+  <label className="import">Choose task files (.md)
+   <input type="file" multiple accept=".md,.markdown,text/markdown,text/plain" disabled={busy} onChange={event=>{
+     setSelectedTaskFiles(Array.from(event.currentTarget.files ?? []));
+     event.currentTarget.value='';
+   }}/>
+  </label>
+  {selectedTaskFiles.length>0&&<>
+   <ol className="setting-status">{selectedTaskFiles.map((file,index)=><li key={index}>{file.name}</li>)}</ol>
+   <button type="button" disabled={busy} onClick={()=>void run(async()=>{
+     const result=await uploadDesktopWorkflow(selectedTaskFiles);
+     setSelectedTaskFiles([]);
+     setNotice(`Server accepted ${result.taskCount} task(s). A0 is queued for AgentSync Desktop as “${result.desktopChats.A0}”.`);
+   })}>Upload batch for Desktop</button>
+   {selectedTaskFiles.length===1&&<button type="button" disabled={busy} onClick={()=>{
+     const access=chatAdapter.ensureChatAccess();
+     void run(async()=>{
+       if(!await access)throw new Error('ChatGPT access was not granted. The file was not imported.');
+       const file=selectedTaskFiles[0];
+       const batchId=await importBatch(file.name,await file.text());
+       setSelectedTaskFiles([]);
+       const first=await db.teams.where('batchId').equals(batchId).first();
+       if(first)setSelected(first.id);
+       await chatAdapter.startA0PlanningBatch(batchId);
+     },'A0 finished planning. Review its reply, discuss any blockers with A0, then paste the plan here.');
+   }}>Import and start A0 in Chrome</button>}
+  </>}
+ </section>
  {error&&<p role="alert" className="error">{error}</p>}{notice&&<p role="status" className="notice">{notice}</p>}
  {!team?<section className="panel"><h2>No feature teams yet</h2><p>Import the example tasks.md to create one supervisor and five developer records per feature.</p></section>:<>
  <section className="panel"><label>Feature team<select value={team.id} onChange={e=>setSelected(e.target.value)}>{data.teams.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}</select></label><h2>{team.title}</h2><p>{team.repository} · {team.baseBranch}</p><p className="mono">{team.branch}</p><p>Reserved teams: {activeCount}/{batch?.config.maxConcurrentTeams??0}</p><p>Locally finalized: {completion.completed}/{completion.total}{completion.done?' · Batch complete locally':''}</p><p>GitHub: {team.pullRequestNumber?'PR #'+team.pullRequestNumber:'not bound'} · {team.reasoningEffort} effort requested</p><button disabled={busy||!batch} onClick={()=>{if(!batch?.paused||window.confirm('Confirm the reason for the pause is resolved and manual submissions are permitted.'))void run(()=>pauseBatch(team.batchId,!batch?.paused));}}>{batch?.paused?'Resume batch':'Pause batch'}</button>{batch?.paused&&<p className="error">Batch paused ({batch.pauseReason??'MANUAL'}): no new orders or prompt copying. Record any prompt already sent.</p>}</section>

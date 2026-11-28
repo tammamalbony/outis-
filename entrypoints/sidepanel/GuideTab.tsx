@@ -1,7 +1,7 @@
 type Props={onOpenWorkspace:()=>void;onOpenGitHub:()=>void};
 
 const steps=[
-  {title:'Import a task file',body:'In Workspace, choose a Markdown task file and select Import & start A0. AgentSync creates or resumes the batch and opens its planning chat.'},
+  {title:'Import a task file',body:'In Workspace, choose Markdown task files and select Upload batch for Desktop to queue A0 for the Windows app. Select one file and choose Import and start A0 in Chrome to run the browser workflow shown below.'},
   {title:'Work through the plan with A0',body:'Read A0’s plan in ChatGPT. Discuss unclear work or blockers there. Return to AgentSync when the plan is ready for your approval.'},
   {title:'Approve and start the cycle',body:'Review the plan in Team lifecycle and explicitly continue from A0’s plan. AgentSync dispatches only assignments whose dependencies are ready.'},
   {title:'Let the workers finish',body:'A1–A5 complete their assigned work in ChatGPT. AgentSync waits until every assigned worker in the cycle is idle, saves their replies, and sends one combined handoff to A0.'},
