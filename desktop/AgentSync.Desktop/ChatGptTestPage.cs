@@ -158,6 +158,17 @@ public partial class MainWindow
         Add(draftActions, "\uE70F", "Post draft", () => DesktopChat.TestDraft(prompt, false).Detail);
         Add(draftActions, "\uE74D", "Clear draft", () => DesktopChat.TestDraft(prompt, true).Detail);
         Add(draftActions, "\uE724", "Send test", () => DesktopChat.SendTestDraft(prompt).Detail);
+        var composerReadback = Input("", "Composer readback");
+        composerReadback.IsReadOnly = true;
+        var readComposer = Action("Read composer", async () => await RunChatTestAction(panel, results, async () =>
+        {
+            var read = await Task.Run(DesktopChat.ReadCurrentComposer);
+            composerReadback.Text = read.Supported ? read.Detail : "";
+            return !read.Supported ? read.Detail : read.Detail.Length == 0 ? "Composer is empty." : "Composer text read.";
+        }));
+        readComposer.Content = ChatTestCaption("\uE8A5", "Read composer", 13);
+        System.Windows.Automation.AutomationProperties.SetName(readComposer, "Read composer");
+        draftActions.Children.Add(readComposer);
         async Task CopyConversationText(bool response)
         {
             if (chatTestBusy || openingChat) return;
@@ -194,6 +205,8 @@ public partial class MainWindow
         panel.Children.Add(ChatTestCaption("\uE8A5", "Test composer"));
         panel.Children.Add(promptInput);
         panel.Children.Add(draftActions);
+        panel.Children.Add(Text("Composer readback", 12, Muted));
+        panel.Children.Add(composerReadback);
         panel.Children.Add(results);
         return panel;
     }

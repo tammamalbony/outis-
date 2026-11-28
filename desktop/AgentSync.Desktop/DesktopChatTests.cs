@@ -48,7 +48,7 @@ internal static partial class DesktopChat
             matchName)).Cast<AutomationElement>().ToArray();
     }
 
-    private static IReadOnlyList<AutomationElement> FindComposerControls(AutomationElement window)
+    internal static IReadOnlyList<AutomationElement> FindComposerControls(AutomationElement window)
     {
         var edits = window.FindAll(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
@@ -245,7 +245,7 @@ internal static partial class DesktopChat
             return (true, $"{label} action requested. Check ChatGPT for the result.");
         });
 
-    private static string? ReadComposer(AutomationElement control)
+    internal static string? ReadComposer(AutomationElement control)
     {
         if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
             return ((ValuePattern)value).Current.Value;
@@ -254,54 +254,61 @@ internal static partial class DesktopChat
         return null;
     }
 
+    internal static (bool Supported, string Detail) ReadCurrentComposer() =>
+        UseTestControl("Composer", (control, _) => ReadComposer(control) is { } text
+            ? (true, text) : (false, "Windows did not expose readable composer text."));
+
     internal static (bool Supported, string Detail) TestDraft(string prompt, bool clear) =>
-        UseTestControl("Composer", (control, window) =>
+        UseTestControl("Composer", (control, window) => ChangeTestDraft(control, window, prompt, clear));
+
+    internal static (bool Supported, string Detail) ChangeTestDraft(
+        AutomationElement control, AutomationElement window, string prompt, bool clear)
+    {
+        var expected = clear ? prompt : "";
+        var replacement = clear ? "" : prompt;
+        var result = clear ? "Test draft cleared and verified." : "Test draft entered and verified.";
+        if (!control.Current.IsEnabled || ReadComposer(control) is null)
+            return (false, "Windows did not expose readable composer text.");
+        if (ReadComposer(control) != expected)
+            return (false, clear ? "Only this test's exact draft can be cleared." : "The composer must be empty.");
+
+        if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
+            !((ValuePattern)pattern).Current.IsReadOnly)
         {
-            var expected = clear ? prompt : "";
-            var replacement = clear ? "" : prompt;
-            var result = clear ? "Test draft cleared and verified." : "Test draft entered and verified.";
-            if (!control.Current.IsEnabled || ReadComposer(control) is null)
-                return (false, "Windows did not expose readable composer text.");
+            try { ((ValuePattern)pattern).SetValue(replacement); }
+            catch (InvalidOperationException) { }
+            if (WaitForComposer(control, replacement)) return (true, result);
             if (ReadComposer(control) != expected)
-                return (false, clear ? "Only this test's exact draft can be cleared." : "The composer must be empty.");
+                return (false, "The composer changed unexpectedly. Check it before retrying.");
+        }
 
-            if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
-                !((ValuePattern)pattern).Current.IsReadOnly)
-            {
-                try { ((ValuePattern)pattern).SetValue(replacement); }
-                catch (InvalidOperationException) { }
-                if (WaitForComposer(control, replacement)) return (true, result);
-                if (ReadComposer(control) != expected)
-                    return (false, "The composer changed unexpectedly. Check it before retrying.");
-            }
-
-            var handle = new IntPtr(window.Current.NativeWindowHandle);
-            SetForegroundWindow(handle);
-            control.SetFocus();
-            Thread.Sleep(100);
-            var focused = AutomationElement.FocusedElement;
-            if (GetForegroundWindow() != handle || focused is null ||
-                (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposer(control) != expected)
-                return (false, "Could not verify focus and draft text. Bring ChatGPT forward and retry.");
-            if (clear)
-            {
-                KeyEvent(0x11, 0, 0, UIntPtr.Zero);
-                KeyEvent(0x41, 0, 0, UIntPtr.Zero);
-                KeyEvent(0x41, 0, 2, UIntPtr.Zero);
-                KeyEvent(0x11, 0, 2, UIntPtr.Zero);
-                KeyEvent(0x08, 0, 0, UIntPtr.Zero);
-                KeyEvent(0x08, 0, 2, UIntPtr.Zero);
-            }
-            else
-            {
-                var input = prompt.SelectMany(character => new[]
-                    { new KeyboardInput(character, 4), new KeyboardInput(character, 6) }).ToArray();
-                if (SendInput((uint)input.Length, input, Marshal.SizeOf<KeyboardInput>()) != input.Length)
-                    return (false, "Windows did not deliver the entire draft. Inspect the composer.");
-            }
-            return WaitForComposer(control, replacement) ? (true, result) :
-                (false, "Could not verify the new draft text. Check the composer.");
-        });
+        var handle = new IntPtr(window.Current.NativeWindowHandle);
+        SetForegroundWindow(handle);
+        control.SetFocus();
+        Thread.Sleep(100);
+        var focused = AutomationElement.FocusedElement;
+        if (GetForegroundWindow() != handle || focused is null ||
+            (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposer(control) != expected)
+            return (false, "Could not verify focus and draft text. Bring ChatGPT forward and retry.");
+        if (clear)
+        {
+            KeyEvent(0x11, 0, 0, UIntPtr.Zero);
+            KeyEvent(0x41, 0, 0, UIntPtr.Zero);
+            KeyEvent(0x41, 0, 2, UIntPtr.Zero);
+            KeyEvent(0x11, 0, 2, UIntPtr.Zero);
+            KeyEvent(0x08, 0, 0, UIntPtr.Zero);
+            KeyEvent(0x08, 0, 2, UIntPtr.Zero);
+        }
+        else
+        {
+            var input = prompt.SelectMany(character => new[]
+                { new KeyboardInput(character, 4), new KeyboardInput(character, 6) }).ToArray();
+            if (SendInput((uint)input.Length, input, Marshal.SizeOf<KeyboardInput>()) != input.Length)
+                return (false, "Windows did not deliver the entire draft. Inspect the composer.");
+        }
+        return WaitForComposer(control, replacement) ? (true, result) :
+            (false, "Could not verify the new draft text. Check the composer.");
+    }
 
     private static bool WaitForComposer(AutomationElement control, string expected)
     {
@@ -314,17 +321,34 @@ internal static partial class DesktopChat
     }
 
     internal static (bool Supported, string Detail) SendTestDraft(string prompt) =>
-        UseTestControl("Send arrow", (button, window) =>
+        UseTestControl("Composer", (control, window) => SubmitTestDraft(control, window, prompt));
+
+    internal static (bool Supported, string Detail) SubmitTestDraft(
+        AutomationElement composer, AutomationElement window, string prompt)
+    {
+        if (ReadComposer(composer) != prompt)
+            return (false, "The composer does not contain this run's exact test draft.");
+
+        var available = FindTestControls(window, "Send arrow").Where(button => button.Current.IsEnabled).ToArray();
+        var container = TreeWalker.ControlViewWalker.GetParent(composer);
+        for (var depth = 0; depth < 4 && container is not null && !container.Equals(window); depth++)
         {
-            var fields = FindTestControls(window, "Composer");
-            if (fields.Count != 1 ||
-                ReadComposer(fields[0]) != prompt)
-                return (false, "The composer does not contain this run's exact test draft.");
-            if (!button.Current.IsEnabled || !button.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
-                return (false, "An enabled Send action could not be verified.");
-            ((InvokePattern)action).Invoke();
-            return (true, "Send requested. Confirm the message and reply in ChatGPT.");
-        });
+            var nearby = available.Where(button => IsWithin(button, container)).ToArray();
+            if (nearby.Length > 1) break;
+            if (nearby.Length == 1)
+            {
+                if (ReadComposer(composer) != prompt)
+                    return (false, "The composer changed before Send. Review the draft and try again.");
+                if (!SelectWorkspaceControl(nearby[0], new IntPtr(window.Current.NativeWindowHandle)))
+                    return (false, "The enabled Send button could not be activated.");
+                return WaitForComposer(composer, "")
+                    ? (true, "Send activated and composer cleared. Verify the submitted message in ChatGPT.")
+                    : (false, "Send was activated, but an empty composer could not be verified. Check the chat before retrying.");
+            }
+            container = TreeWalker.ControlViewWalker.GetParent(container);
+        }
+        return (false, "No unique enabled Send button was found near the composer.");
+    }
 
     internal static (bool Supported, string Detail) TestEffort(int index) =>
         UseTestControl("Effort", (control, _) =>
