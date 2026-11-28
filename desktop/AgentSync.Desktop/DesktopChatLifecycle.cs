@@ -6,6 +6,8 @@ internal sealed class DesktopChatLifecycle
     private bool sendAttempted;
     private bool searchConfirmed;
     private string? requestedCleanup;
+    private HashSet<string>? sidebarBeforeDelete;
+    private bool sidebarRemovalObserved;
 
     internal string Title => $"AgentSync test {marker}";
     internal string Reply => $"AGENTSYNC-{marker}";
@@ -39,7 +41,7 @@ internal sealed class DesktopChatLifecycle
         10 => ("Check whether the verified test chat is still open.",
             "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Verify cleanup in ChatGPT or pause for operator confirmation."),
         11 => ("Search for the exact temporary chat title again.",
-            "Require an explicit no-results status from Windows.", "Mark cleanup complete only when search confirms absence."),
+            "Require no exact search match. If search fails, check the confirmed Delete dialog and the Codex sidebar.", "Report which evidence verified removal."),
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
     };
 
@@ -142,6 +144,7 @@ internal sealed class DesktopChatLifecycle
         var chat = DesktopChat.ReadCurrentConversation();
         if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
             return "Reopen the verified test chat from Step 9 before cleanup.";
+        sidebarBeforeDelete = DesktopChat.ReadCodexSidebarChats();
         var result = DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true, confirmTestDeletion: autoConfirm);
         if (result.Contains(" requested for “", StringComparison.Ordinal)) requestedCleanup = result;
         return result;
@@ -180,8 +183,21 @@ internal sealed class DesktopChatLifecycle
     {
         if (ArchiveWasRequested)
             return (true, "Archive confirmed in Step 11. A deletion search does not apply.");
+        if (requestedCleanup?.Contains("Confirmed the new Delete chat dialog.", StringComparison.Ordinal) == true &&
+            sidebarBeforeDelete?.Contains(Title) == true && CanConfirmDeletion().Ready)
+        {
+            var after = DesktopChat.ReadCodexSidebarChats();
+            if (after is not null && !after.Contains(Title) && after.Overlaps(sidebarBeforeDelete))
+                sidebarRemovalObserved = true;
+        }
+
         var result = DesktopChat.Search(Title, verifyAbsence: true);
-        return (result.StartsWith("Search confirmed no results for the exact title.", StringComparison.Ordinal), result);
+        if (result.StartsWith("Search confirmed no results for the exact title.", StringComparison.Ordinal))
+            return (true, result);
+        if (sidebarRemovalObserved && result.Contains("Chat search reported an error", StringComparison.Ordinal))
+            return (true, "ChatGPT search was unavailable. Removal verified independently: the Delete dialog was confirmed, " +
+                "the test chat closed, and its exact title disappeared from the Codex sidebar while other chats remained.");
+        return (false, result);
     }
 
     internal static string Normalize(string text) =>

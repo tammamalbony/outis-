@@ -179,6 +179,41 @@ internal static partial class DesktopChat
         }
     }
 
+    internal static HashSet<string>? ReadCodexSidebarChats()
+    {
+        try
+        {
+            var windows = FindWindows();
+            if (windows.Count != 1) return null;
+            var window = AutomationElement.FromHandle(windows[0]);
+            var (switcher, workspace) = FindWorkspaceSwitcher(window);
+            var toolbar = SearchControl(window, ControlType.ToolBar, "Chat toolbar");
+            if (workspace != "Codex" || switcher is null || toolbar is null) return null;
+
+            var left = switcher.Current.BoundingRectangle.Left;
+            var right = toolbar.Current.BoundingRectangle.Left;
+            if (right <= left) return null;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var items = window.FindAll(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            foreach (AutomationElement item in items)
+            {
+                var state = item.Current;
+                var bounds = state.BoundingRectangle;
+                if (bounds.IsEmpty || bounds.Right <= left || bounds.Right > right + 2 ||
+                    string.IsNullOrWhiteSpace(state.Name)) continue;
+                if (SearchControl(item, ControlType.Button, state.Name) is not null) names.Add(state.Name);
+            }
+            return names;
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or COMException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
     internal static bool CheckArchiveNotice(string title)
     {
         try

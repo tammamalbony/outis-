@@ -343,10 +343,15 @@ internal static partial class DesktopChat
             .Cast<AutomationElement>().Select(item => item.Current.Name.Trim()).ToArray();
 
         if (labels.Any(label => label.StartsWith("Couldn't search ChatGPT chats", StringComparison.OrdinalIgnoreCase) ||
-            label.StartsWith("Could not search ChatGPT chats", StringComparison.OrdinalIgnoreCase) ||
-            label.StartsWith("Searching", StringComparison.OrdinalIgnoreCase)))
+            label.StartsWith("Could not search ChatGPT chats", StringComparison.OrdinalIgnoreCase)))
         {
-            detail = "Chat search reported an error or was still searching.";
+            detail = "Chat search reported an error. No exact title was observed in the visible results.";
+            return null;
+        }
+
+        if (labels.Any(label => label.StartsWith("Searching", StringComparison.OrdinalIgnoreCase)))
+        {
+            detail = "Chat search was still searching.";
             return null;
         }
 
