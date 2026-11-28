@@ -7,6 +7,8 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
+    private DesktopChat.DesktopSignals? lastTestSnapshot;
+    private DateTimeOffset? lastTestObservation;
     private CancellationTokenSource? chatAutoRun;
     private Action<DesktopChat.DesktopSignals>? updateTestOptions;
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
@@ -92,6 +94,8 @@ public partial class MainWindow
         }
         updateTestStatus = snapshot =>
         {
+            lastTestSnapshot = snapshot;
+            lastTestObservation = DateTimeOffset.UtcNow;
             foreach (var update in updates) update(snapshot);
         };
         var live = Card(Stack(ChatTestCaption("\uE770", "ChatGPT Desktop"), tiles), 14);
@@ -235,7 +239,7 @@ public partial class MainWindow
         var progress = new ProgressBar { Height = 5, Foreground = ColorBrush("#61D8FF"), Background = ColorBrush("#26334C"), Margin = new Thickness(0, 9, 0, 0) };
         var stepList = new StackPanel();
         var evidence = Text("", 13, Muted);
-        var currentRules = Text("", 12, Muted);
+        var currentRules = new StackPanel();
         currentRules.Margin = new Thickness(0, 8, 0, 0);
         var index = 0;
         var steps = detailed ? new ChatTestStep[]
@@ -259,13 +263,19 @@ public partial class MainWindow
         var next = new Button { MinHeight = 29, Background = ColorBrush("#193754") };
         var skip = new Button { Content = "Record as unavailable", Margin = new Thickness(8, 0, 0, 0) };
         var auto = new Button { Content = "Auto-run", Margin = new Thickness(8, 0, 0, 0) };
-        var copy = Action("Copy report", () => Copy(report.Text, "ChatGPT test report copied."));
         var autoStatus = Text("", 12, Muted);
+        DateTimeOffset? startedAt = null;
+        var copy = Action("Copy report", () =>
+        {
+            RefreshReport();
+            Copy(report.Text, "ChatGPT test report copied.");
+        });
         void Reset()
         {
             index = 0;
             run = new DesktopChatLifecycle();
             entries.Clear();
+            startedAt = null;
             autoStatus.Text = "";
             Array.Clear(outcomes);
             Update();
@@ -280,6 +290,72 @@ public partial class MainWindow
             return $"Detection: {detection}\nValidation: {validation}\nConfirmation: {confirmation}";
         }
 
+        void AddRuleRows(StackPanel target, int stepIndex)
+        {
+            var (detection, validation, confirmation) = run.StepEvidence(stepIndex);
+            target.Children.Add(TestDetailRow("\uE721", "Detection", detection, "#61D8FF"));
+            target.Children.Add(TestDetailRow("\uE9D9", "Validation", validation, "#B5A2FF"));
+            target.Children.Add(TestDetailRow("\uE73E", "Confirmation", confirmation, "#62D8A6"));
+        }
+
+        void RecordAttempt(string detail)
+        {
+            var timestamp = DateTimeOffset.UtcNow;
+            startedAt ??= timestamp;
+            entries.Add($"[{timestamp:yyyy-MM-dd HH:mm:ss 'UTC'}] {detail}");
+        }
+
+        void RefreshReport()
+        {
+            var attempts = entries.Count == 0 ? "No checks recorded." : string.Join(Environment.NewLine, entries);
+            if (!detailed)
+            {
+                report.Text = attempts;
+                return;
+            }
+
+            var done = index == steps.Length;
+            var summary = new List<string>
+            {
+                "AgentSync Desktop | Detailed ChatGPT test",
+                $"Report generated: {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm:ss 'UTC'}",
+                $"Run started: {(startedAt is { } start ? start.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") : "Not started")}",
+                $"Current step: {(done ? "Complete" : $"{index + 1}/{steps.Length} · {steps[index].Label}")}",
+                $"Current outcome: {(done ? "Completed" : outcomes[index].Label ?? "Pending")}",
+                $"Auto-run: {(string.IsNullOrWhiteSpace(autoStatus.Text) ? "Idle" : autoStatus.Text)}",
+                $"Expected title: {run.Title}",
+                $"Expected reply: {run.Reply}",
+                $"Test prompt: {run.Prompt}",
+            };
+            if (lastTestSnapshot is { } snapshot && lastTestObservation is { } observedAt)
+            {
+                summary.Add("");
+                summary.Add($"Latest live observation: {observedAt:yyyy-MM-dd HH:mm:ss 'UTC'}");
+                summary.Add($"Window: {snapshot.Window} | Workspace: {snapshot.Workspace} | Mode: {snapshot.Mode}");
+                summary.Add($"Chat view: {snapshot.Conversation?.NewChatEvidence ?? "Unknown"}");
+                summary.Add($"Title matches test: {(snapshot.Conversation?.Title == run.Title ? "Yes" : "No or unavailable")}");
+                summary.Add($"Last submitted message: {(snapshot.Conversation?.LastMessage is not null ? "Detected" : "None detected")}");
+                summary.Add($"Last response: {(snapshot.Conversation?.LastResponse is not null ? "Detected" : "None detected")}");
+                foreach (var (label, value) in snapshot.Controls)
+                    summary.Add($"{label}: {value}");
+            }
+            else summary.Add("Latest live observation: Unavailable");
+
+            summary.Add("");
+            summary.Add("Steps and evidence");
+            foreach (var (step, number) in steps.Select((item, number) => (item, number)))
+            {
+                summary.Add("");
+                summary.Add($"{number + 1:00} {step.Label} · {outcomes[number].Label ?? "Pending"}");
+                summary.Add(Rules(number));
+                summary.Add($"Observed: {outcomes[number].Detail ?? "Waiting to run."}");
+            }
+            summary.Add("");
+            summary.Add("Timestamped attempts");
+            summary.Add(attempts);
+            report.Text = string.Join(Environment.NewLine, summary);
+        }
+
         void Update()
         {
             var done = index == steps.Length;
@@ -287,7 +363,7 @@ public partial class MainWindow
             next.Content = done ? "Complete" : steps[index].Run is null ? "Record confirmation" :
                 outcomes[index].Label == "Retry" ? "Retry check" : index == 0 ? "Start" : "Run next check";
             skip.IsEnabled = !detailed && !done && outcomes[index].Label == "Retry";
-            copy.IsEnabled = entries.Count > 0;
+            copy.IsEnabled = detailed || entries.Count > 0;
             auto.IsEnabled = !done && steps[index].Run is not null;
             progress.Maximum = steps.Length;
             progress.Value = index;
@@ -297,13 +373,10 @@ public partial class MainWindow
             evidence.Text = done ? "Review the report for the result of each check." : outcomes[index].Detail ??
                 (steps[index].Run is null ? "Check the result in ChatGPT, then record what you saw." :
                 detailed ? "Waiting to run this check." : "This check reads the current ChatGPT window.");
-            currentRules.Text = detailed && !done ? Rules(index) : "";
+            currentRules.Children.Clear();
+            if (detailed && !done) AddRuleRows(currentRules, index);
             promptText.Text = $"Title: {run.Title}\nExpected reply: {run.Reply}\n\n{run.Prompt}";
-            var results = string.Join(Environment.NewLine, entries);
-            report.Text = detailed ? string.Join(Environment.NewLine + Environment.NewLine,
-                steps.Select((step, number) => $"{number + 1:00} {step.Label} · {outcomes[number].Label ?? "Pending"}" +
-                    $"\n{Rules(number)}\nObserved: {outcomes[number].Detail ?? "Waiting to run."}")) +
-                $"{Environment.NewLine}{Environment.NewLine}Attempts{Environment.NewLine}{results}" : results;
+            RefreshReport();
             stepList.Children.Clear();
             for (var i = 0; i < steps.Length; i++)
             {
@@ -316,14 +389,27 @@ public partial class MainWindow
                     _ => Muted
                 };
                 var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
-                var badge = Text(state, 12, tone, true);
-                badge.Width = 88;
+                var badge = new StackPanel { Orientation = Orientation.Horizontal, Width = 99 };
+                var stateIcon = Glyph(state switch
+                {
+                    "Passed" or "Confirmed" => "\uE73E",
+                    "Retry" or "Unavailable" => "\uE946",
+                    "Current" => "\uE768",
+                    _ => "\uE739"
+                }, 12);
+                stateIcon.Foreground = tone;
+                stateIcon.Margin = new Thickness(0, 0, 5, 0);
+                badge.Children.Add(stateIcon);
+                badge.Children.Add(Text(state, 12, tone, true));
                 DockPanel.SetDock(badge, Dock.Right);
                 row.Children.Add(badge);
                 row.Children.Add(Text($"{i + 1:00}  {steps[i].Label}", 13, i == index ? Ink : Muted, i == index));
                 if (detailed)
                 {
-                    var description = Text(Rules(i), 12, Muted);
+                    var description = new StackPanel();
+                    AddRuleRows(description, i);
+                    if (outcomes[i].Detail is { } observation)
+                        description.Children.Add(TestDetailRow("\uE8A5", "Observed result", observation, "#E8E8E8"));
                     description.Margin = new Thickness(8, 4, 0, 7);
                     stepList.Children.Add(new Expander { Header = row, Content = description, Foreground = Ink });
                 }
@@ -337,6 +423,7 @@ public partial class MainWindow
 
         async Task<bool> RunStep(CancellationToken cancellationToken, bool waitForResult)
         {
+            startedAt ??= DateTimeOffset.UtcNow;
             var stepIndex = index;
             var step = steps[stepIndex];
             var started = Stopwatch.StartNew();
@@ -349,7 +436,7 @@ public partial class MainWindow
             var observed = await DesktopChatAutoRun.Check(step.Run!, budget, TimeSpan.FromMilliseconds(500),
                 detail => autoStatus.Text = $"Waiting on step {stepIndex + 1} · {detail}", cancellationToken);
             if (observed is not { } result) return false;
-            entries.Add($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
+            RecordAttempt($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
             outcomes[stepIndex] = (result.Ready ? "Passed" : "Retry", result.Result);
             if (result.Ready) index++;
             Update();
@@ -412,14 +499,14 @@ public partial class MainWindow
                     if (!deletion.Ready)
                     {
                         outcomes[index] = ("Retry", deletion.Result);
-                        entries.Add($"{index + 1}. {deletion.Result}");
+                        RecordAttempt($"{index + 1}. {deletion.Result}");
                         return deletion.Result;
                     }
                     if (MessageBox.Show(this, $"Did you delete only “{run.Title}” using its Chat actions menu?",
                         "Confirm test chat deletion",
                         MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
                         return "Deletion confirmation is pending.";
-                    entries.Add($"{index + 1}. {step.Label} · Confirmed by operator");
+                    RecordAttempt($"{index + 1}. {step.Label} · Confirmed by operator");
                     outcomes[index] = ("Confirmed", deletion.Result);
                     index++;
                     return deletion.Result;
@@ -438,7 +525,7 @@ public partial class MainWindow
         skip.Click += (_, _) =>
         {
             if (index >= steps.Length || outcomes[index].Label != "Retry") return;
-            entries.Add($"{index + 1}. {steps[index].Label} · Recorded as unavailable");
+            RecordAttempt($"{index + 1}. {steps[index].Label} · Recorded as unavailable");
             outcomes[index].Label = "Unavailable";
             index++;
             Update();
@@ -474,6 +561,20 @@ public partial class MainWindow
         panel.Children.Add(new Expander { Header = "Run report", Content = report, Foreground = Ink });
         Update();
         return panel;
+    }
+
+    private static UIElement TestDetailRow(string glyph, string label, string detail, string color)
+    {
+        var tone = ColorBrush(color);
+        var icon = Glyph(glyph, 14);
+        icon.Foreground = tone;
+        icon.Margin = new Thickness(0, 2, 9, 0);
+        icon.VerticalAlignment = VerticalAlignment.Top;
+        var row = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+        DockPanel.SetDock(icon, Dock.Left);
+        row.Children.Add(icon);
+        row.Children.Add(Stack(Text(label, 12, tone, true), Text(detail, 12, Muted)));
+        return row;
     }
 
     private static string NewChatTestPrompt() =>
