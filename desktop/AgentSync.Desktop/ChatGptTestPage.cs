@@ -14,6 +14,8 @@ public partial class MainWindow
     {
         var navigation = new WrapPanel { Margin = new Thickness(0, 14, 0, 10) };
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var options = BuildChatOptions(out var update);
+        updateTestOptions = update;
         var live = BuildChatTestLiveStatus();
         var detector = BuildChatTestWizard(false);
         var walkthrough = BuildChatTestWizard(true);
@@ -31,6 +33,7 @@ public partial class MainWindow
                 ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
         }
         Page.Children.Add(navigation);
+        Page.Children.Add(Card(options, 12));
         Page.Children.Add(content);
         Select(live);
         RefreshLiveStatus();
@@ -62,8 +65,6 @@ public partial class MainWindow
         var buttons = new WrapPanel();
         var results = Text("Open ChatGPT Desktop and run a check.", 13, Muted);
         var prompt = NewChatTestPrompt();
-        var options = BuildChatOptions(out var update);
-        updateTestOptions = update;
         Button Add(string title, Func<string> action)
         {
             var button = Action(title, async () => await RunChatTestAction(buttons, results, action));
@@ -79,7 +80,6 @@ public partial class MainWindow
         Add("Clear test draft", () => DesktopChat.TestDraft(prompt, true).Detail);
         Add("Submit test prompt", () => DesktopChat.SendTestDraft(prompt).Detail);
         panel.Children.Add(Text("Control checks target the open ChatGPT window. Use a fresh chat for draft and submit checks.", 13, Muted));
-        panel.Children.Add(options);
         panel.Children.Add(buttons);
         panel.Children.Add(results);
         return panel;

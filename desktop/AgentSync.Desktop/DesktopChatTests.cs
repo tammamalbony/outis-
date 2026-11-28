@@ -9,7 +9,7 @@ internal static partial class DesktopChat
     [
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
         ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex"]),
-        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat", "Dictate", "Dictation", "Start dictation", "Start voice input", "Voice input", "Microphone"]),
+        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
         ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
         ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
         ("Attachments", ControlType.Button, ["Add files and more", "Add files", "Attach files", "Upload files"]),
@@ -30,7 +30,7 @@ internal static partial class DesktopChat
         {
             var help = selector.Names.Select(name => (Condition)new PropertyCondition(
                 AutomationElement.HelpTextProperty, name, PropertyConditionFlags.IgnoreCase));
-            var ids = new[] { "voice-button", "voice-mode-button", "start-voice-button", "composer-voice-button", "dictation-button", "composer-dictation-button", "voice-input-button", "microphone-button" }
+            var ids = new[] { "voice-button", "voice-mode-button", "start-voice-button", "composer-voice-button" }
                 .Select(id => (Condition)new PropertyCondition(AutomationElement.AutomationIdProperty, id,
                     PropertyConditionFlags.IgnoreCase));
             matchName = new OrCondition(names.Concat(help).Concat(ids).ToArray());
@@ -49,16 +49,44 @@ internal static partial class DesktopChat
     private static (AutomationElement? Button, string Workspace) FindWorkspaceSwitcher(AutomationElement window)
     {
         var buttons = window.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "ChatGPT"),
-                new PropertyCondition(AutomationElement.NameProperty, "Codex"))))
-            .Cast<AutomationElement>().ToArray();
-        if (buttons.Length == 1)
-            return (buttons[0], buttons[0].Current.Name);
-        var expandable = buttons.Where(button =>
-            button.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)).ToArray();
-        return expandable.Length == 1 ? (expandable[0], expandable[0].Current.Name) : (null, "Unknown");
+            new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem))))
+            .Cast<AutomationElement>()
+            .Select(control => (Control: control, Name: WorkspaceName(control.Current.Name)))
+            .Where(item => item.Name is not null).ToArray();
+        var expandable = buttons.Where(item =>
+            item.Control.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)).ToArray();
+        if (expandable.Length == 1) return (expandable[0].Control, expandable[0].Name!);
+        return buttons.Length == 1 ? (buttons[0].Control, buttons[0].Name!) : (null, "Unknown");
+    }
+
+    private static string? WorkspaceName(string name)
+    {
+        var normalized = string.Join(" ", name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        foreach (var workspace in new[] { "ChatGPT", "Codex" })
+        {
+            if (normalized.Equals(workspace, StringComparison.OrdinalIgnoreCase) ||
+                normalized.Equals($"Switch workspace: {workspace}", StringComparison.OrdinalIgnoreCase) ||
+                normalized.Equals($"Current workspace: {workspace}", StringComparison.OrdinalIgnoreCase))
+                return workspace;
+        }
+        return null;
+    }
+
+    private static bool SelectWorkspaceControl(AutomationElement control, IntPtr handle)
+    {
+        if (control.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
+            ((InvokePattern)invoke).Invoke();
+        else if (control.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var select))
+            ((SelectionItemPattern)select).Select();
+        else
+        {
+            SetForegroundWindow(handle);
+            return ClickVisibleControl(control, handle);
+        }
+        return true;
     }
 
     internal static string SwitchWorkspace(string target)
@@ -78,11 +106,8 @@ internal static partial class DesktopChat
                 if (dropdown.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
                     dropdown.Expand();
             }
-            else if (switcher.TryGetCurrentPattern(InvokePattern.Pattern, out var open))
-            {
-                ((InvokePattern)open).Invoke();
-            }
-            else return "Windows does not expose an action for the workspace switcher.";
+            else if (!SelectWorkspaceControl(switcher, windows[0]))
+                return "The workspace switcher could not be opened.";
 
             var description = target == "ChatGPT" ? "Create, learn, and explore" : "Build, debug, and ship";
             var option = new AndCondition(
@@ -90,19 +115,22 @@ internal static partial class DesktopChat
                 new PropertyCondition(AutomationElement.IsEnabledProperty, true),
                 new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)),
-                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, target),
-                    new PropertyCondition(AutomationElement.NameProperty, $"{target} {description}")));
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)));
             for (var attempt = 0; attempt < 12; attempt++)
             {
-                var matches = window.FindAll(TreeScope.Descendants, option);
-                if (matches.Count == 1)
+                var matches = window.FindAll(TreeScope.Descendants, option).Cast<AutomationElement>()
+                    .Where(control =>
+                    {
+                        var label = string.Join(" ", control.Current.Name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+                        return string.Equals(label, target, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(label, $"{target} {description}", StringComparison.OrdinalIgnoreCase);
+                    }).ToArray();
+                if (matches.Length == 1)
                 {
-                    if (matches[0].TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
-                        ((InvokePattern)invoke).Invoke();
-                    else if (matches[0].TryGetCurrentPattern(SelectionItemPattern.Pattern, out var select))
-                        ((SelectionItemPattern)select).Select();
-                    else return $"Windows does not expose a selection action for {target}.";
+                    if (!SelectWorkspaceControl(matches[0], windows[0]))
+                        return $"{target} is visible but could not be selected.";
                     for (var verify = 0; verify < 12; verify++)
                     {
                         if (FindWorkspaceSwitcher(window).Workspace == target) return $"Switched to {target}.";
@@ -227,6 +255,8 @@ internal static partial class DesktopChat
                 return (false, $"{label} is not available in Codex.");
             if (label == "Effort" && DetectChatMode(window) is var mode && mode != "Chat")
                 return (false, mode == "Work" ? "Effort is unavailable in Work mode." : "Select Chat mode to check effort.");
+            if (label == "Voice" && FindTestControls(window, "Send arrow").Count > 0)
+                return (false, "Voice is hidden while Send is visible.");
             var matches = FindTestControls(window, label);
             return matches.Count switch
             {

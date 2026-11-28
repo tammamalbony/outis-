@@ -65,6 +65,8 @@ internal static partial class DesktopChat
                     matches.Count > 1 ? "Multiple matches" :
                     matches[0].Current.IsEnabled ? "Visible" : "Disabled";
             }
+            if (controls["Send arrow"] is "Visible" or "Disabled" or "Multiple matches")
+                controls["Voice"] = "Hidden while Send is visible";
             var workspace = FindWorkspaceSwitcher(window).Workspace;
             return new("Detected", controls, workspace == "ChatGPT" ? DetectChatMode(window) : "Unknown", workspace);
         }
