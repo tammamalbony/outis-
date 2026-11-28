@@ -82,6 +82,15 @@ internal sealed class ServerConnection
     public Task<JsonElement> PairingCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code");
     public Task<JsonElement> RotateCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code", new { });
 
+    public Task<JsonElement> PendingDesktopChats(Uri endpoint) =>
+        Request(endpoint, "/api/workflow/desktop/chats");
+
+    public Task<JsonElement> ConfirmDesktopChat(Uri endpoint, string batch, string agent, string name) =>
+        Request(endpoint, "/api/workflow/desktop/chats", new
+        {
+            batch_id = batch, agent_id = agent, name, initialization_confirmed = true
+        });
+
     private async Task<JsonElement> Request(Uri endpoint, string path, object? payload = null)
     {
         using var request = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post, new Uri(endpoint, path));
