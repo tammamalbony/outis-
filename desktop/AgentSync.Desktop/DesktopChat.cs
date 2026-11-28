@@ -212,7 +212,7 @@ internal static partial class DesktopChat
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
         {
-            return "ChatGPT Desktop Search became unavailable. Reopen Search and try again.";
+            return $"ChatGPT Desktop search changed while being read ({error.GetType().Name}). Retry with the search open.";
         }
     }
 
@@ -283,8 +283,9 @@ internal static partial class DesktopChat
             .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();
         var datesAvailable = ranked.All(item => item.Updated.HasValue);
         var latest = datesAvailable ? ranked.OrderByDescending(item => item.Updated).First().Row : ranked[0].Row;
-        if (!ActivateSearchResult(latest, handle))
-            return "The exact search result was detected but could not be opened.";
+        var shortcut = IsInChatsGroup(latest) ? SearchResultShortcut(latest.Current.Name, query) : null;
+        if (!ActivateSearchResult(latest, window, handle, query, shortcut))
+            return "The exact search result was detected, but its activation could not be sent to the focused search panel.";
         for (var attempt = 0; attempt < 20; attempt++)
         {
             Thread.Sleep(100);
@@ -293,7 +294,7 @@ internal static partial class DesktopChat
                     datesAvailable ? "Opened the latest exact title match." :
                     "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
         }
-        return "The exact match was activated, but the search panel did not close or the chat title could not be verified.";
+        return $"The exact match was activated{(shortcut is int digit ? $" with Alt+{digit}" : "")}, but search did not close or the chat title could not be verified.";
     }
 
     private static DateTimeOffset? SearchResultTimestamp(AutomationElement row)
@@ -314,14 +315,20 @@ internal static partial class DesktopChat
         if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
             string.Equals(title?.Trim(), expected, StringComparison.Ordinal))
             return true;
-        if (!inChatsGroup || string.IsNullOrWhiteSpace(rowName)) return false;
+        return inChatsGroup && SearchResultShortcut(rowName, expected) is not null;
+    }
 
-        // The Windows command palette can expose the whole chat option as one
-        // label: title, shortcut, and then a matching message excerpt.
-        var shortcut = System.Text.RegularExpressions.Regex.Match(rowName,
-            @"\s+Alt\s*\+\s*[0-9]+(?=\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        return shortcut.Success &&
-            string.Equals(rowName[..shortcut.Index].Trim(), expected, StringComparison.Ordinal);
+    internal static int? SearchResultShortcut(string? rowName, string expected)
+    {
+        var label = rowName?.TrimStart();
+        if (string.IsNullOrEmpty(expected) || label is null ||
+            !label.StartsWith(expected, StringComparison.Ordinal)) return null;
+
+        // Match the shortcut directly after the full title, before the preview.
+        var match = System.Text.RegularExpressions.Regex.Match(label[expected.Length..],
+            @"^\s+Alt\s*\+\s*([1-9])(?=\s|$)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups[1].Value[0] - '0' : null;
     }
 
     private static bool IsInChatsGroup(AutomationElement row)
@@ -338,8 +345,34 @@ internal static partial class DesktopChat
         return false;
     }
 
-    private static bool ActivateSearchResult(AutomationElement row, IntPtr handle)
+    private static bool ActivateSearchResult(AutomationElement row, AutomationElement window,
+        IntPtr handle, string query, int? shortcut)
     {
+        if (shortcut is int digit)
+        {
+            SetForegroundWindow(handle);
+            var field = FindChatSearchField(window);
+            if (field is null) return false;
+            field.SetFocus();
+            Thread.Sleep(100);
+            if (GetForegroundWindow() != handle || !field.Current.HasKeyboardFocus ||
+                !field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                ((ValuePattern)value).Current.Value != query ||
+                row.Current.IsOffscreen || !row.Current.IsEnabled ||
+                SearchResultShortcut(row.Current.Name, query) != digit || !IsInChatsGroup(row))
+                return false;
+
+            var key = (byte)(0x30 + digit);
+            KeyEvent(0x12, 0, 0, UIntPtr.Zero);
+            try
+            {
+                KeyEvent(key, 0, 0, UIntPtr.Zero);
+                KeyEvent(key, 0, 2, UIntPtr.Zero);
+            }
+            finally { KeyEvent(0x12, 0, 2, UIntPtr.Zero); }
+            return true;
+        }
+
         if (row.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
         {
             ((InvokePattern)invoke).Invoke();
