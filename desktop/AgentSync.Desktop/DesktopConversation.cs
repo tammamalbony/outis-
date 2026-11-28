@@ -22,6 +22,34 @@ internal static partial class DesktopChat
         }
     }
 
+    internal static (bool Ready, string Result) OpenVerifiedTestChatMenu(Func<ConversationSnapshot, bool> isTestChat)
+    {
+        try
+        {
+            var windows = FindWindows();
+            if (windows.Count != 1) return (false, "Open exactly one ChatGPT window.");
+            var handle = windows[0];
+            var window = AutomationElement.FromHandle(handle);
+            if (!isTestChat(ReadConversation(window)))
+                return (false, "The open chat does not match this run. Return to the verified test chat first.");
+            var toolbar = SearchControl(window, ControlType.ToolBar, "Chat toolbar");
+            var menu = toolbar is null ? null : SearchControl(toolbar, ControlType.Button, "Chat actions") ??
+                SearchControl(toolbar, ControlType.Button, "Conversation options");
+            if (menu is null) return (false, "Chat actions was not detected. Use the three dots in the verified chat header.");
+            SetForegroundWindow(handle);
+            if (GetForegroundWindow() != handle || !isTestChat(ReadConversation(window)))
+                return (false, "Could not verify the foreground test chat. Open its menu manually.");
+            return SelectWorkspaceControl(menu, handle)
+                ? (true, "Chat actions requested. Choose Delete, or Archive if Delete is unavailable. Return and record the action.")
+                : (false, "Could not open Chat actions. Use the three dots in the verified chat header.");
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or COMException or System.ComponentModel.Win32Exception)
+        {
+            return (false, "Chat actions became unavailable. Use the three dots in the verified chat header.");
+        }
+    }
+
     private static ConversationSnapshot ReadConversation(AutomationElement window)
     {
         var toolbar = window.FindFirst(TreeScope.Descendants, new AndCondition(

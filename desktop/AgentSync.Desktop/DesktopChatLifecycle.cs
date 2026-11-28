@@ -36,7 +36,7 @@ internal sealed class DesktopChatLifecycle
         9 => ("Read the reopened conversation title, last message, and last response.",
             "Match all three to the current run.", "Confirm the search opened the same temporary chat."),
         10 => ("Check whether the verified test chat is still open.",
-            "Delete only the verified temporary chat from ChatGPT's Chat actions menu.", "Record the operator's explicit confirmation."),
+            "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Record the operator's explicit confirmation."),
         11 => ("Search for the exact temporary chat title again.",
             "Require an explicit no-results status from Windows.", "Mark cleanup complete only when search confirms absence."),
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
@@ -134,6 +134,13 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) CheckReopened() =>
         searchConfirmed ? CheckTitle() : (false, "The exact title has not been reopened from search.");
+
+    internal (bool Ready, string Result) OpenDeletionMenu()
+    {
+        if (!searchConfirmed) return (false, "First reopen the test chat using Step 9.");
+        return DesktopChat.OpenVerifiedTestChatMenu(chat =>
+            chat.Title == Title && MatchesMessage(chat) && MatchesReply(chat));
+    }
 
     internal (bool Ready, string Result) CanConfirmDeletion()
     {

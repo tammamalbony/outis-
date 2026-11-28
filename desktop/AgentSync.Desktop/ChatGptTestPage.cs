@@ -254,7 +254,7 @@ public partial class MainWindow
             new("Verify the test chat title", () => run.CheckTitle()),
             new("Search and reopen the exact chat", () => run.Search()),
             new("Confirm title and both messages after reopening", () => run.CheckReopened()),
-            new("Delete the test chat in ChatGPT", null),
+            new("Delete or archive the test chat in ChatGPT", null),
             new("Check that the test title no longer appears", () => run.CheckDeleted()),
         } : DesktopChat.TestControls.Select(item =>
             new ChatTestStep(item.Label, () => DesktopChat.InspectTestControl(item.Label))).ToArray();
@@ -282,6 +282,8 @@ public partial class MainWindow
         }
 
         var promptText = Text("", 12, Muted);
+        var openDeletionMenu = new Button { Content = "Open test chat menu" };
+        var archive = new Button { Content = "I archived the test chat", Margin = new Thickness(8, 0, 0, 0) };
         var reset = Action("Reset", Reset);
 
         string Rules(int stepIndex)
@@ -356,11 +358,28 @@ public partial class MainWindow
             report.Text = string.Join(Environment.NewLine, summary);
         }
 
+        openDeletionMenu.Click += async (_, _) =>
+        {
+            if (index >= steps.Length || steps[index].Run is not null) return;
+            await RunChatTestAction(buttons, status, async () =>
+            {
+                var result = await Task.Run(run.OpenDeletionMenu);
+                RecordAttempt($"{index + 1}. {result.Result}");
+                outcomes[index] = (result.Ready ? "Awaiting deletion" : "Retry", result.Result);
+                return result.Result;
+            });
+            Update();
+        };
+        openDeletionMenu.Margin = new Thickness(8, 0, 0, 0);
+
         void Update()
         {
             var done = index == steps.Length;
             next.IsEnabled = !done;
-            next.Content = done ? "Complete" : steps[index].Run is null ? "Record confirmation" :
+            openDeletionMenu.Visibility = detailed && !done && steps[index].Run is null
+                ? Visibility.Visible : Visibility.Collapsed;
+            archive.Visibility = openDeletionMenu.Visibility;
+            next.Content = done ? "Complete" : steps[index].Run is null ? "I deleted the test chat" :
                 outcomes[index].Label == "Retry" ? "Retry check" : index == 0 ? "Start" : "Run next check";
             skip.IsEnabled = !detailed && !done && outcomes[index].Label == "Retry";
             copy.IsEnabled = detailed || entries.Count > 0;
@@ -371,7 +390,7 @@ public partial class MainWindow
             status.Text = done ? $"{index} of {steps.Length} recorded · {unavailable} unavailable" :
                 $"Step {index + 1} of {steps.Length} · {steps[index].Label}";
             evidence.Text = done ? "Review the report for the result of each check." : outcomes[index].Detail ??
-                (steps[index].Run is null ? "Check the result in ChatGPT, then record what you saw." :
+                (steps[index].Run is null ? "Open the test chat menu. Choose Delete or, if unavailable, Archive. Then record the matching action here." :
                 detailed ? "Waiting to run this check." : "This check reads the current ChatGPT window.");
             currentRules.Children.Clear();
             if (detailed && !done) AddRuleRows(currentRules, index);
@@ -487,6 +506,18 @@ public partial class MainWindow
             }
         };
 
+        archive.Click += (_, _) =>
+        {
+            if (chatTestBusy || openingChat || index >= steps.Length || steps[index].Run is not null) return;
+            if (MessageBox.Show(this, $"Did you archive only “{run.Title}” using its Chat actions menu?",
+                "Confirm test chat archive", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+            RecordAttempt($"{index + 1}. Archive confirmed by operator.");
+            outcomes[index++] = ("Confirmed", "Archive confirmed by operator.");
+            outcomes[index++] = ("Skipped", "Deletion search does not apply to an archived chat.");
+            autoStatus.Text = "Cleanup completed with Archive.";
+            Update();
+        };
         next.Click += async (_, _) =>
         {
             if (chatTestBusy || openingChat || index >= steps.Length) return;
@@ -531,7 +562,12 @@ public partial class MainWindow
             Update();
         };
         buttons.Children.Add(next);
-        if (detailed) buttons.Children.Add(auto);
+        if (detailed)
+        {
+            buttons.Children.Add(openDeletionMenu);
+            buttons.Children.Add(archive);
+            buttons.Children.Add(auto);
+        }
         else buttons.Children.Add(skip);
         reset.Margin = new Thickness(8, 0, 0, 0);
         copy.Margin = new Thickness(8, 0, 0, 0);
