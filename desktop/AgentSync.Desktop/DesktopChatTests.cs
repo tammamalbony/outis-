@@ -23,11 +23,13 @@ internal static partial class DesktopChat
     private static AutomationElementCollection FindTestControls(AutomationElement window, string label)
     {
         var selector = TestControls.Single(item => item.Label == label);
+        var names = selector.Names.Select(name => (Condition)new PropertyCondition(
+            AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray();
+        var matchName = names.Length == 1 ? names[0] : new OrCondition(names);
         return window.FindAll(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, selector.Type),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-            new OrCondition(selector.Names.Select(name => (Condition)new PropertyCondition(
-                AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray())));
+            matchName));
     }
 
     internal static (bool Supported, string Detail) InspectTestControl(string label) =>
