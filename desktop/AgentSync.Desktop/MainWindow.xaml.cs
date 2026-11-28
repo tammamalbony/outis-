@@ -21,7 +21,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyDarkCaption();
         InitializeLiveStatus();
-        AddNavigation(("Dashboard", "\uE80F"), ("Chat search", "\uE721"), ("Chat queue", "\uE8FD"),
+        AddNavigation(("Dashboard", "\uE80F"), ("Chat search", "\uE721"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
             ("Server", "\uE968"), ("Settings", "\uE713"));
         RunButtons.Children.Add(Action("New Chat", OpenNewChat));
         Show("Dashboard");
@@ -67,6 +67,7 @@ public partial class MainWindow : Window
         switch (name)
         {
             case "Dashboard": Dashboard(); break;
+            case "ChatGPT test": ShowChatGptTest(); break;
             case "Chat queue": ShowChatQueue(); break;
             case "Chat search": NavigationPage(); break;
             case "Server": ServerPage(); break;
