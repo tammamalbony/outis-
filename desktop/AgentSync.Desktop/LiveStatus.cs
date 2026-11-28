@@ -167,12 +167,15 @@ public partial class MainWindow
                     _ => SignalTone.Neutral
                 });
             }
+            foreach (var mode in chatModeButtons)
+                mode.Visibility = snapshot.Workspace == "ChatGPT" ? Visibility.Visible : Visibility.Collapsed;
             foreach (var effort in chatEffortButtons)
                 effort.Visibility = snapshot.Mode == "Chat" ? Visibility.Visible : Visibility.Collapsed;
             if (chatTestLiveStatus is { } live)
             {
                 var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
-                live.Text = string.Join("  ·  ", controls.Prepend($"Mode: {snapshot.Mode}").Prepend($"Window: {snapshot.Window}"));
+                live.Text = string.Join("  ·  ", (snapshot.Workspace == "ChatGPT" ? controls.Prepend($"Mode: {snapshot.Mode}") : controls)
+                    .Prepend($"Workspace: {snapshot.Workspace}").Prepend($"Window: {snapshot.Window}"));
             }
         }
         finally { refreshingControls = false; }

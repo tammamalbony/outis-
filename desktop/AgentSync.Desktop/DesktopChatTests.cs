@@ -9,7 +9,7 @@ internal static partial class DesktopChat
     [
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
         ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex"]),
-        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
+        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat", "Dictate", "Dictation", "Start dictation", "Start voice input", "Voice input", "Microphone"]),
         ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
         ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
         ("Attachments", ControlType.Button, ["Add files and more", "Add files", "Attach files", "Upload files"]),
@@ -30,7 +30,7 @@ internal static partial class DesktopChat
         {
             var help = selector.Names.Select(name => (Condition)new PropertyCondition(
                 AutomationElement.HelpTextProperty, name, PropertyConditionFlags.IgnoreCase));
-            var ids = new[] { "voice-button", "voice-mode-button", "start-voice-button", "composer-voice-button" }
+            var ids = new[] { "voice-button", "voice-mode-button", "start-voice-button", "composer-voice-button", "dictation-button", "composer-dictation-button", "voice-input-button", "microphone-button" }
                 .Select(id => (Condition)new PropertyCondition(AutomationElement.AutomationIdProperty, id,
                     PropertyConditionFlags.IgnoreCase));
             matchName = new OrCondition(names.Concat(help).Concat(ids).ToArray());
@@ -44,6 +44,81 @@ internal static partial class DesktopChat
             matchType,
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
             matchName));
+    }
+
+    private static (AutomationElement? Button, string Workspace) FindWorkspaceSwitcher(AutomationElement window)
+    {
+        var buttons = window.FindAll(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "ChatGPT"),
+                new PropertyCondition(AutomationElement.NameProperty, "Codex"))))
+            .Cast<AutomationElement>().ToArray();
+        if (buttons.Length == 1)
+            return (buttons[0], buttons[0].Current.Name);
+        var expandable = buttons.Where(button =>
+            button.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)).ToArray();
+        return expandable.Length == 1 ? (expandable[0], expandable[0].Current.Name) : (null, "Unknown");
+    }
+
+    internal static string SwitchWorkspace(string target)
+    {
+        if (target is not ("ChatGPT" or "Codex")) return "Unknown workspace.";
+        try
+        {
+            var windows = FindWindows();
+            if (windows.Count != 1) return "Open exactly one ChatGPT Windows app window.";
+            var window = AutomationElement.FromHandle(windows[0]);
+            var (switcher, current) = FindWorkspaceSwitcher(window);
+            if (current == target) return $"{target} is already active.";
+            if (switcher is null) return "The workspace switcher was not found. Show the ChatGPT sidebar.";
+            if (switcher.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand))
+            {
+                var dropdown = (ExpandCollapsePattern)expand;
+                if (dropdown.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                    dropdown.Expand();
+            }
+            else if (switcher.TryGetCurrentPattern(InvokePattern.Pattern, out var open))
+            {
+                ((InvokePattern)open).Invoke();
+            }
+            else return "Windows does not expose an action for the workspace switcher.";
+
+            var description = target == "ChatGPT" ? "Create, learn, and explore" : "Build, debug, and ship";
+            var option = new AndCondition(
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                new PropertyCondition(AutomationElement.IsEnabledProperty, true),
+                new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)),
+                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, target),
+                    new PropertyCondition(AutomationElement.NameProperty, $"{target} {description}")));
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                var matches = window.FindAll(TreeScope.Descendants, option);
+                if (matches.Count == 1)
+                {
+                    if (matches[0].TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
+                        ((InvokePattern)invoke).Invoke();
+                    else if (matches[0].TryGetCurrentPattern(SelectionItemPattern.Pattern, out var select))
+                        ((SelectionItemPattern)select).Select();
+                    else return $"Windows does not expose a selection action for {target}.";
+                    for (var verify = 0; verify < 12; verify++)
+                    {
+                        if (FindWorkspaceSwitcher(window).Workspace == target) return $"Switched to {target}.";
+                        Thread.Sleep(100);
+                    }
+                    return $"{target} was selected, but the active workspace could not be verified.";
+                }
+                Thread.Sleep(100);
+            }
+            return $"The open menu did not expose a unique {target} option.";
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException
+            or System.ComponentModel.Win32Exception)
+        {
+            return $"Could not switch to {target}: {error.Message}";
+        }
     }
 
     private static string DetectChatMode(AutomationElement window)
@@ -147,6 +222,9 @@ internal static partial class DesktopChat
             var windows = FindWindows();
             if (windows.Count != 1) return (false, "Open exactly one ChatGPT Desktop window.");
             var window = AutomationElement.FromHandle(windows[0]);
+            if (label is ("Chat mode" or "Work mode" or "Effort") &&
+                FindWorkspaceSwitcher(window).Workspace == "Codex")
+                return (false, $"{label} is not available in Codex.");
             if (label == "Effort" && DetectChatMode(window) is var mode && mode != "Chat")
                 return (false, mode == "Work" ? "Effort is unavailable in Work mode." : "Select Chat mode to check effort.");
             var matches = FindTestControls(window, label);

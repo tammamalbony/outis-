@@ -54,7 +54,7 @@ internal static partial class DesktopChat
             var windows = FindWindows();
             if (windows.Count != 1)
                 return new(windows.Count == 0 ? (HasCodexWindow() ? "Codex detected · open ChatGPT" : "Not found") :
-                    "Multiple windows", [], "Unknown");
+                    "Multiple windows", [], "Unknown", "Unknown");
 
             var window = AutomationElement.FromHandle(windows[0]);
             var controls = new Dictionary<string, string>();
@@ -65,16 +65,17 @@ internal static partial class DesktopChat
                     matches.Count > 1 ? "Multiple matches" :
                     matches[0].Current.IsEnabled ? "Visible" : "Disabled";
             }
-            return new("Detected", controls, DetectChatMode(window));
+            var workspace = FindWorkspaceSwitcher(window).Workspace;
+            return new("Detected", controls, workspace == "ChatGPT" ? DetectChatMode(window) : "Unknown", workspace);
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException or
             System.ComponentModel.Win32Exception)
         {
-            return new("Unavailable", [], "Unknown");
+            return new("Unavailable", [], "Unknown", "Unknown");
         }
     }
 
-    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode);
+    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace);
 
     public static string OpenNewChat()
     {

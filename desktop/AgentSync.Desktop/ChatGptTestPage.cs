@@ -8,6 +8,7 @@ public partial class MainWindow
 {
     private bool chatTestBusy;
     private readonly List<Button> chatEffortButtons = [];
+    private readonly List<Button> chatModeButtons = [];
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
     private void ShowChatGptTest()
@@ -70,8 +71,16 @@ public partial class MainWindow
             return button;
         }
 
+        Add("Switch to ChatGPT", () => DesktopChat.SwitchWorkspace("ChatGPT"));
+        Add("Switch to Codex", () => DesktopChat.SwitchWorkspace("Codex"));
         Add("Open new chat", DesktopChat.OpenNewChat);
-        foreach (var label in new[] { "Chat mode", "Work mode", "Chat menu", "Copy reply", "Stop" })
+        foreach (var label in new[] { "Chat mode", "Work mode" })
+        {
+            var mode = Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
+            mode.Visibility = Visibility.Collapsed;
+            chatModeButtons.Add(mode);
+        }
+        foreach (var label in new[] { "Chat menu", "Copy reply", "Stop" })
             Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
         foreach (var (label, index) in new[] { ("Low", 0), ("Medium", 1), ("High", 2) })
         {
