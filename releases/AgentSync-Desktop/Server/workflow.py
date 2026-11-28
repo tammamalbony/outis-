@@ -15,6 +15,9 @@ def connect(path):
         batch_id TEXT NOT NULL, agent_id TEXT NOT NULL, name TEXT NOT NULL,
         reference TEXT, PRIMARY KEY (batch_id, agent_id)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS workflow_repository_ready (
+        batch_id TEXT PRIMARY KEY, confirmation TEXT NOT NULL
+    )""")
     return db
 
 
@@ -97,3 +100,37 @@ def acknowledge_desktop_chat(path, payload):
             UPDATE workflow_desktop_chats SET reference=? WHERE batch_id=? AND agent_id=?
         """, (reference, batch_id, agent_id))
     return {"recorded": True, "batch_id": batch_id, "agent_id": agent_id}
+
+
+def a0_task(path, chat_name, repository_confirmation=None):
+    name = require_text(chat_name, "registered A0 chat name", 200)
+    if repository_confirmation is not None:
+        repository_confirmation = require_text(repository_confirmation, "repository confirmation", 2000)
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        matches = db.execute("""
+            SELECT chats.batch_id, chats.reference, batches.body, ready.confirmation
+            FROM workflow_desktop_chats AS chats
+            JOIN workflow_batches AS batches ON batches.id = chats.batch_id
+            LEFT JOIN workflow_repository_ready AS ready ON ready.batch_id = chats.batch_id
+            WHERE chats.agent_id = 'A0' AND chats.name = ? LIMIT 2
+        """, (name,)).fetchall()
+        if len(matches) != 1:
+            raise ValueError("no unique batch matches the exact registered A0 chat name")
+        batch = matches[0]
+        result = {"batch_id": batch["batch_id"]}
+        if batch["reference"] is None:
+            if repository_confirmation is not None:
+                raise ValueError("Desktop must record A0 initialization first")
+            return {**result, "state": "awaiting_desktop_initialization"}
+        if repository_confirmation is not None:
+            db.execute("""
+                INSERT INTO workflow_repository_ready VALUES (?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET confirmation=excluded.confirmation
+            """, (batch["batch_id"], repository_confirmation))
+            return {**result, "state": "repository_ready"}
+        if batch["confirmation"] is None:
+            return {**result, "state": "awaiting_repository_confirmation"}
+        task = json.loads(batch["body"])["tasks"][0]
+        return {**result, "state": "task_available",
+                "task": {"id": task["id"], "prompt": task["prompt"]}}

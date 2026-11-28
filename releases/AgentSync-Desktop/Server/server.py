@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 import socket
+import sqlite3
 import ssl
 import sys
 import threading
@@ -19,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+import workflow
 
 SERVER_NAME = "AgentSync Desktop MCP"
 SERVER_VERSION = "0.4.3"
@@ -39,6 +42,19 @@ logging.basicConfig(
 log = logging.getLogger("local-mcp-test")
 
 TOOLS = [
+    {
+        "name": "get_a0_task",
+        "description": "Get the current first task for the exact registered A0 Desktop chat. The server releases it after Desktop records initialization and A0 confirms repository readiness.",
+        "inputSchema": {"type": "object", "properties": {"chat_name": {"type": "string"}},
+                        "required": ["chat_name"], "additionalProperties": False},
+    },
+    {
+        "name": "confirm_a0_repository_ready",
+        "description": "Record repository readiness for this A0 chat after checking or initializing the project repository. Include the repository and what was verified.",
+        "inputSchema": {"type": "object", "properties": {
+            "chat_name": {"type": "string"}, "confirmation": {"type": "string"}},
+            "required": ["chat_name", "confirmation"], "additionalProperties": False},
+    },
     {"name": "ping", "description": "Check that the local Python MCP server is reachable.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "send_message", "description": "Send a message from ChatGPT through the local MCP server to the paired Chrome extension, and store it as the latest ChatGPT message.", "inputSchema": {"type": "object", "properties": {"message": {"type": "string", "description": "Message to store and queue for Chrome"}}, "required": ["message"], "additionalProperties": False}},
     {"name": "get_message", "description": "Read the latest ChatGPT-to-server message, or report that none exists.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
@@ -174,6 +190,15 @@ def text_result(value: str, is_error: bool = False) -> dict[str, Any]:
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name in ("get_a0_task", "confirm_a0_repository_ready"):
+        try:
+            confirmation = None
+            if name == "confirm_a0_repository_ready":
+                confirmation = workflow.require_text(arguments.get("confirmation"), "repository confirmation", 2000)
+            result = workflow.a0_task(database_path, arguments.get("chat_name"), confirmation)
+            return text_result(json.dumps(result, ensure_ascii=False))
+        except (ValueError, sqlite3.Error) as error:
+            return text_result(str(error), is_error=True)
     if name == "ping":
         record_activity("ping", "Connectivity check")
         log.info("tool=ping")

@@ -61,3 +61,10 @@ py -3 .\\server\\trigger_event.py "hello from my local Windows terminal"
 4. ChatGPT should receive the event in the subscribed Work chat. Review `%LOCALAPPDATA%\\LocalMcpTest\\server.log` for subscription and delivery outcomes.
 
 No event can create an arbitrary new chat; ChatGPT delivers an event to the chat that subscribed. No event orchestration beyond this test event is included.
+
+## A0 workflow tools
+
+- `get_a0_task` takes the exact registered A0 chat name supplied with the extension upload. It reports which gate is pending or returns the first task.
+- `confirm_a0_repository_ready` takes the same chat name and a confirmation describing the repository and what A0 checked. Desktop must record chat initialization first. After confirming repository readiness, call `get_a0_task` again.
+
+These tools release the first task only. Restart or reconnect the MCP client to refresh its tool list.
