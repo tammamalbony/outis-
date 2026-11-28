@@ -35,6 +35,10 @@ internal static class Program
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
             "Draft text that differs from the composer hint must remain visible.");
         Console.WriteLine("PASS New chat detection: recognizes a blank view without requiring a welcome phrase.");
+        Require(DesktopChat.DraftMatches("AgentSync\r\ncomposer test\u200B", "AgentSync composer test"),
+            "A wrapped draft with editor padding should pass readback verification.");
+        Require(!DesktopChat.DraftMatches("Other text AgentSync composer test", "AgentSync composer test"),
+            "A matching suffix must not be accepted as the complete test draft.");
         CheckAutoRun().GetAwaiter().GetResult();
 
         const string placeholder = "Work with Codex\r\n\u200B";
@@ -79,6 +83,8 @@ internal static class Program
 
             Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Post");
             Require(DesktopChat.ReadComposer(composer) == draft, "Readback differs from posted text.");
+            Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Retry Post without duplicating");
+            Require(DesktopChat.ReadComposer(composer) == draft, "Retry appended duplicate text.");
             Require(!DesktopChat.HasComposerVoice(composer, window), "Voice must not count when Send is visible.");
             Require(DesktopChat.ReadComposerForCheck(composer, window, out _) == draft,
                 "A visible Send button must keep the real draft readable.");

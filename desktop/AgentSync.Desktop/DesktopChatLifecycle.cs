@@ -21,7 +21,7 @@ internal sealed class DesktopChatLifecycle
         2 => ("Recheck the new chat and locate its unique composer.",
             "Require an empty composer before entering the unique prompt.", "Read the composer and compare it with the full prompt."),
         3 => ("Read the composer through Windows accessibility.",
-            "Compare the entire readback with the generated prompt.", "Advance only on an exact match."),
+            "Compare the entire readback with the generated prompt, allowing editor padding and line wrapping.", "Advance only when every word and the test code match."),
         4 => ("Find the enabled Send button next to the composer.",
             "Require the same exact draft and avoid repeating an uncertain Send.", "Confirm the composer emptied, then verify delivery in Step 6."),
         5 => ("Read the latest submitted message from the chat.",
@@ -62,6 +62,10 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) Post()
     {
+        // Posting a draft can change the toolbar before UI Automation has
+        // finished updating. On retry, verify the unique existing draft first.
+        if (CheckDraft().Ready)
+            return (true, "This run's draft is already present and verified. No text was entered again.");
         var fresh = CheckNewChat();
         return fresh.Ready ? DesktopChat.TestDraft(Prompt, false) : fresh;
     }
@@ -69,9 +73,10 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) CheckDraft()
     {
         var draft = DesktopChat.ReadCurrentComposer();
-        return draft.Supported && draft.Detail == Prompt
-            ? (true, "Composer readback matched the complete test prompt.")
-            : (false, "The composer did not return the exact test prompt.");
+        return draft.Supported && DesktopChat.DraftMatches(draft.Detail, Prompt)
+            ? (true, "Composer readback matched the complete test prompt, allowing editor padding and line wrapping.")
+            : (false, "The composer did not return the test prompt. " +
+                DesktopChat.DraftReadbackDetails(draft.Supported ? draft.Detail : null, Prompt));
     }
 
     internal (bool Ready, string Result) Send()

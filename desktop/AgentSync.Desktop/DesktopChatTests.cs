@@ -338,6 +338,22 @@ internal static partial class DesktopChat
             return (true, appendOnly ? "Empty: only placeholder text or Voice was detected." : "Empty: no draft text.");
         });
 
+    internal static bool DraftMatches(string? actual, string expected)
+    {
+        if (actual is null) return false;
+        static string Canonical(string text) => DesktopChatLifecycle.Normalize(
+            text.Replace("\u200B", "").Replace("\uFEFF", ""));
+        return string.Equals(Canonical(actual), Canonical(expected), StringComparison.Ordinal);
+    }
+
+    internal static string DraftReadbackDetails(string? actual, string expected)
+    {
+        if (actual is null) return "Composer text unavailable.";
+        var marker = expected.LastIndexOf("AGENTSYNC-", StringComparison.Ordinal);
+        var includesMarker = marker >= 0 && actual.Contains(expected[marker..], StringComparison.Ordinal);
+        return $"Expected {expected.Length} characters; read {actual.Length}. Test reply code present: {(includesMarker ? "yes" : "no")}.";
+    }
+
     internal static (bool Supported, string Detail) TestDraft(string prompt, bool clear) =>
         UseTestControl("Composer", (control, window) => ChangeTestDraft(control, window, prompt, clear));
 
@@ -350,7 +366,9 @@ internal static partial class DesktopChat
         var current = ReadComposerForCheck(control, window, out var appendOnly);
         if (!control.Current.IsEnabled || current is null)
             return (false, "Windows did not expose readable composer text.");
-        if (current != expected)
+        if (!clear && DraftMatches(current, prompt))
+            return (true, "This run's draft is already present and verified. No text was entered again.");
+        if (!DraftMatches(current, expected))
             return (false, clear ? "Only this test's exact draft can be cleared." : "The composer must be empty.");
 
         // When only the placeholder or Voice indicates an empty composer, type without
@@ -360,8 +378,8 @@ internal static partial class DesktopChat
         {
             try { ((ValuePattern)pattern).SetValue(replacement); }
             catch (InvalidOperationException) { }
-            if (WaitForComposer(control, replacement)) return (true, result);
-            if (ReadComposer(control) != expected)
+            if (WaitForComposer(window, replacement, out _)) return (true, result);
+            if (!DraftMatches(ReadComposer(control), expected))
                 return (false, "The composer changed unexpectedly. Check it before retrying.");
         }
 
@@ -371,7 +389,7 @@ internal static partial class DesktopChat
         Thread.Sleep(100);
         var focused = AutomationElement.FocusedElement;
         if (GetForegroundWindow() != handle || focused is null ||
-            (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposerForCheck(control, window, out _) != expected)
+            (!focused.Equals(control) && !IsWithin(focused, control)) || !DraftMatches(ReadComposerForCheck(control, window, out _), expected))
             return (false, "Could not verify focus and draft text. Bring ChatGPT forward and retry.");
         if (clear)
         {
@@ -395,16 +413,22 @@ internal static partial class DesktopChat
             if (SendInput((uint)input.Length, input, Marshal.SizeOf<KeyboardInput>()) != input.Length)
                 return (false, "Windows did not deliver the entire draft. Inspect the composer.");
         }
-        return WaitForComposer(control, replacement) ? (true, result) :
-            (false, "Could not verify the new draft text. Check the composer.");
+        return WaitForComposer(window, replacement, out var observed) ? (true, result) :
+            (false, "Could not verify the new draft text. " + DraftReadbackDetails(observed, replacement));
     }
 
-    private static bool WaitForComposer(AutomationElement control, string expected)
+    private static bool WaitForComposer(AutomationElement window, string expected, out string? observed)
     {
-        for (var attempt = 0; attempt < 8; attempt++)
+        observed = null;
+        for (var attempt = 0; attempt < 12; attempt++)
         {
-            if (ReadComposer(control) == expected) return true;
-            Thread.Sleep(75);
+            var fields = FindComposerControls(window);
+            if (fields.Count == 1)
+            {
+                observed = ReadComposer(fields[0]);
+                if (DraftMatches(observed, expected)) return true;
+            }
+            Thread.Sleep(100);
         }
         return false;
     }
@@ -415,7 +439,7 @@ internal static partial class DesktopChat
     internal static (bool Supported, string Detail) SubmitTestDraft(
         AutomationElement composer, AutomationElement window, string prompt)
     {
-        if (ReadComposer(composer) != prompt)
+        if (!DraftMatches(ReadComposer(composer), prompt))
             return (false, "The composer does not contain this run's exact test draft.");
 
         var available = FindTestControls(window, "Send arrow").Where(button => button.Current.IsEnabled).ToArray();
@@ -426,11 +450,11 @@ internal static partial class DesktopChat
             if (nearby.Length > 1) break;
             if (nearby.Length == 1)
             {
-                if (ReadComposer(composer) != prompt)
+                if (!DraftMatches(ReadComposer(composer), prompt))
                     return (false, "The composer changed before Send. Review the draft and try again.");
                 if (!SelectWorkspaceControl(nearby[0], new IntPtr(window.Current.NativeWindowHandle)))
                     return (false, "The enabled Send button could not be activated.");
-                return WaitForComposer(composer, "")
+                return WaitForComposer(window, "", out _)
                     ? (true, "Send activated and composer cleared. Verify the submitted message in ChatGPT.")
                     : (false, "Send was activated, but an empty composer could not be verified. Check the chat before retrying.");
             }
