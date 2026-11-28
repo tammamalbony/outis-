@@ -34,47 +34,47 @@ internal static partial class DesktopChat
         return true;
     }
 
+    private static bool HasCodexWindow()
+    {
+        var processes = Process.GetProcessesByName("Codex");
+        try
+        {
+            return processes.Any(process => process.MainWindowHandle != IntPtr.Zero);
+        }
+        finally
+        {
+            foreach (var process in processes) process.Dispose();
+        }
+    }
+
     internal static DesktopSignals Observe()
     {
         try
         {
             var windows = FindWindows();
             if (windows.Count != 1)
-                return new(windows.Count == 0 ? "Not found" : "Multiple windows", []);
+                return new(windows.Count == 0 ? (HasCodexWindow() ? "Codex detected · open ChatGPT" : "Not found") :
+                    "Multiple windows", [], "Unknown");
 
             var window = AutomationElement.FromHandle(windows[0]);
             var controls = new Dictionary<string, string>();
-            var selectors = new (string Key, ControlType Type, string[] Names)[]
+            foreach (var key in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
             {
-                ("Composer", ControlType.Edit, ["Work with Codex", "Message ChatGPT", "Ask anything", "Prompt"]),
-                ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Start dictation"]),
-                ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
-                ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
-                ("Attachments", ControlType.Button, ["Add files and more", "Add files", "Attach files", "Upload files"])
-            };
-
-            foreach (var (key, type, names) in selectors)
-            {
-                var labels = names.Select(name => (Condition)new PropertyCondition(
-                    AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray();
-                var matches = window.FindAll(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, type),
-                    new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-                    new OrCondition(labels)));
+                var matches = FindTestControls(window, key);
                 controls[key] = matches.Count == 0 ? "Not detected" :
                     matches.Count > 1 ? "Multiple matches" :
                     matches[0].Current.IsEnabled ? "Visible" : "Disabled";
             }
-            return new("Detected", controls);
+            return new("Detected", controls, DetectChatMode(window));
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException or
             System.ComponentModel.Win32Exception)
         {
-            return new("Unavailable", []);
+            return new("Unavailable", [], "Unknown");
         }
     }
 
-    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls);
+    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode);
 
     public static string OpenNewChat()
     {

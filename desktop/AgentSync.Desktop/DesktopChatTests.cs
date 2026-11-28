@@ -9,7 +9,7 @@ internal static partial class DesktopChat
     [
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
         ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex"]),
-        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Start dictation"]),
+        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
         ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
         ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
         ("Attachments", ControlType.Button, ["Add files and more", "Add files", "Attach files", "Upload files"]),
@@ -25,11 +25,43 @@ internal static partial class DesktopChat
         var selector = TestControls.Single(item => item.Label == label);
         var names = selector.Names.Select(name => (Condition)new PropertyCondition(
             AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray();
-        var matchName = names.Length == 1 ? names[0] : new OrCondition(names);
+        Condition matchName = names.Length == 1 ? names[0] : new OrCondition(names);
+        if (label == "Voice")
+        {
+            var help = selector.Names.Select(name => (Condition)new PropertyCondition(
+                AutomationElement.HelpTextProperty, name, PropertyConditionFlags.IgnoreCase));
+            var ids = new[] { "voice-button", "voice-mode-button", "start-voice-button", "composer-voice-button" }
+                .Select(id => (Condition)new PropertyCondition(AutomationElement.AutomationIdProperty, id,
+                    PropertyConditionFlags.IgnoreCase));
+            matchName = new OrCondition(names.Concat(help).Concat(ids).ToArray());
+        }
+        Condition matchType = new PropertyCondition(AutomationElement.ControlTypeProperty, selector.Type);
+        if (label is "Chat mode" or "Work mode")
+            matchType = new OrCondition(matchType,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
         return window.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, selector.Type),
+            matchType,
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
             matchName));
+    }
+
+    private static string DetectChatMode(AutomationElement window)
+    {
+        bool Selected(string label)
+        {
+            var matches = FindTestControls(window, label);
+            if (matches.Count != 1) return false;
+            var control = matches[0];
+            return (control.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
+                    ((SelectionItemPattern)selection).Current.IsSelected) ||
+                   (control.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle) &&
+                    ((TogglePattern)toggle).Current.ToggleState == ToggleState.On);
+        }
+
+        var chat = Selected("Chat mode");
+        var work = Selected("Work mode");
+        return chat == work ? "Unknown" : chat ? "Chat" : "Work";
     }
 
     internal static (bool Supported, string Detail) InspectTestControl(string label) =>
@@ -51,6 +83,12 @@ internal static partial class DesktopChat
         {
             if (!control.Current.IsEnabled)
                 return (false, $"{label} is disabled.");
+            if ((label is "Chat mode" or "Work mode") &&
+                control.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
+            {
+                ((SelectionItemPattern)selection).Select();
+                return (true, $"{label} selection requested. Check live mode status.");
+            }
             if (!control.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
                 return (false, $"{label} does not expose an accessible button action.");
             ((InvokePattern)invoke).Invoke();
@@ -109,6 +147,8 @@ internal static partial class DesktopChat
             var windows = FindWindows();
             if (windows.Count != 1) return (false, "Open exactly one ChatGPT Desktop window.");
             var window = AutomationElement.FromHandle(windows[0]);
+            if (label == "Effort" && DetectChatMode(window) is var mode && mode != "Chat")
+                return (false, mode == "Work" ? "Effort is unavailable in Work mode." : "Select Chat mode to check effort.");
             var matches = FindTestControls(window, label);
             return matches.Count switch
             {

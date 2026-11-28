@@ -154,7 +154,7 @@ public partial class MainWindow
         {
             var snapshot = await Task.Run(DesktopChat.Observe);
             if (statusClosed) return;
-            openChatGptButton.Visibility = snapshot.Window == "Not found" ? Visibility.Visible : Visibility.Collapsed;
+            openChatGptButton.Visibility = (snapshot.Window == "Not found" || snapshot.Window.StartsWith("Codex detected", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
             var found = snapshot.Window == "Detected";
             SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
             foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
@@ -167,10 +167,12 @@ public partial class MainWindow
                     _ => SignalTone.Neutral
                 });
             }
+            foreach (var effort in chatEffortButtons)
+                effort.Visibility = snapshot.Mode == "Chat" ? Visibility.Visible : Visibility.Collapsed;
             if (chatTestLiveStatus is { } live)
             {
                 var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
-                live.Text = string.Join("  ·  ", controls.Prepend($"Window: {snapshot.Window}"));
+                live.Text = string.Join("  ·  ", controls.Prepend($"Mode: {snapshot.Mode}").Prepend($"Window: {snapshot.Window}"));
             }
         }
         finally { refreshingControls = false; }

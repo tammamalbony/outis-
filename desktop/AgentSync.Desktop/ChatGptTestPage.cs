@@ -7,6 +7,7 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
+    private readonly List<Button> chatEffortButtons = [];
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
     private void ShowChatGptTest()
@@ -61,18 +62,23 @@ public partial class MainWindow
         var buttons = new WrapPanel();
         var results = Text("Open ChatGPT Desktop and run a check.", 13, Muted);
         var prompt = NewChatTestPrompt();
-        void Add(string title, Func<string> action)
+        Button Add(string title, Func<string> action)
         {
             var button = Action(title, async () => await RunChatTestAction(buttons, results, action));
             button.Margin = new Thickness(0, 0, 6, 6);
             buttons.Children.Add(button);
+            return button;
         }
 
         Add("Open new chat", DesktopChat.OpenNewChat);
         foreach (var label in new[] { "Chat mode", "Work mode", "Chat menu", "Copy reply", "Stop" })
             Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
         foreach (var (label, index) in new[] { ("Low", 0), ("Medium", 1), ("High", 2) })
-            Add($"Effort: {label}", () => DesktopChat.TestEffort(index).Detail);
+        {
+            var effort = Add($"Effort: {label}", () => DesktopChat.TestEffort(index).Detail);
+            effort.Visibility = Visibility.Collapsed;
+            chatEffortButtons.Add(effort);
+        }
         Add("Post test draft", () => DesktopChat.TestDraft(prompt, false).Detail);
         Add("Clear test draft", () => DesktopChat.TestDraft(prompt, true).Detail);
         Add("Submit test prompt", () => DesktopChat.SendTestDraft(prompt).Detail);
