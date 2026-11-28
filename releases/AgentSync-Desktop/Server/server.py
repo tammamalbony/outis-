@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -98,6 +99,12 @@ def init_db() -> None:
         auth_columns = {column[1] for column in db.execute("PRAGMA table_info(extension_auth)")}
         if "heartbeat_at" not in auth_columns:
             db.execute("ALTER TABLE extension_auth ADD COLUMN heartbeat_at TEXT")
+        if "installation_id" not in auth_columns:
+            db.execute("ALTER TABLE extension_auth ADD COLUMN installation_id TEXT")
+        db.execute("""CREATE TABLE IF NOT EXISTS extension_registrations (
+            installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL, version TEXT NOT NULL,
+            paired_at TEXT NOT NULL, last_seen TEXT NOT NULL, heartbeat_at TEXT, diagnostic_at TEXT
+        )""")
         db.execute("INSERT OR IGNORE INTO extension_auth(id,pairing_used) VALUES(1,1)")
         db.commit()
 
@@ -118,7 +125,33 @@ def extension_pairing_info() -> dict[str, str | None]:
     return {"code": _extension_pairing_code, "expires_at": _extension_pairing_expires}
 
 
-def pair_extension(code: str) -> str | None:
+def extension_registration(origin: str, payload: Any) -> tuple[str, str, str] | None:
+    extension_id = urlsplit(origin).hostname or ""
+    if not isinstance(payload, dict) or not re.fullmatch(r"[a-p]{32}", extension_id):
+        return None
+    installation = payload.get("installation_id")
+    version = payload.get("version")
+    if not isinstance(installation, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", installation):
+        return None
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){0,3}", version) or len(version) > 32:
+        return None
+    return installation, extension_id, version
+
+
+def save_extension_registration(db, registration, now, paired_at, heartbeat_at=None, *, new_pairing=False):
+    installation, extension_id, version = registration
+    db.execute("""INSERT INTO extension_registrations
+        (installation_id,extension_id,version,paired_at,last_seen,heartbeat_at)
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(installation_id) DO UPDATE SET extension_id=excluded.extension_id,
+        version=excluded.version,paired_at=excluded.paired_at,last_seen=excluded.last_seen,
+        heartbeat_at=CASE WHEN ? THEN excluded.heartbeat_at
+            ELSE COALESCE(excluded.heartbeat_at,extension_registrations.heartbeat_at) END,
+        diagnostic_at=CASE WHEN ? THEN NULL ELSE extension_registrations.diagnostic_at END""",
+        (installation, extension_id, version, paired_at, now, heartbeat_at, new_pairing, new_pairing))
+
+
+def pair_extension(code: str, registration=None) -> str | None:
     global _extension_pairing_code
     if not isinstance(code, str) or not code:
         return None
@@ -126,28 +159,41 @@ def pair_extension(code: str) -> str | None:
     digest = hashlib.sha256(code.encode()).hexdigest()
     token = secrets.token_urlsafe(32)
     with db_connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT pairing_hash,pairing_expires,pairing_used FROM extension_auth WHERE id=1").fetchone()
         if not row or row[2] or not row[0] or not hmac.compare_digest(row[0], digest) or not row[1] or row[1] < now:
             return None
-        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=?,heartbeat_at=NULL WHERE id=1", (hashlib.sha256(token.encode()).hexdigest(), now, now))
+        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=?,heartbeat_at=NULL,installation_id=? WHERE id=1",
+            (hashlib.sha256(token.encode()).hexdigest(), now, now, registration[0] if registration else None))
+        if registration:
+            save_extension_registration(db, registration, now, now, new_pairing=True)
         db.commit()
     _extension_pairing_code = None
     record_activity("extension_paired", "Chrome extension paired")
     return token
 
 
-def authorize_extension(token: str, *, heartbeat: bool = False) -> bool:
+def authorize_extension(token: str, *, heartbeat: bool = False, registration=None) -> bool:
     digest = hashlib.sha256(token.encode()).hexdigest()
     now = datetime.now(timezone.utc).isoformat()
     with db_connect() as db:
-        row = db.execute("SELECT token_hash FROM extension_auth WHERE id=1").fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT token_hash,installation_id,paired_at FROM extension_auth WHERE id=1").fetchone()
         if not row or not row[0] or not hmac.compare_digest(row[0], digest):
             return False
-        update = db.execute(
-            "UPDATE extension_auth SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at) WHERE id=1 AND token_hash=?",
-            (now, now if heartbeat else None, digest))
-        db.commit()
-        return update.rowcount == 1
+        installation = row[1]
+        if heartbeat and registration:
+            if installation is not None and installation != registration[0]:
+                return False
+            installation = registration[0]
+            save_extension_registration(db, registration, now, row[2] or now, now)
+        elif installation:
+            db.execute("""UPDATE extension_registrations SET last_seen=?,
+                heartbeat_at=COALESCE(?,heartbeat_at) WHERE installation_id=?""",
+                (now, now if heartbeat else None, installation))
+        db.execute("""UPDATE extension_auth SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at),
+            installation_id=? WHERE id=1""", (now, now if heartbeat else None, installation))
+        return True
 
 
 def queue_extension_item(kind: str, payload: Any, name: str | None = None) -> int:

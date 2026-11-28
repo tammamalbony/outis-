@@ -5,6 +5,7 @@ import {parseRequirements} from './parser';
 
 const api='http://127.0.0.1:8765';
 export const localMcpTokenKey='agentsync.localMcp.token.v1';
+const installationKey = 'agentsync.localMcp.installation.v1';
 const sentRepliesKey='agentsync.localMcp.sentChatReplies.v1';
 const uploads=new Map<string,Promise<{itemId:number;duplicate:boolean}|undefined>>();
 
@@ -13,12 +14,18 @@ let heartbeatRequest: Promise<void> | undefined;
 export function sendLocalMcpHeartbeat(): Promise<void> {
   if (heartbeatRequest) return heartbeatRequest;
   heartbeatRequest = (async () => {
-    const stored = await browser.storage.local.get(localMcpTokenKey);
+    const stored = await browser.storage.local.get([localMcpTokenKey, installationKey]);
     const token = stored[localMcpTokenKey];
     if (typeof token !== 'string' || !token) return;
+    let installation = stored[installationKey];
+    if (typeof installation !== 'string') {
+      installation = crypto.randomUUID();
+      await browser.storage.local.set({[installationKey]: installation});
+    }
     const response = await fetch(api + '/api/extension/heartbeat', {
       method: 'POST',
-      headers: {Authorization: 'Bearer ' + token},
+      headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+      body: JSON.stringify({installation_id: installation, version: browser.runtime.getManifest().version}),
       cache: 'no-store',
       signal: AbortSignal.timeout(4500),
     });

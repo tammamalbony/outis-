@@ -24,6 +24,12 @@
     .dashboard-content > [hidden]{display:none}
     .dashboard-content > .data-controls,.dashboard-content .stats{margin-top:0}
     @media(max-width:650px){.dashboard-layout{grid-template-columns:minmax(0,1fr)}.sidebar{position:static;grid-template-columns:repeat(2,minmax(0,1fr))}}
+    .registration-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));gap:12px}
+    .registration-card{background:#152139;border:1px solid #3c5a83;border-radius:14px;padding:14px}
+    .registration-card h4{margin:0;font-size:15px}
+    .registration-card dl{margin:12px 0 0;display:grid;grid-template-columns:1fr 1.5fr;gap:6px 9px;font-size:13px}
+    .registration-card dt{color:#a9bfd8}
+    .registration-card dd{margin:0;overflow-wrap:anywhere}
   </style>
 </head>
 <body>
@@ -40,6 +46,7 @@
       <nav class="card sidebar" aria-label="Server navigation">
         <a href="#overview" aria-current="page">Overview</a>
         <a href="#pairing">Chrome pairing</a>
+        <a href="#extensions">Registered extensions</a>
         <a href="#activity-log">Activity</a>
         <a href="#data">Server data</a>
       </nav>
@@ -75,6 +82,16 @@
           <div class="button-row"><button type="button" class="btn" id="newPairCode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 2M4 16l2 2a7 7 0 0 0 12.4-3"/></svg>New code</button></div>
           <p class="hint">Code expires after 10 minutes. Keep the local server running for Chrome to stay connected.</p>
         </article>
+    <section id="extensions" class="card panel view" hidden aria-labelledby="extensions-title">
+      <div class="panel-head">
+        <h3 class="panel-title" id="extensions-title">Registered extensions</h3>
+        <button id="refreshRegistrations" type="button" class="btn secondary">Refresh</button>
+      </div>
+      <p>The server accepts one active pairing. Older registrations stay visible after their pairing is replaced.</p>
+      <p id="registrationStatus" role="status">Loading registrations…</p>
+      <div id="registrationList" class="registration-list"></div>
+    </section>
+
     <section id="data" class="card data-controls view" hidden aria-labelledby="data-title">
       <div class="panel-head"><h3 class="panel-title" id="data-title">Server data</h3><span class="live-tag">Export · Import</span></div>
       <p>Export a private backup of messages, events, subscriptions, activity, and extension queues. Import replaces those records and resets Chrome pairing.</p>
@@ -106,6 +123,62 @@
     const when=s=>{if(!s)return"—";const d=new Date(s);return Number.isNaN(d.getTime())?s:d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"})};
     const iconFor=action=>{const a=action.toLowerCase();if(a.includes("event"))return'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg>';if(a.includes("message")||a.includes("extension"))return'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 1 1 20 11.5Z"/></svg>';return'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 14-5l2 2M20 12a8 8 0 0 1-14 5l-2-2"/><path d="M20 4v5h-5M4 20v-5h5"/></svg>'};
     let replacementCodeVisible=false,replacementCodeGeneratedAt=null;
+    let registrationRefreshPending = false;
+    async function refreshRegistrations() {
+      if (registrationRefreshPending) return;
+      registrationRefreshPending = true;
+      const status = document.getElementById("registrationStatus");
+      const list = document.getElementById("registrationList");
+      const field = (element, value) => {
+        const node = document.createElement(element);
+        node.textContent = value;
+        return node;
+      };
+      const time = value => value ? new Date(value).toLocaleString() : "Not reported";
+      try {
+        const reply = await fetch("/api/extension-registrations", {cache:"no-store"});
+        if (!reply.ok) throw new Error(`Server returned HTTP ${reply.status}.`);
+        const {extensions} = await reply.json();
+        status.textContent = extensions.length
+          ? `${extensions.length} registered · ${extensions.filter(entry => entry.active).length} active`
+          : "No extensions registered. Open Chrome pairing to pair AgentSync.";
+        list.replaceChildren(...extensions.map(entry => {
+          const card = document.createElement("article");
+          card.className = "registration-card";
+          const heading = field("h4", "AgentSync Chrome extension");
+          const heartbeatAge = Date.now() - Date.parse(entry.heartbeat_at ?? "");
+          const fresh = heartbeatAge >= 0 && heartbeatAge < 120000;
+          const state = !entry.active ? "Previously paired" : !entry.installation_id
+            ? "Paired · identity pending" : fresh ? "Active · heartbeat received" : "Active · heartbeat not recent";
+          const badge = field("p", state);
+          const details = document.createElement("dl");
+          const fields = [
+            ["Installation", entry.installation_id || "Waiting for updated extension"],
+            ["Chrome extension ID", entry.extension_id || "Not reported"],
+            ["Version", entry.version || "Not reported"],
+            ["Paired", time(entry.paired_at)], ["Last contact", time(entry.last_seen)],
+            ["Last heartbeat", time(entry.heartbeat_at)], ["Last readiness reply", time(entry.diagnostic_at)],
+          ];
+          for (const [label, value] of fields) details.append(field("dt", label), field("dd", value));
+          card.append(heading, badge, details);
+          return card;
+        }));
+      } catch (error) {
+        status.textContent = `Could not load registrations. ${error.message}`;
+        list.replaceChildren();
+      } finally {
+        registrationRefreshPending = false;
+      }
+    }
+    document.getElementById("refreshRegistrations").addEventListener("click", refreshRegistrations);
+    window.addEventListener("hashchange", () => {
+      if (location.hash === "#extensions") refreshRegistrations();
+    });
+    if (location.hash === "#extensions") refreshRegistrations();
+    setInterval(() => {
+      if (location.hash === "#extensions") refreshRegistrations();
+    }, 5000);
+
     async function refresh(){try{const r=await fetch("/api/status",{cache:"no-store"});if(!r.ok)throw new Error("Status unavailable");const x=await r.json();const fresh=(value,seconds)=>{const age=Date.now()-Date.parse(value??"");return age>=-1000&&age<seconds*1000};const mcpOnline=x.server.online;const desktopHeartbeat=fresh(x.desktop.last_seen,15);const extensionHeartbeat=fresh(x.extension.heartbeat_at,90);const live=document.getElementById("live");live.classList.add("online");document.getElementById("liveText").textContent="Local server online";document.getElementById("serverValue").innerHTML=mcpOnline?'<span class="badge">● Online</span>':'<span class="badge off">● Idle</span>';document.getElementById("serverSub").textContent=x.server.last_seen?"Last MCP heartbeat "+when(x.server.last_seen):"No MCP heartbeat received";document.getElementById("messageValue").textContent=x.message?.message||"No message yet";document.getElementById("messageSub").textContent=x.message?.received_at?"Received "+when(x.message.received_at):"No message received";document.getElementById("eventValue").textContent=`${x.events.pending} pending · ${x.events.delivered} delivered`;document.getElementById("eventSub").textContent=`${x.events.failed} failed · ${x.events.no_subscribers} without subscriber · ${x.events.unknown} older`;document.getElementById("extensionValue").innerHTML=x.extension.paired?'<span class="badge">● Paired</span>':'<span class="badge off">● Not paired</span>';document.getElementById("extensionSub").textContent=`${x.extension.pending_outbound} queued · ${x.extension.received_items} received${x.extension.last_seen?" · Last contact "+when(x.extension.last_seen):""}`;document.getElementById("flowDesktop").textContent=desktopHeartbeat?"Heartbeat detected":"Awaiting heartbeat";document.getElementById("flowServer").textContent=mcpOnline?"Online · MCP reachable":"HTTP online · MCP heartbeat unavailable";document.getElementById("flowExtension").textContent=x.extension.paired?(extensionHeartbeat?"Heartbeat detected":"Paired · awaiting heartbeat"):"Not paired · Waiting for Chrome";const pb=document.getElementById("pairBadge");pb.textContent=x.extension.paired?"Paired":"Not paired";pb.className=x.extension.paired?"badge":"badge off";if(x.extension.paired&&replacementCodeGeneratedAt&&Date.parse(x.extension.paired_at)>=replacementCodeGeneratedAt){replacementCodeVisible=false;replacementCodeGeneratedAt=null;document.getElementById("pairCode").textContent="Pairing code used"}const showCode=!x.extension.paired||replacementCodeVisible;document.querySelector(".pair-copy").textContent=showCode?"Load the extension in Chrome, then enter this one-time code in the Local MCP bridge tab.":"Chrome is paired. Create a new code only when pairing another Chrome install.";document.querySelector(".code-box").classList.toggle("hidden",!showCode);document.getElementById("newPairCode").textContent=x.extension.paired?"Pair another Chrome install":"Create a new code";const a=document.getElementById("activity");a.innerHTML=x.activity.length?x.activity.map(v=>`<div class="activity-row"><div class="activity-icon">${iconFor(v.action)}</div><div class="activity-time">${esc(when(v.time))}</div><div><div class="activity-action">${esc(v.action.replaceAll("_"," "))}</div>${v.detail?`<div class="activity-detail">${esc(v.detail)}</div>`:""}</div></div>`).join(""):'<div class="empty">No recent activity.</div>'}catch(e){document.getElementById("live").classList.remove("online");document.getElementById("liveText").textContent="Dashboard cannot reach the local data store"}}
     const dataHint=document.getElementById("dataHint"),importFile=document.getElementById("importFile"),importButton=document.getElementById("importData");
     importFile.addEventListener("change",()=>{importButton.disabled=!importFile.files?.length;dataHint.classList.remove("error");dataHint.textContent=importFile.files?.[0]?`Selected ${importFile.files[0].name}. Import will replace current data.`:"Exports are also saved in the Desktop AgentSync Desktop MCP data folder."});
