@@ -7,6 +7,7 @@ internal static partial class DesktopChat
 {
     internal static readonly (string Label, ControlType Type, string[] Names)[] TestControls =
     [
+        ("Workspace", ControlType.Button, ["ChatGPT", "Codex"]),
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
         ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex"]),
         ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
@@ -56,6 +57,9 @@ internal static partial class DesktopChat
             .Cast<AutomationElement>()
             .Select(control => (Control: control, Name: WorkspaceName(control.Current.Name)))
             .Where(item => item.Name is not null).ToArray();
+        var explicitSwitcher = buttons.Where(item => item.Control.Current.Name.StartsWith(
+            "Switch mode, current mode:", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (explicitSwitcher.Length == 1) return (explicitSwitcher[0].Control, explicitSwitcher[0].Name!);
         var expandable = buttons.Where(item =>
             item.Control.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)).ToArray();
         if (expandable.Length == 1) return (expandable[0].Control, expandable[0].Name!);
@@ -69,7 +73,8 @@ internal static partial class DesktopChat
         {
             if (normalized.Equals(workspace, StringComparison.OrdinalIgnoreCase) ||
                 normalized.Equals($"Switch workspace: {workspace}", StringComparison.OrdinalIgnoreCase) ||
-                normalized.Equals($"Current workspace: {workspace}", StringComparison.OrdinalIgnoreCase))
+                normalized.Equals($"Current workspace: {workspace}", StringComparison.OrdinalIgnoreCase) ||
+                normalized.Equals($"Switch mode, current mode: {workspace}", StringComparison.OrdinalIgnoreCase))
                 return workspace;
         }
         return null;
@@ -125,7 +130,8 @@ internal static partial class DesktopChat
                     {
                         var label = string.Join(" ", control.Current.Name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
                         return string.Equals(label, target, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(label, $"{target} {description}", StringComparison.OrdinalIgnoreCase);
+                            string.Equals(label, $"{target} {description}", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(label, $"{target}, {description}", StringComparison.OrdinalIgnoreCase);
                     }).ToArray();
                 if (matches.Length == 1)
                 {
@@ -255,6 +261,12 @@ internal static partial class DesktopChat
                 return (false, $"{label} is not available in Codex.");
             if (label == "Effort" && DetectChatMode(window) is var mode && mode != "Chat")
                 return (false, mode == "Work" ? "Effort is unavailable in Work mode." : "Select Chat mode to check effort.");
+            if (label == "Workspace")
+            {
+                var (switcher, workspace) = FindWorkspaceSwitcher(window);
+                if (switcher is null) return (false, "Workspace switcher not detected. Show the app sidebar.");
+                return (true, $"Active workspace: {workspace}.");
+            }
             if (label == "Voice" && FindTestControls(window, "Send arrow").Count > 0)
                 return (false, "Voice is hidden while Send is visible.");
             var matches = FindTestControls(window, label);

@@ -42,47 +42,92 @@ public partial class MainWindow
     private UIElement BuildChatTestLiveStatus()
     {
         chatTestLiveStatus = Text("Checking the ChatGPT window…", 13, Muted);
-        var live = Card(Stack(Text("ChatGPT Desktop", 17, Ink, true), chatTestLiveStatus), 14);
+        var title = ChatTestCaption("\uE770", "ChatGPT Desktop");
+        var live = Card(Stack(title, chatTestLiveStatus), 14);
         live.Margin = new Thickness(0, 0, 0, 9);
-        var diagnostics = Text("Run a scan to see which controls Windows exposes.", 13, Muted);
-        var scan = new WrapPanel { Margin = new Thickness(0, 8, 0, 6) };
-        scan.Children.Add(Action("Scan controls", async () => await RunChatTestAction(scan, diagnostics,
-            () => string.Join(Environment.NewLine, DesktopChat.TestControls.Select(control =>
-                $"{control.Label}: {DesktopChat.InspectTestControl(control.Label).Detail}")))));
-        scan.Children.Add(Action("Copy diagnostics", () => Copy(diagnostics.Text, "ChatGPT diagnostics copied.")));
+        var diagnostics = new StackPanel();
+        var diagnosticStatus = Text("Scan to see the controls Windows exposes.", 13, Muted);
+        var scanActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 6) };
+        var report = "";
+        var copy = Action("Copy diagnostics", () => Copy(report, "ChatGPT diagnostics copied."));
+        copy.IsEnabled = false;
+        scanActions.Children.Add(Action("Scan controls", async () =>
+        {
+            await RunChatTestAction(scanActions, diagnosticStatus, async () =>
+            {
+                var results = await Task.Run(() => DesktopChat.TestControls.Select(control =>
+                    (control.Label, Check: DesktopChat.InspectTestControl(control.Label))).ToArray());
+                diagnostics.Children.Clear();
+                foreach (var (label, check) in results)
+                {
+                    var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
+                    var icon = Glyph(check.Supported ? "\uE73E" : "\uE946", 14);
+                    icon.Foreground = ColorBrush(check.Supported ? "#62D8A6" : "#FFBE7A");
+                    icon.Margin = new Thickness(0, 0, 8, 0);
+                    row.Children.Add(icon);
+                    row.Children.Add(Stack(Text(label, 13, Ink, true), Text(check.Detail, 12, Muted)));
+                    diagnostics.Children.Add(row);
+                }
+                report = string.Join(Environment.NewLine, results.Select(item => $"{item.Label}: {item.Check.Detail}"));
+                copy.IsEnabled = true;
+                return $"{results.Count(item => item.Check.Supported)} of {results.Length} controls detected.";
+            });
+        }));
+        copy.Margin = new Thickness(6, 0, 0, 0);
+        scanActions.Children.Add(copy);
         var details = new Expander
         {
             Header = "Controls and diagnostics",
             Foreground = Ink,
-            Content = Stack(BuildChatTestControls(), scan, diagnostics)
+            Content = Stack(BuildChatTestControls(), ChatTestCaption("\uE9D9", "Control scan"),
+                scanActions, diagnosticStatus, diagnostics)
         };
         return Stack(live, Card(details, 14));
     }
 
     private UIElement BuildChatTestControls()
     {
-        var panel = new StackPanel { Margin = new Thickness(12) };
-        var buttons = new WrapPanel();
-        var results = Text("Open ChatGPT Desktop and run a check.", 13, Muted);
+        var panel = new StackPanel { Margin = new Thickness(0, 8, 0, 12) };
+        var actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var draftActions = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var results = Text("Use a fresh conversation to test the composer.", 13, Muted);
         var prompt = NewChatTestPrompt();
-        Button Add(string title, Func<string> action)
+        var promptInput = Input(prompt, "Generated test prompt");
+        promptInput.IsReadOnly = true;
+        void Add(WrapPanel group, string icon, string label, Func<string> action)
         {
-            var button = Action(title, async () => await RunChatTestAction(buttons, results, action));
+            var button = Action(label, async () => await RunChatTestAction(panel, results, action));
+            button.Content = ChatTestCaption(icon, label, 13);
+            System.Windows.Automation.AutomationProperties.SetName(button, label);
             button.Margin = new Thickness(0, 0, 6, 6);
-            buttons.Children.Add(button);
-            return button;
+            group.Children.Add(button);
         }
 
-        Add("Open new chat", DesktopChat.OpenNewChat);
-        foreach (var label in new[] { "Chat menu", "Copy reply", "Stop" })
-            Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
-        Add("Post test draft", () => DesktopChat.TestDraft(prompt, false).Detail);
-        Add("Clear test draft", () => DesktopChat.TestDraft(prompt, true).Detail);
-        Add("Submit test prompt", () => DesktopChat.SendTestDraft(prompt).Detail);
-        panel.Children.Add(Text("Control checks target the open ChatGPT window. Use a fresh chat for draft and submit checks.", 13, Muted));
-        panel.Children.Add(buttons);
+        Add(actions, "\uE710", "New chat", DesktopChat.OpenNewChat);
+        Add(actions, "\uE712", "Chat menu", () => DesktopChat.InvokeTestControl("Chat menu").Detail);
+        Add(actions, "\uE8C8", "Copy reply", () => DesktopChat.InvokeTestControl("Copy reply").Detail);
+        Add(actions, "\uE73B", "Stop", () => DesktopChat.InvokeTestControl("Stop").Detail);
+        Add(draftActions, "\uE70F", "Post draft", () => DesktopChat.TestDraft(prompt, false).Detail);
+        Add(draftActions, "\uE74D", "Clear draft", () => DesktopChat.TestDraft(prompt, true).Detail);
+        Add(draftActions, "\uE724", "Send test", () => DesktopChat.SendTestDraft(prompt).Detail);
+        panel.Children.Add(ChatTestCaption("\uE8BD", "Conversation"));
+        panel.Children.Add(actions);
+        panel.Children.Add(ChatTestCaption("\uE8A5", "Test composer"));
+        panel.Children.Add(promptInput);
+        panel.Children.Add(draftActions);
         panel.Children.Add(results);
         return panel;
+    }
+
+    private static StackPanel ChatTestCaption(string glyph, string label, int size = 15)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        var icon = Glyph(glyph, size);
+        icon.Foreground = ColorBrush("#61D8FF");
+        icon.Margin = new Thickness(0, 0, 7, 0);
+        row.Children.Add(icon);
+        row.Children.Add(Text(label, size, Ink, true));
+        return row;
     }
 
     private UIElement BuildChatTestWizard(bool detailed)
