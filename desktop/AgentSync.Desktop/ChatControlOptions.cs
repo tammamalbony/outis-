@@ -35,7 +35,10 @@ public partial class MainWindow
                 await Apply(() => DesktopChat.SwitchWorkspace(target));
         });
         workspaceApply.IsEnabled = false;
-        workspace.SelectionChanged += (_, _) => workspaceApply.IsEnabled = workspace.SelectedIndex >= 0;
+        var activeWorkspace = "Unknown";
+        void RefreshWorkspaceAction() =>
+            workspaceApply.IsEnabled = workspace.SelectedItem is string selected && selected != activeWorkspace;
+        workspace.SelectionChanged += (_, _) => RefreshWorkspaceAction();
         var modeApply = Action("Apply mode", async () =>
         {
             if (mode.SelectedItem is string target)
@@ -86,8 +89,13 @@ public partial class MainWindow
             state.Text = snapshot.Window == "Detected"
                 ? $"Active workspace · {snapshot.Workspace}" + (snapshot.Workspace == "ChatGPT" ? $" · Mode {snapshot.Mode}" : "")
                 : snapshot.Window;
-            modeGroup.Visibility = snapshot.Workspace == "ChatGPT" ? Visibility.Visible : Visibility.Collapsed;
-            effortGroup.Visibility = snapshot.Mode == "Chat" ? Visibility.Visible : Visibility.Collapsed;
+            if (activeWorkspace != snapshot.Workspace || workspace.SelectedIndex < 0)
+                workspace.SelectedItem = snapshot.Workspace;
+            activeWorkspace = snapshot.Workspace;
+            RefreshWorkspaceAction();
+            modeGroup.Visibility = snapshot.Workspace == "ChatGPT" && snapshot.Conversation?.IsNew == true
+                ? Visibility.Visible : Visibility.Collapsed;
+            effortGroup.Visibility = snapshot.Workspace == "ChatGPT" && snapshot.Mode == "Chat" ? Visibility.Visible : Visibility.Collapsed;
         };
         return panel;
     }

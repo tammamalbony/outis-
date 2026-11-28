@@ -68,7 +68,9 @@ internal static partial class DesktopChat
             if (controls["Send arrow"] is "Visible" or "Disabled" or "Multiple matches")
                 controls["Voice"] = "Hidden while Send is visible";
             var workspace = FindWorkspaceSwitcher(window).Workspace;
-            return new("Detected", controls, workspace == "ChatGPT" ? DetectChatMode(window) : "Unknown", workspace);
+            var conversation = ReadConversation(window);
+            return new("Detected", controls, workspace == "ChatGPT" ? DetectChatMode(window) : "Unknown",
+                workspace, conversation);
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException or
             System.ComponentModel.Win32Exception)
@@ -77,7 +79,7 @@ internal static partial class DesktopChat
         }
     }
 
-    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace);
+    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace, ConversationSnapshot? Conversation = null);
 
     public static string OpenNewChat()
     {
@@ -125,10 +127,10 @@ internal static partial class DesktopChat
         try
         {
             var window = AutomationElement.FromHandle(handle);
-            var field = SearchControl(window, ControlType.ComboBox, "Command menu") ?? SearchControl(window, ControlType.Edit, "Command menu");
+            var field = FindChatSearchField(window);
             if (field is null)
             {
-                var button = SearchControl(window, ControlType.Button, "Search");
+                var button = SearchControl(window, ControlType.Button, "Search") ?? SearchControl(window, ControlType.Button, "Search chats");
                 if (button is null)
                     return "Open the Search panel in ChatGPT Desktop and try again.";
 
@@ -156,17 +158,24 @@ internal static partial class DesktopChat
                 for (var i = 0; i < 15 && field is null; i++)
                 {
                     Thread.Sleep(100);
-                    field = SearchControl(window, ControlType.ComboBox, "Command menu") ?? SearchControl(window, ControlType.Edit, "Command menu");
+                    field = FindChatSearchField(window);
                 }
             }
 
-            if (field is null || field.Current.HelpText != "Search ChatGPT" ||
+            if (field is null ||
                 !field.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
                 return "The ChatGPT search box could not be verified. Open Search and try again.";
 
             var value = (ValuePattern)pattern;
             if (value.Current.IsReadOnly)
                 return "The ChatGPT search box is read-only.";
+            try
+            {
+                value.SetValue(query);
+                if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
+                    return "Search text entered. Choose a result in ChatGPT Desktop.";
+            }
+            catch (InvalidOperationException) { }
             SetForegroundWindow(handle);
             field.SetFocus();
             Thread.Sleep(125);
@@ -195,6 +204,17 @@ internal static partial class DesktopChat
         {
             return "ChatGPT Desktop Search became unavailable. Reopen Search and try again.";
         }
+    }
+
+    private static AutomationElement? FindChatSearchField(AutomationElement window)
+    {
+        foreach (var name in new[] { "Search chats", "Search ChatGPT", "Search", "Command menu" })
+        {
+            var field = SearchControl(window, ControlType.ComboBox, name) ??
+                SearchControl(window, ControlType.Edit, name);
+            if (field is not null) return field;
+        }
+        return null;
     }
 
     private static AutomationElement? SearchControl(AutomationElement window, ControlType type, string name)

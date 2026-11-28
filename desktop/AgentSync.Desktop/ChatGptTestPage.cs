@@ -14,8 +14,6 @@ public partial class MainWindow
     {
         var navigation = new WrapPanel { Margin = new Thickness(0, 14, 0, 10) };
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var options = BuildChatOptions(out var update);
-        updateTestOptions = update;
         var live = BuildChatTestLiveStatus();
         var detector = BuildChatTestWizard(false);
         var walkthrough = BuildChatTestWizard(true);
@@ -33,7 +31,6 @@ public partial class MainWindow
                 ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
         }
         Page.Children.Add(navigation);
-        Page.Children.Add(Card(options, 12));
         Page.Children.Add(content);
         Select(live);
         RefreshLiveStatus();
@@ -44,6 +41,10 @@ public partial class MainWindow
         var tiles = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
         var signals = new (string Label, string Icon, Func<DesktopChat.DesktopSignals, string> Read)[]
         {
+            ("Conversation", "\uE8BD", snapshot => snapshot.Conversation is { IsNew: true }
+                ? "New chat" : snapshot.Conversation?.Title ?? "Not detected"),
+            ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is null ? "Not detected" : "Detected"),
+            ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is null ? "Not detected" : "Detected"),
             ("Window", "\uE770", snapshot => snapshot.Window),
             ("Workspace", "\uE8AB", snapshot => snapshot.Workspace),
             ("Mode", "\uE713", snapshot => snapshot.Mode),
@@ -61,6 +62,7 @@ public partial class MainWindow
             icon.Margin = new Thickness(0, 0, 6, 0);
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var value = Text("Checking…", 11, Muted);
+            value.MaxWidth = 190;
             row.Children.Add(icon);
             row.Children.Add(Stack(Text(label, 11, Ink, true), value));
             var tile = Card(row, 7);
@@ -77,7 +79,7 @@ public partial class MainWindow
                 value.Text = status == "Hidden while Send is visible" ? "Hidden" : status;
                 var tone = status switch
                 {
-                    "Visible" or "Detected" or "ChatGPT" or "Codex" or "Chat" or "Work" => "#62D8A6",
+                    "Visible" or "Detected" or "New chat" or "ChatGPT" or "Codex" or "Chat" or "Work" => "#62D8A6",
                     "Unknown" or "Disabled" or "Multiple matches" or "Unavailable" => "#FFBE7A",
                     _ => "#C6C6C6"
                 };
@@ -122,14 +124,13 @@ public partial class MainWindow
         }));
         copy.Margin = new Thickness(6, 0, 0, 0);
         scanActions.Children.Add(copy);
-        var details = new Expander
-        {
-            Header = "Controls and diagnostics",
-            Foreground = Ink,
-            Content = Stack(BuildChatTestControls(), ChatTestCaption("\uE9D9", "Control scan"),
-                scanActions, diagnosticStatus, diagnostics)
-        };
-        return Stack(live, Card(details, 14));
+        var options = BuildChatOptions(out var update);
+        updateTestOptions = update;
+        var controlsCard = Card(Stack(ChatTestCaption("\uE713", "Controls"), options, BuildChatTestControls()), 14);
+        controlsCard.Margin = new Thickness(0, 0, 0, 9);
+        var diagnosticsCard = Card(Stack(ChatTestCaption("\uE9D9", "Diagnostics"),
+            scanActions, diagnosticStatus, diagnostics), 14);
+        return Stack(live, controlsCard, diagnosticsCard);
     }
 
     private UIElement BuildChatTestControls()
@@ -152,13 +153,44 @@ public partial class MainWindow
 
         Add(actions, "\uE710", "New chat", DesktopChat.OpenNewChat);
         Add(actions, "\uE712", "Chat menu", () => DesktopChat.InvokeTestControl("Chat menu").Detail);
-        Add(actions, "\uE8C8", "Copy reply", () => DesktopChat.InvokeTestControl("Copy reply").Detail);
+
         Add(actions, "\uE73B", "Stop", () => DesktopChat.InvokeTestControl("Stop").Detail);
         Add(draftActions, "\uE70F", "Post draft", () => DesktopChat.TestDraft(prompt, false).Detail);
         Add(draftActions, "\uE74D", "Clear draft", () => DesktopChat.TestDraft(prompt, true).Detail);
         Add(draftActions, "\uE724", "Send test", () => DesktopChat.SendTestDraft(prompt).Detail);
+        async Task CopyConversationText(bool response)
+        {
+            if (chatTestBusy || openingChat) return;
+            panel.IsEnabled = false;
+            chatTestBusy = true;
+            openingChat = true;
+            try
+            {
+                var conversation = await Task.Run(DesktopChat.ReadCurrentConversation);
+                var text = response ? conversation?.LastResponse : conversation?.LastMessage;
+                var name = response ? "response" : "submitted message";
+                if (string.IsNullOrWhiteSpace(text)) results.Text = $"No {name} could be read from this chat.";
+                else Copy(text, $"Last {name} copied.");
+            }
+            finally
+            {
+                panel.IsEnabled = true;
+                chatTestBusy = false;
+                openingChat = false;
+            }
+        }
+        var copyActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        foreach (var (label, response) in new[] { ("Copy last submitted message", false), ("Copy last response", true) })
+        {
+            var button = Action(label, async () => await CopyConversationText(response));
+            button.Content = ChatTestCaption("\uE8C8", label, 13);
+            System.Windows.Automation.AutomationProperties.SetName(button, label);
+            button.Margin = new Thickness(0, 0, 6, 5);
+            copyActions.Children.Add(button);
+        }
         panel.Children.Add(ChatTestCaption("\uE8BD", "Conversation"));
         panel.Children.Add(actions);
+        panel.Children.Add(copyActions);
         panel.Children.Add(ChatTestCaption("\uE8A5", "Test composer"));
         panel.Children.Add(promptInput);
         panel.Children.Add(draftActions);
