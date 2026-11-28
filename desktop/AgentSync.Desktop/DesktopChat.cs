@@ -138,20 +138,34 @@ internal static partial class DesktopChat
         {
             var window = AutomationElement.FromHandle(handle);
             var field = FindChatSearchField(window);
+            AutomationElement? button = null;
             if (field is null)
             {
-                var button = SearchControl(window, ControlType.Button, "Search") ?? SearchControl(window, ControlType.Button, "Search chats");
+                var attempts = verifyAbsence ? 36 : 1;
+                for (var i = 0; i < attempts && field is null; i++)
+                {
+                    button = SearchControl(window, ControlType.Button, "Search") ??
+                        SearchControl(window, ControlType.Button, "Search chats");
+                    if (button is not null || i == attempts - 1) break;
+                    Thread.Sleep(150);
+                    window = AutomationElement.FromHandle(handle);
+                    field = FindChatSearchField(window);
+                }
+            }
+            if (field is null)
+            {
                 if (button is null)
-                    return "Open the Search panel in ChatGPT Desktop and try again.";
+                    return verifyAbsence
+                        ? "Search did not become available after cleanup. Show the ChatGPT sidebar and retry Step 12."
+                        : "Open the Search panel in ChatGPT Desktop and try again.";
 
                 SetForegroundWindow(handle);
-                if (GetForegroundWindow() != handle)
-                    return "Bring ChatGPT Desktop forward and open Search, then try again.";
-
                 if (button.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
                     ((InvokePattern)action).Invoke();
                 else
                 {
+                    if (GetForegroundWindow() != handle)
+                        return "Bring ChatGPT Desktop forward and open Search, then try again.";
                     button.SetFocus();
                     Thread.Sleep(125);
                     if (GetForegroundWindow() != handle)
@@ -165,7 +179,7 @@ internal static partial class DesktopChat
                         return "Open Search in ChatGPT Desktop and try again.";
                 }
 
-                for (var i = 0; i < 15 && field is null; i++)
+                for (var i = 0; i < (verifyAbsence ? 30 : 15) && field is null; i++)
                 {
                     Thread.Sleep(100);
                     field = FindChatSearchField(window);
@@ -267,12 +281,16 @@ internal static partial class DesktopChat
         }
         if (results.Count == 0)
         {
-            if (verifyAbsence && containers.Any(container => container.FindFirst(TreeScope.Descendants,
+            if (verifyAbsence && FindChatSearchField(window) is { } activeField &&
+                activeField.TryGetCurrentPattern(ValuePattern.Pattern, out var activeValue) &&
+                ((ValuePattern)activeValue).Current.Value == query && containers.Any(container => container.FindFirst(TreeScope.Descendants,
                 new AndCondition(new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
                     new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "No results"),
                         new PropertyCondition(AutomationElement.NameProperty, "No results found"),
                         new PropertyCondition(AutomationElement.NameProperty, "No conversations found")))) is not null))
                 return "Search confirmed no results for the exact title.";
+            if (verifyAbsence)
+                return "No exact title is visible, but the search panel did not explicitly confirm no results. Deletion is not yet verified.";
             return scanned > 0
                 ? "Search returned rows, but none exposed the exact title."
                 : "No selectable chat rows were exposed by Windows search.";
