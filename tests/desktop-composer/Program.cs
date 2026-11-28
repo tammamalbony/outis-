@@ -16,11 +16,11 @@ internal static class Program
         }
 
         const string placeholder = "Work with Codex";
-        Require(DesktopChat.NormalizeComposerText(placeholder, placeholder, true, out var recognized) == "" &&
+        Require(DesktopChat.NormalizeComposerText(placeholder, out var recognized) == "" &&
             recognized, "A confirmed composer placeholder must read as empty.");
-        Require(DesktopChat.NormalizeComposerText(placeholder, placeholder, false, out recognized) == placeholder &&
-            !recognized, "A draft matching a placeholder must be preserved without placeholder evidence.");
-        Require(DesktopChat.NormalizeComposerText(" \r\n\u200B", placeholder, false, out _) == "",
+        Require(DesktopChat.NormalizeComposerText("Work with Codex tomorrow", out recognized) == "Work with Codex tomorrow" &&
+            !recognized, "A draft that contains a placeholder phrase must be preserved.");
+        Require(DesktopChat.NormalizeComposerText(" \r\n\u200B", out _) == "",
             "Invisible editor markers must read as empty.");
         Console.WriteLine("PASS Empty composer: recognized placeholder and invisible markers.");
         using var fixture = Process.Start(new ProcessStartInfo(Environment.ProcessPath!)

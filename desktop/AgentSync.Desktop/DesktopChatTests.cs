@@ -255,20 +255,17 @@ internal static partial class DesktopChat
         else if (control.TryGetCurrentPattern(TextPattern.Pattern, out var text))
             raw = ((TextPattern)text).DocumentRange.GetText(4096).TrimEnd('\r', '\n');
 
-        var label = control.Current.Name;
-        var hasPlaceholderText = raw == label && IsComposerPlaceholder(label) &&
-            control.FindFirst(TreeScope.Children, new AndCondition(
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
-                new PropertyCondition(AutomationElement.NameProperty, label))) is not null;
-        return NormalizeComposerText(raw, label, hasPlaceholderText, out placeholder);
+        // The ChatGPT accessibility provider can expose only the placeholder
+        // in ValuePattern, with no corresponding name, help text, or child.
+        return NormalizeComposerText(raw, out placeholder);
     }
 
     private static bool IsComposerPlaceholder(string label) =>
         TestControls.Single(item => item.Label == "Composer").Names.Contains(label, StringComparer.OrdinalIgnoreCase);
 
-    internal static string? NormalizeComposerText(string? raw, string label, bool hasPlaceholderText, out bool placeholder)
+    internal static string? NormalizeComposerText(string? raw, out bool placeholder)
     {
-        placeholder = raw is not null && raw == label && hasPlaceholderText && IsComposerPlaceholder(label);
+        placeholder = raw is not null && IsComposerPlaceholder(raw);
         if (placeholder || (raw is not null && raw.All(character =>
             char.IsWhiteSpace(character) || character is '\u200B' or '\uFEFF')))
             return "";
@@ -325,6 +322,12 @@ internal static partial class DesktopChat
         }
         else
         {
+            if (placeholder)
+            {
+                // Collapse any selection so typing cannot overwrite a real draft.
+                KeyEvent(0x27, 0, 0, UIntPtr.Zero);
+                KeyEvent(0x27, 0, 2, UIntPtr.Zero);
+            }
             var input = prompt.SelectMany(character => new[]
                 { new KeyboardInput(character, 4), new KeyboardInput(character, 6) }).ToArray();
             if (SendInput((uint)input.Length, input, Marshal.SizeOf<KeyboardInput>()) != input.Length)
