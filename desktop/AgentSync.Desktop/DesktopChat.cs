@@ -173,7 +173,7 @@ internal static partial class DesktopChat
             {
                 value.SetValue(query);
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return "Search text entered. Choose a result in ChatGPT Desktop.";
+                    return OpenExactSearchResult(window, field, handle, query);
             }
             catch (InvalidOperationException) { }
             SetForegroundWindow(handle);
@@ -194,7 +194,7 @@ internal static partial class DesktopChat
             for (var i = 0; i < 10; i++)
             {
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return "Search text entered. Choose a result in ChatGPT Desktop.";
+                    return OpenExactSearchResult(window, field, handle, query);
                 Thread.Sleep(100);
             }
             return "Check the search field in ChatGPT Desktop.";
@@ -204,6 +204,101 @@ internal static partial class DesktopChat
         {
             return "ChatGPT Desktop Search became unavailable. Reopen Search and try again.";
         }
+    }
+
+    private static string OpenExactSearchResult(AutomationElement window, AutomationElement field, IntPtr handle, string query)
+    {
+        var scope = TreeWalker.ControlViewWalker.GetParent(field);
+        var results = new List<AutomationElement>();
+        var resultTypes = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        // Limit discovery to the search field's local result container, not the window's chat sidebar.
+        var containers = new List<AutomationElement>();
+        for (var depth = 0; depth < 5 && scope is not null && !scope.Equals(window); depth++)
+        {
+            containers.Add(scope);
+            if (scope.Current.ControlType is var type && (type == ControlType.Window || type == ControlType.Document))
+                break;
+            scope = TreeWalker.ControlViewWalker.GetParent(scope);
+        }
+        Thread.Sleep(450);
+        for (var attempt = 0; attempt < 15; attempt++)
+        {
+            foreach (var container in containers)
+            {
+                var rows = container.FindAll(TreeScope.Descendants, new AndCondition(resultTypes,
+                    new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                    new PropertyCondition(AutomationElement.IsEnabledProperty, true)));
+                foreach (AutomationElement row in rows)
+                {
+                    var type = row.Current.ControlType;
+                    if (type == ControlType.Button && !IsSearchResultButton(row, container)) continue;
+                    if (!row.Current.Name.Equals(query, StringComparison.Ordinal) &&
+                        row.FindFirst(TreeScope.Children, new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                            new PropertyCondition(AutomationElement.NameProperty, query))) is null) continue;
+                    if (results.Any(result => IsWithin(row, result) || IsWithin(result, row))) continue;
+                    results.Add(row);
+                }
+                if (results.Count > 0) break;
+            }
+            if (results.Count > 0) break;
+            Thread.Sleep(100);
+        }
+        if (results.Count == 0)
+            return "No exact title match was found in the visible search results.";
+
+        var ranked = results.OrderBy(row => row.Current.BoundingRectangle.Top)
+            .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();
+        var datesAvailable = ranked.All(item => item.Updated.HasValue);
+        var latest = datesAvailable ? ranked.OrderByDescending(item => item.Updated).First().Row : ranked[0].Row;
+        if (!SelectWorkspaceControl(latest, handle))
+            return "The exact search result was detected but could not be opened.";
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            Thread.Sleep(100);
+            if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
+                return results.Count == 1 ? "Opened the exact chat title match." :
+                    datesAvailable ? "Opened the latest exact title match." :
+                    "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
+        }
+        return "The exact match was selected, but the chat title could not be verified.";
+    }
+
+    private static DateTimeOffset? SearchResultTimestamp(AutomationElement row)
+    {
+        foreach (var part in new[] { row.Current.ItemStatus, row.Current.HelpText })
+        {
+            var label = part.Trim();
+            foreach (var prefix in new[] { "Last updated: ", "Updated: ", "Last activity: " })
+                if (label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    DateTimeOffset.TryParse(label[prefix.Length..], out var timestamp))
+                    return timestamp;
+        }
+        return null;
+    }
+
+    private static bool IsSearchResultButton(AutomationElement row, AutomationElement container)
+    {
+        for (var parent = TreeWalker.ControlViewWalker.GetParent(row); parent is not null;
+             parent = TreeWalker.ControlViewWalker.GetParent(parent))
+        {
+            if (parent.Current.ControlType is var type && (type == ControlType.List || type == ControlType.ListItem ||
+                type == ControlType.DataItem)) return true;
+            if (parent.Equals(container)) break;
+        }
+        return false;
+    }
+
+    private static bool IsWithin(AutomationElement element, AutomationElement ancestor)
+    {
+        for (var parent = TreeWalker.ControlViewWalker.GetParent(element); parent is not null;
+             parent = TreeWalker.ControlViewWalker.GetParent(parent))
+            if (parent.Equals(ancestor)) return true;
+        return false;
     }
 
     private static AutomationElement? FindChatSearchField(AutomationElement window)
