@@ -59,6 +59,15 @@ internal static class Program
             "A nested exact title should match even when Windows adds a preview to the row.");
         Require(!DesktopChat.HasExactSearchTitle(expectedTitle + "4", expectedTitle + "4", expectedTitle),
             "A title prefix must never match a different chat.");
+        const string observedRow = "AgentSync test 123 Alt+1 …xactly: AgentSync test 123. Reply with only this code.";
+        Require(DesktopChat.HasExactSearchTitle(observedRow, null, expectedTitle, inChatsGroup: true),
+            "Match the observed Windows combined title, shortcut, and excerpt label.");
+        Require(!DesktopChat.HasExactSearchTitle(observedRow, null, expectedTitle),
+            "Only apply the combined label format inside Chats.");
+        Require(!DesktopChat.HasExactSearchTitle("Other title Alt+1 AgentSync test 123", null, expectedTitle, inChatsGroup: true),
+            "An exact title inside the message preview cannot match another chat.");
+        Require(!DesktopChat.HasExactSearchTitle("AgentSync test 1234 Alt+1 Other preview", null, expectedTitle, inChatsGroup: true),
+            "The combined label cannot match a title prefix.");
         Require(DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(110, 80, 400, 55)),
             "An option below the search field should be in the result area.");
         Require(!DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(1, 80, 80, 55)),

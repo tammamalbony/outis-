@@ -256,7 +256,7 @@ internal static partial class DesktopChat
                     var title = row.FindFirst(TreeScope.Descendants, new AndCondition(
                         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
                         new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-                    if (!HasExactSearchTitle(rowState.Name, title?.Current.Name, query)) continue;
+                    if (!HasExactSearchTitle(rowState.Name, title?.Current.Name, query, IsInChatsGroup(row))) continue;
                     if (results.Any(result => IsWithin(row, result) || IsWithin(result, row))) continue;
                     results.Add(row);
                 }
@@ -283,7 +283,7 @@ internal static partial class DesktopChat
             .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();
         var datesAvailable = ranked.All(item => item.Updated.HasValue);
         var latest = datesAvailable ? ranked.OrderByDescending(item => item.Updated).First().Row : ranked[0].Row;
-        if (!SelectWorkspaceControl(latest, handle))
+        if (!ActivateSearchResult(latest, handle))
             return "The exact search result was detected but could not be opened.";
         for (var attempt = 0; attempt < 20; attempt++)
         {
@@ -293,7 +293,7 @@ internal static partial class DesktopChat
                     datesAvailable ? "Opened the latest exact title match." :
                     "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
         }
-        return "The exact match was selected, but the chat title could not be verified.";
+        return "The exact match was activated, but the search panel did not close or the chat title could not be verified.";
     }
 
     private static DateTimeOffset? SearchResultTimestamp(AutomationElement row)
@@ -309,9 +309,48 @@ internal static partial class DesktopChat
         return null;
     }
 
-    internal static bool HasExactSearchTitle(string? rowName, string? title, string expected) =>
-        string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
-        string.Equals(title?.Trim(), expected, StringComparison.Ordinal);
+    internal static bool HasExactSearchTitle(string? rowName, string? title, string expected, bool inChatsGroup = false)
+    {
+        if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
+            string.Equals(title?.Trim(), expected, StringComparison.Ordinal))
+            return true;
+        if (!inChatsGroup || string.IsNullOrWhiteSpace(rowName)) return false;
+
+        // The Windows command palette can expose the whole chat option as one
+        // label: title, shortcut, and then a matching message excerpt.
+        var shortcut = System.Text.RegularExpressions.Regex.Match(rowName,
+            @"\s+Alt\s*\+\s*[0-9]+(?=\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return shortcut.Success &&
+            string.Equals(rowName[..shortcut.Index].Trim(), expected, StringComparison.Ordinal);
+    }
+
+    private static bool IsInChatsGroup(AutomationElement row)
+    {
+        for (var parent = TreeWalker.ControlViewWalker.GetParent(row); parent is not null;
+             parent = TreeWalker.ControlViewWalker.GetParent(parent))
+        {
+            var state = parent.Current;
+            if (state.ControlType == ControlType.Group &&
+                string.Equals(state.Name, "Chats", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (state.ControlType == ControlType.Window || state.ControlType == ControlType.Document) break;
+        }
+        return false;
+    }
+
+    private static bool ActivateSearchResult(AutomationElement row, IntPtr handle)
+    {
+        if (row.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
+        {
+            ((InvokePattern)invoke).Invoke();
+            return true;
+        }
+
+        // SelectionItem.Select may only highlight a command-palette option.
+        // Click the verified result itself to commit the selection.
+        SetForegroundWindow(handle);
+        return ClickVisibleControl(row, handle);
+    }
 
     internal static bool IsInsideSearchResults(System.Windows.Rect search, System.Windows.Rect row)
     {
