@@ -159,6 +159,21 @@ public partial class MainWindow
 
         Add(actions, "\uE710", "New chat", DesktopChat.OpenNewChat);
         Add(actions, "\uE712", "Chat menu", () => DesktopChat.InvokeTestControl("Chat menu").Detail);
+        var archiveChat = Action("Archive chat", async () =>
+            await RunChatTestAction(panel, results, async () =>
+            {
+                var chat = await Task.Run(DesktopChat.ReadCurrentConversation);
+                if (chat is null || chat.IsNew || string.IsNullOrWhiteSpace(chat.Title))
+                    return "Open a saved chat with a detectable title before archiving.";
+                if (MessageBox.Show(this, $"Archive “{chat.Title}” in ChatGPT?", "Archive chat",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    return "Archive canceled.";
+                return await Task.Run(() => DesktopChat.ArchiveCurrentChat(chat));
+            }));
+        archiveChat.Content = ChatTestCaption("\uE7B8", "Archive chat", 13);
+        System.Windows.Automation.AutomationProperties.SetName(archiveChat, "Archive chat");
+        archiveChat.Margin = new Thickness(0, 0, 6, 6);
+        actions.Children.Add(archiveChat);
 
         Add(actions, "\uE73B", "Stop", () => DesktopChat.InvokeTestControl("Stop").Detail);
         Add(draftActions, "\uE70F", "Post draft", () => DesktopChat.TestDraft(prompt, false).Detail);

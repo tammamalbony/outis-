@@ -50,6 +50,47 @@ internal static partial class DesktopChat
         }
     }
 
+    internal static string ArchiveCurrentChat(ConversationSnapshot expected)
+    {
+        var opened = OpenVerifiedTestChatMenu(chat => chat.Title == expected.Title &&
+            chat.LastMessage == expected.LastMessage && chat.LastResponse == expected.LastResponse);
+        if (!opened.Ready) return opened.Result.Replace("test chat", "chat");
+
+        try
+        {
+            var windows = FindWindows();
+            if (windows.Count != 1) return "ChatGPT window changed before Archive.";
+            var handle = windows[0];
+            var window = AutomationElement.FromHandle(handle);
+            for (var attempt = 0; attempt < 15; attempt++)
+            {
+                var matches = window.FindAll(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+                    new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Archive"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Archive chat")),
+                    new PropertyCondition(AutomationElement.IsEnabledProperty, true),
+                    new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+                if (matches.Count > 1) return "Multiple Archive commands were found. Use the chat menu directly.";
+                if (matches.Count == 1)
+                {
+                    var current = ReadConversation(window);
+                    if (GetForegroundWindow() != handle || current.Title != expected.Title ||
+                        current.LastMessage != expected.LastMessage || current.LastResponse != expected.LastResponse)
+                        return "Could not verify the confirmed chat with its menu open.";
+                    if (!SelectWorkspaceControl(matches[0], handle)) return "Archive could not be selected.";
+                    return $"Archive requested for “{expected.Title}”. Check ChatGPT for confirmation.";
+                }
+                Thread.Sleep(100);
+            }
+            return "Archive was not found in the open chat menu.";
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or COMException or System.ComponentModel.Win32Exception)
+        {
+            return "The Archive command became unavailable. Check the chat menu before retrying.";
+        }
+    }
+
     private static ConversationSnapshot ReadConversation(AutomationElement window)
     {
         var toolbar = window.FindFirst(TreeScope.Descendants, new AndCondition(
