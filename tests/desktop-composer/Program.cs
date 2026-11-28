@@ -39,6 +39,21 @@ internal static class Program
             "A wrapped draft with editor padding should pass readback verification.");
         Require(!DesktopChat.DraftMatches("Other text AgentSync composer test", "AgentSync composer test"),
             "A matching suffix must not be accepted as the complete test draft.");
+        Require(DesktopChat.IsTurnTimestamp("Saturday, November 28, 2026 at 5:38:36 PM EST"),
+            "The Windows timestamp description must be recognized.");
+        Require(!DesktopChat.IsTurnTimestamp("Send the four tasks"),
+            "Normal message text must not be interpreted as a timestamp.");
+        var turns = DesktopChat.ParseTurns([
+            ("user", ""), ("text", "Old message"), ("end", ""),
+            ("assistant", ""), ("text", "Old response"), ("end", ""),
+            ("user", ""), ("text", "Test prompt"), ("end", ""), ("text", "5:37 PM"),
+            ("assistant", ""), ("text", "AGENTSYNC-TEST"), ("end", ""), ("text", "Work with Codex")
+        ]);
+        Require(turns is { Message: "Test prompt", Response: "AGENTSYNC-TEST", HasTurnMarkers: true },
+            "Conversation UI labels after a turn must not become part of the message.");
+        var pending = DesktopChat.ParseTurns([("user", ""), ("text", "Test prompt"), ("end", ""), ("assistant", "")]);
+        Require(pending.Response is null, "A pending response cannot match the test reply.");
+        Console.WriteLine("PASS Transcript parsing: respects message boundaries and excludes surrounding controls.");
         CheckAutoRun().GetAwaiter().GetResult();
 
         const string placeholder = "Work with Codex\r\n\u200B";

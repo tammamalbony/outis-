@@ -40,45 +40,118 @@ internal static partial class DesktopChat
             new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-        string? message = null, response = null, role = null;
-        var lines = new List<string>();
-        void Save()
-        {
-            if (lines.Count == 0) return;
-            var text = string.Join(Environment.NewLine, lines);
-            if (role == "You said:") message = text;
-            if (role == "ChatGPT said:") response = text;
-            lines.Clear();
-        }
-
-        if (region is not null)
-        {
-            var elements = region.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
-            foreach (AutomationElement element in elements)
-            {
-                var name = element.Current.Name;
-                if (name is "You said:" or "ChatGPT said:")
-                {
-                    Save();
-                    role = name;
-                }
-                else if (role is not null && !string.IsNullOrWhiteSpace(name)) lines.Add(name);
-            }
-            Save();
-        }
+        var (message, response, hasTurnMarkers) = ReadTurns(region);
         var welcome = new[] { "What can I help with?", "How can I help you today?", "What’s on your mind?",
             "What should we work on?", "What are we working on today?" };
-        var visibleWelcome = role is null && window.FindFirst(TreeScope.Descendants,
+        var visibleWelcome = !hasTurnMarkers && window.FindFirst(TreeScope.Descendants,
             new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
                 new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
                 new OrCondition(welcome.Select(text => (Condition)new PropertyCondition(
                     AutomationElement.NameProperty, text)).ToArray()))) is not null;
-        var composerPresent = role is null && FindComposerControls(window).Count == 1;
-        var evidence = NewChatEvidence(title, toolbar is not null, role is not null, visibleWelcome, composerPresent, persistedChatActions);
-        return new(title, evidence is not null, message, response, role is not null,
+        var composerPresent = !hasTurnMarkers && FindComposerControls(window).Count == 1;
+        var evidence = NewChatEvidence(title, toolbar is not null, hasTurnMarkers, visibleWelcome, composerPresent, persistedChatActions);
+        return new(title, evidence is not null, message, response, hasTurnMarkers,
             evidence ?? (persistedChatActions ? "Saved chat actions are visible" :
                 toolbar is null ? "No new-chat view confirmed" : "Toolbar visible with an unrecognized chat title"));
+    }
+
+    private static (string? Message, string? Response, bool HasTurnMarkers) ReadTurns(AutomationElement? region)
+    {
+        if (region is null) return (null, null, false);
+        var controls = region.FindAll(TreeScope.Descendants, new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)));
+        var parts = new List<(string Kind, string Text)>();
+        AutomationElement? metadata = null;
+        foreach (AutomationElement element in controls)
+        {
+            if (metadata is not null && IsWithin(element, metadata)) continue;
+            metadata = null;
+            var state = element.Current;
+            var name = state.Name;
+            if (state.ControlType == ControlType.Group)
+            {
+                if (IsTurnTimestamp(state.HelpText) ||
+                    state.LocalizedControlType.Equals("time", StringComparison.OrdinalIgnoreCase) ||
+                    HasOnlyTimestampChild(element))
+                    metadata = element;
+                continue;
+            }
+            if (state.ControlType == ControlType.Button)
+            {
+                if (name is "Copy message" or "Copy response" or "Copy reply" or "Edit message" or "Read aloud" or
+                    "Add files and more" or "Composer options")
+                    parts.Add(("end", ""));
+                continue;
+            }
+            if (state.ControlType == ControlType.Text && name is ("You said:" or "ChatGPT said:"))
+                parts.Add((name == "You said:" ? "user" : "assistant", ""));
+            else if (state.ControlType == ControlType.Text && name == "Latest response")
+                parts.Add(("end", ""));
+            else if ((state.ControlType == ControlType.Text || state.ControlType == ControlType.Hyperlink) &&
+                !string.IsNullOrWhiteSpace(name))
+                parts.Add(("text", name));
+        }
+        return ParseTurns(parts);
+    }
+
+    private static bool HasOnlyTimestampChild(AutomationElement group)
+    {
+        var children = group.FindAll(TreeScope.Children, Condition.TrueCondition);
+        return children.Count == 1 && children[0].Current.ControlType == ControlType.Text &&
+            IsTurnTimestamp(children[0].Current.Name);
+    }
+
+    internal static bool IsTurnTimestamp(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        if (label.Equals("Just now", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(label, @"\b\d{1,2}:\d{2}\b")) return false;
+        var time = System.Text.RegularExpressions.Regex.Replace(label.Replace(" at ", " "),
+            @"(?<=\s)(?!AM$|PM$)[A-Z]{2,5}$", "").Trim();
+        return DateTimeOffset.TryParse(time, out _);
+    }
+
+    internal static (string? Message, string? Response, bool HasTurnMarkers) ParseTurns(
+        IEnumerable<(string Kind, string Text)> parts)
+    {
+        string? message = null, response = null, role = null;
+        var hasTurnMarkers = false;
+        var lines = new List<string>();
+
+        void Save()
+        {
+            if (lines.Count == 0) return;
+            var text = string.Join(Environment.NewLine, lines);
+            if (role == "user") message = text;
+            if (role == "assistant") response = text;
+            lines.Clear();
+        }
+
+        foreach (var (kind, text) in parts)
+        {
+            switch (kind)
+            {
+                case "user":
+                case "assistant":
+                    Save();
+                    hasTurnMarkers = true;
+                    role = kind;
+                    if (role == "user") message = null;
+                    break;
+                case "end":
+                    Save();
+                    role = null;
+                    break;
+                case "text" when role is not null && !string.IsNullOrWhiteSpace(text):
+                    lines.Add(text);
+                    break;
+            }
+        }
+        Save();
+        return (message, response, hasTurnMarkers);
     }
 
     internal static string? NewChatEvidence(string? title, bool hasToolbar, bool hasTurnMarkers,

@@ -94,10 +94,14 @@ internal sealed class DesktopChatLifecycle
         return result;
     }
 
-    internal (bool Ready, string Result) CheckMessage() =>
-        MatchesMessage(DesktopChat.ReadCurrentConversation())
+    internal (bool Ready, string Result) CheckMessage()
+    {
+        var conversation = DesktopChat.ReadCurrentConversation();
+        return MatchesMessage(conversation)
             ? (true, "Last submitted message matched the unique test prompt.")
-            : (false, "The last submitted message has not been confirmed yet.");
+            : (false, "Last submitted message could not be matched. " +
+                DesktopChat.DraftReadbackDetails(conversation?.LastMessage, Prompt));
+    }
 
     internal (bool Ready, string Result) CheckReply()
     {
@@ -106,7 +110,8 @@ internal sealed class DesktopChatLifecycle
             return (false, "Wait for ChatGPT to finish responding and check again.");
         return MatchesMessage(snapshot.Conversation) && MatchesReply(snapshot.Conversation)
             ? (true, "Stop is absent and the latest response matches the exact reply code.")
-            : (false, "Expected the latest response to contain only the test reply code.");
+            : (false, "Expected the latest response to contain only the test reply code. " +
+                DesktopChat.DraftReadbackDetails(snapshot.Conversation?.LastResponse, Reply));
     }
 
     internal (bool Ready, string Result) CheckTitle()
@@ -150,8 +155,8 @@ internal sealed class DesktopChatLifecycle
         string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private bool MatchesMessage(DesktopChat.ConversationSnapshot? snapshot) =>
-        snapshot?.LastMessage is { } message && Normalize(message) == Normalize(Prompt);
+        snapshot?.LastMessage is { } message && DesktopChat.DraftMatches(message, Prompt);
 
     private bool MatchesReply(DesktopChat.ConversationSnapshot? snapshot) =>
-        snapshot?.LastResponse?.Trim() == Reply;
+        DesktopChat.DraftMatches(snapshot?.LastResponse, Reply);
 }
