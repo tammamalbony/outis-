@@ -60,7 +60,7 @@ internal static partial class DesktopChat
         }
         // Avoid treating a missing or inaccessible conversation as a new chat.
         var explicitNew = string.Equals(title, "New chat", StringComparison.OrdinalIgnoreCase);
-        var welcome = new[] { "What can I help with?", "How can I help you today?", "What’s on your mind?" };
+        var welcome = new[] { "What can I help with?", "How can I help you today?", "What’s on your mind?", "What should we work on?", "What are we working on today?" };
         var hasWelcome = toolbar is null && region is null && window.FindFirst(TreeScope.Descendants,
             new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
                 new OrCondition(welcome.Select(text => (Condition)new PropertyCondition(AutomationElement.NameProperty, text)).ToArray()))) is not null;

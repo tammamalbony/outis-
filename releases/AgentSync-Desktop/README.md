@@ -12,3 +12,13 @@ The **Server** sidebar has Overview, Connections, and Reports tabs. **Live statu
 The HTTP service and MCP stdio process share the existing AgentSync local store. To attach a Codex MCP client, configure a local stdio server with the ID `agentsync-desktop`, command `py`, and arguments `-3` and the absolute path to `Server/server.py` in the app folder. The MCP client starts its own stdio process. A reachable local HTTP service can support extension checks before the MCP client is attached.
 
 In the browser extension, **Local MCP bridge → Run connection test** checks the server identity, the desktop and MCP heartbeats, and the extension pairing. Leave AgentSync Desktop running to make its heartbeat available.
+
+## ChatGPT Desktop detailed test
+
+Open **ChatGPT test → Detailed test** and start a run. AgentSync creates a temporary chat and requires a detected new conversation with an empty composer before posting. It generates one unique title and reply code per run.
+
+- **Detected:** Windows exposes the active chat, composer, Send and Stop controls, title, and conversation messages. Missing or ambiguous observations stay pending.
+- **Validated:** The composer readback and last submitted message must match the test prompt. The latest reply must match the test code once Stop is absent. The visible chat title must match the generated title. Rename it in ChatGPT if the app did not give it that name.
+- **Confirmed:** Search opens the exact title. AgentSync checks the title and both messages again to prove it reopened the same test chat. Delete that chat in ChatGPT, confirm the cleanup in the wizard, then run the final search. AgentSync requires an explicit no-results status before marking cleanup verified.
+
+Use **Copy test title** when renaming. **Copy report** includes each check, retry, and the result of the cleanup search. If Send is uncertain, inspect the conversation before starting another run.

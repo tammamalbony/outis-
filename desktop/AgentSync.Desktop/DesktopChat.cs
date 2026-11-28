@@ -99,13 +99,21 @@ internal static partial class DesktopChat
                     new PropertyCondition(AutomationElement.NameProperty, "New conversation", PropertyConditionFlags.IgnoreCase)),
                 new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
                 new PropertyCondition(AutomationElement.IsEnabledProperty, true));
-            var candidates = window.FindAll(TreeScope.Descendants, match);
-            if (candidates.Count != 1)
-                return "Open the ChatGPT Desktop sidebar so one New Chat button is visible, then retry.";
-            if (!candidates[0].TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
+            var candidates = window.FindAll(TreeScope.Descendants, match).Cast<AutomationElement>().ToArray();
+            var switcher = FindWorkspaceSwitcher(window).Button;
+            if (candidates.Length > 1 && switcher is not null)
+            {
+                // Use the main New Chat action next to the workspace switcher
+                // when the sidebar also exposes new-chat actions for other lists.
+                var container = TreeWalker.ControlViewWalker.GetParent(switcher);
+                if (container is not null)
+                    candidates = candidates.Where(button => IsWithin(button, container)).ToArray();
+            }
+            if (candidates.Length != 1)
+                return "Open the ChatGPT Desktop sidebar so the main New Chat action can be identified.";
+            if (!SelectWorkspaceControl(candidates[0], windows[0]))
                 return "ChatGPT Desktop does not expose an accessible New Chat action.";
 
-            ((InvokePattern)pattern).Invoke();
             return "New Chat requested in ChatGPT Desktop. Check the desktop window.";
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or
@@ -115,7 +123,9 @@ internal static partial class DesktopChat
         }
     }
 
-    public static string Search(string query)
+    public static string Search(string query) => Search(query, verifyAbsence: false);
+
+    internal static string Search(string query, bool verifyAbsence)
     {
         if (query.Any(char.IsControl))
             return "Enter the search criteria on one line.";
@@ -173,7 +183,7 @@ internal static partial class DesktopChat
             {
                 value.SetValue(query);
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return OpenExactSearchResult(window, field, handle, query);
+                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence);
             }
             catch (InvalidOperationException) { }
             SetForegroundWindow(handle);
@@ -194,7 +204,7 @@ internal static partial class DesktopChat
             for (var i = 0; i < 10; i++)
             {
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return OpenExactSearchResult(window, field, handle, query);
+                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence);
                 Thread.Sleep(100);
             }
             return "Check the search field in ChatGPT Desktop.";
@@ -206,7 +216,7 @@ internal static partial class DesktopChat
         }
     }
 
-    private static string OpenExactSearchResult(AutomationElement window, AutomationElement field, IntPtr handle, string query)
+    private static string OpenExactSearchResult(AutomationElement window, AutomationElement field, IntPtr handle, string query, bool verifyAbsence)
     {
         var scope = TreeWalker.ControlViewWalker.GetParent(field);
         var results = new List<AutomationElement>();
@@ -249,7 +259,16 @@ internal static partial class DesktopChat
             Thread.Sleep(100);
         }
         if (results.Count == 0)
+        {
+            if (verifyAbsence && containers.Any(container => container.FindFirst(TreeScope.Descendants,
+                new AndCondition(new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                    new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "No results"),
+                        new PropertyCondition(AutomationElement.NameProperty, "No results found"),
+                        new PropertyCondition(AutomationElement.NameProperty, "No conversations found")))) is not null))
+                return "Search confirmed no results for the exact title.";
             return "No exact title match was found in the visible search results.";
+        }
+        if (verifyAbsence) return "The test title still appears in search. Check whether the chat was deleted.";
 
         var ranked = results.OrderBy(row => row.Current.BoundingRectangle.Top)
             .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();

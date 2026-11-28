@@ -229,22 +229,25 @@ public partial class MainWindow
         var status = Text("Start with a fresh ChatGPT chat.", 13, Muted);
         var report = Text("", 13, Ink);
         var entries = new List<string>();
-        var prompt = NewChatTestPrompt();
+        var run = new DesktopChatLifecycle();
         var progress = new ProgressBar { Height = 5, Foreground = ColorBrush("#61D8FF"), Background = ColorBrush("#26334C"), Margin = new Thickness(0, 9, 0, 0) };
         var stepList = new StackPanel();
         var evidence = Text("", 13, Muted);
         var index = 0;
         var steps = detailed ? new ChatTestStep[]
         {
-            new("Request a new chat", () => DesktopChat.InvokeTestControl("New chat")),
-            new("Confirm that the new chat is open and its composer is empty", null),
-            new("Detect the composer", () => DesktopChat.InspectTestControl("Composer")),
-            new("Detect the voice button", () => DesktopChat.InspectTestControl("Voice")),
-            new("Enter the unique test prompt", () => DesktopChat.TestDraft(prompt, false)),
-            new("Detect the Send arrow", () => DesktopChat.InspectTestControl("Send arrow")),
-            new("Submit the exact test prompt", () => DesktopChat.SendTestDraft(prompt)),
-            new("Confirm the message was sent and the reply matches the code in the prompt", null),
-            new("Inspect chat menu, archive, and delete on the temporary chat if needed", null),
+            new("Create a new chat", () => run.Create()),
+            new("Detect an empty new composer", () => run.CheckNewChat()),
+            new("Post the unique test prompt", () => run.Post()),
+            new("Read back the composer text", () => run.CheckDraft()),
+            new("Send the test prompt", () => run.Send()),
+            new("Verify the last submitted message", () => run.CheckMessage()),
+            new("Check status and verify the last response", () => run.CheckReply()),
+            new("Verify the test chat title", () => run.CheckTitle()),
+            new("Search and reopen the exact chat", () => run.Search()),
+            new("Confirm title and both messages after reopening", () => run.CheckReopened()),
+            new("Delete the test chat in ChatGPT", null),
+            new("Check that the test title no longer appears", () => run.CheckDeleted()),
         } : DesktopChat.TestControls.Select(item =>
             new ChatTestStep(item.Label, () => DesktopChat.InspectTestControl(item.Label))).ToArray();
 
@@ -255,7 +258,7 @@ public partial class MainWindow
         void Reset()
         {
             index = 0;
-            prompt = NewChatTestPrompt();
+            run = new DesktopChatLifecycle();
             entries.Clear();
             Array.Clear(outcomes);
             Update();
@@ -270,7 +273,7 @@ public partial class MainWindow
             next.IsEnabled = !done;
             next.Content = done ? "Complete" : steps[index].Run is null ? "Record confirmation" :
                 outcomes[index].Label == "Retry" ? "Retry check" : index == 0 ? "Start" : "Run next check";
-            skip.IsEnabled = !done && outcomes[index].Label == "Retry";
+            skip.IsEnabled = !detailed && !done && outcomes[index].Label == "Retry";
             copy.IsEnabled = entries.Count > 0;
             progress.Maximum = steps.Length;
             progress.Value = index;
@@ -279,8 +282,8 @@ public partial class MainWindow
                 $"Step {index + 1} of {steps.Length} · {steps[index].Label}";
             evidence.Text = done ? "Review the report for the result of each check." : outcomes[index].Detail ??
                 (steps[index].Run is null ? "Check the result in ChatGPT, then record what you saw." :
-                detailed ? "Run this check against the open Windows app." : "This check reads the current ChatGPT window.");
-            promptText.Text = prompt;
+                detailed ? run.Instructions(index) : "This check reads the current ChatGPT window.");
+            promptText.Text = $"Title: {run.Title}\nExpected reply: {run.Reply}\n\n{run.Prompt}";
             report.Text = string.Join(Environment.NewLine, entries);
             stepList.Children.Clear();
             for (var i = 0; i < steps.Length; i++)
@@ -309,7 +312,16 @@ public partial class MainWindow
             var step = steps[index];
             if (step.Run is null)
             {
-                if (MessageBox.Show(this, step.Label + ". Record this as checked?", "Confirm test step",
+                var deletion = await Task.Run(run.CanConfirmDeletion);
+                if (!deletion.Ready)
+                {
+                    outcomes[index] = ("Retry", deletion.Result);
+                    entries.Add($"{index + 1}. {deletion.Result}");
+                    Update();
+                    return;
+                }
+                if (MessageBox.Show(this, $"Did you delete only “{run.Title}” using its Chat actions menu?",
+                    "Confirm test chat deletion",
                     MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
                 entries.Add($"{index + 1}. {step.Label} · Confirmed by operator");
                 outcomes[index] = ("Confirmed", "Confirmed by operator");
@@ -338,15 +350,21 @@ public partial class MainWindow
             Update();
         };
         buttons.Children.Add(next);
-        buttons.Children.Add(skip);
+        if (!detailed) buttons.Children.Add(skip);
         reset.Margin = new Thickness(8, 0, 0, 0);
         copy.Margin = new Thickness(8, 0, 0, 0);
         buttons.Children.Add(reset);
         buttons.Children.Add(copy);
+        if (detailed)
+        {
+            var copyTitle = Action("Copy test title", () => Copy(run.Title, "Test chat title copied."));
+            copyTitle.Margin = new Thickness(8, 0, 0, 0);
+            buttons.Children.Add(copyTitle);
+        }
         buttons.Margin = new Thickness(0, 12, 0, 0);
 
         var title = Text(detailed ? "ChatGPT walkthrough" : "Control detector walkthrough", 21, Ink, true);
-        var intro = Text(detailed ? "Use a temporary conversation to check the prompt and reply flow." :
+        var intro = Text(detailed ? "Create, verify, find, and delete one temporary chat." :
             "Check the controls exposed by the active ChatGPT window.", 13, Muted);
         var header = Card(Stack(title, intro, progress), 14);
         var currentStep = Card(Stack(status, evidence, buttons), 14);
