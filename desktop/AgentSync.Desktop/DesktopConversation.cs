@@ -123,6 +123,26 @@ internal static partial class DesktopChat
         }
     }
 
+    internal static bool CheckArchiveNotice(string title)
+    {
+        try
+        {
+            var windows = FindWindows();
+            if (windows.Count != 1) return false;
+            var window = AutomationElement.FromHandle(windows[0]);
+            if (ReadConversation(window).Title == title) return false;
+            return window.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat archived"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Conversation archived")))) is not null;
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
+        {
+            return false;
+        }
+    }
+
     private static bool IsInChatActionMenu(AutomationElement item)
     {
         for (var parent = TreeWalker.ControlViewWalker.GetParent(item); parent is not null;

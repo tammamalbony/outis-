@@ -5,6 +5,7 @@ internal sealed class DesktopChatLifecycle
     private readonly string marker = Guid.NewGuid().ToString("N");
     private bool sendAttempted;
     private bool searchConfirmed;
+    private string? requestedCleanup;
 
     internal string Title => $"AgentSync test {marker}";
     internal string Reply => $"AGENTSYNC-{marker}";
@@ -36,7 +37,7 @@ internal sealed class DesktopChatLifecycle
         9 => ("Read the reopened conversation title, last message, and last response.",
             "Match all three to the current run.", "Confirm the search opened the same temporary chat."),
         10 => ("Check whether the verified test chat is still open.",
-            "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Record the operator's explicit confirmation."),
+            "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Verify cleanup in ChatGPT or pause for operator confirmation."),
         11 => ("Search for the exact temporary chat title again.",
             "Require an explicit no-results status from Windows.", "Mark cleanup complete only when search confirms absence."),
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
@@ -137,11 +138,33 @@ internal sealed class DesktopChatLifecycle
 
     internal string CleanUpTestChat()
     {
+        if (requestedCleanup is not null) return requestedCleanup;
         var chat = DesktopChat.ReadCurrentConversation();
         if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
             return "Reopen the verified test chat from Step 9 before cleanup.";
-        return DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true);
+        var result = DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true);
+        if (result.Contains(" requested for “", StringComparison.Ordinal)) requestedCleanup = result;
+        return result;
     }
+
+    internal (bool Ready, string Result) CheckAutomaticCleanup()
+    {
+        var result = CleanUpTestChat();
+        if (requestedCleanup is null) return (false, result);
+        for (var attempt = 0; attempt < 12; attempt++)
+        {
+            if (ArchiveWasRequested && DesktopChat.CheckArchiveNotice(Title))
+                return (true, "Archive confirmed by ChatGPT. Delete was unavailable.");
+            if (!ArchiveWasRequested && CanConfirmDeletion().Ready)
+                return (true, "Delete was requested and the test chat closed. Checking search next.");
+            Thread.Sleep(150);
+        }
+        return ArchiveWasRequested
+            ? (false, "Archive was requested. If ChatGPT archived the chat, use I archived the test chat to confirm.")
+            : (false, "Delete was requested. Complete any confirmation shown in ChatGPT, then resume Auto-run.");
+    }
+
+    internal bool ArchiveWasRequested => requestedCleanup?.StartsWith("Archive", StringComparison.Ordinal) == true;
 
     internal (bool Ready, string Result) CanConfirmDeletion()
     {
@@ -155,6 +178,8 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) CheckDeleted()
     {
+        if (ArchiveWasRequested)
+            return (true, "Archive confirmed in Step 11. A deletion search does not apply.");
         var result = DesktopChat.Search(Title, verifyAbsence: true);
         return (result == "Search confirmed no results for the exact title.", result);
     }

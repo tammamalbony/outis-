@@ -406,7 +406,7 @@ public partial class MainWindow
                 outcomes[index].Label == "Retry" ? "Retry check" : index == 0 ? "Start" : "Run next check";
             skip.IsEnabled = !detailed && !done && outcomes[index].Label == "Retry";
             copy.IsEnabled = detailed || entries.Count > 0;
-            auto.IsEnabled = !done && steps[index].Run is not null;
+            auto.IsEnabled = !done;
             progress.Maximum = steps.Length;
             progress.Value = index;
             var unavailable = outcomes.Count(outcome => outcome.Label == "Unavailable");
@@ -475,7 +475,7 @@ public partial class MainWindow
                 6 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
-            var observed = await DesktopChatAutoRun.Check(step.Run!, budget, TimeSpan.FromMilliseconds(500),
+            var observed = await DesktopChatAutoRun.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),
                 detail => autoStatus.Text = $"Waiting on step {stepIndex + 1} · {detail}", cancellationToken);
             if (observed is not { } result) return false;
             RecordAttempt($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
@@ -493,7 +493,10 @@ public partial class MainWindow
         };
         auto.Click += async (_, _) =>
         {
-            if (chatTestBusy || openingChat || index >= steps.Length || steps[index].Run is null) return;
+            if (chatTestBusy || openingChat || index >= steps.Length) return;
+            if (index <= 10 && MessageBox.Show(this, $"Auto-run will clean up only “{run.Title}”. It uses Delete when offered, otherwise Archive. Continue?",
+                "Confirm automatic test cleanup", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                MessageBoxResult.No) != MessageBoxResult.Yes) return;
             using var cancellation = new CancellationTokenSource();
             chatAutoRun = cancellation;
             stopAuto.IsEnabled = true;
@@ -504,7 +507,7 @@ public partial class MainWindow
                 await RunChatTestAction(buttons, status, async () =>
                 {
                     await DesktopChatAutoRun.Advance(
-                        () => index < steps.Length && steps[index].Run is not null,
+                        () => index < steps.Length,
                         token =>
                         {
                             autoStatus.Text = $"Auto-running step {index + 1} of {steps.Length}…";
@@ -512,7 +515,7 @@ public partial class MainWindow
                         }, cancellation.Token);
                     autoStatus.Text = cancellation.IsCancellationRequested ? "Auto-run stopped." :
                         index == steps.Length ? "Auto-run completed." : steps[index].Run is null
-                            ? "Auto-run paused for deletion confirmation."
+                            ? "Auto-run paused while verifying cleanup. Review the current check."
                             : "Auto-run paused. Review the current check before continuing.";
                     return autoStatus.Text;
                 });
