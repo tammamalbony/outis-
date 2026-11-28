@@ -136,32 +136,32 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) CheckReopened() =>
         searchConfirmed ? CheckTitle() : (false, "The exact title has not been reopened from search.");
 
-    internal string CleanUpTestChat()
+    internal string CleanUpTestChat(bool autoConfirm = false)
     {
         if (requestedCleanup is not null) return requestedCleanup;
         var chat = DesktopChat.ReadCurrentConversation();
         if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
             return "Reopen the verified test chat from Step 9 before cleanup.";
-        var result = DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true);
+        var result = DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true, confirmTestDeletion: autoConfirm);
         if (result.Contains(" requested for “", StringComparison.Ordinal)) requestedCleanup = result;
         return result;
     }
 
     internal (bool Ready, string Result) CheckAutomaticCleanup()
     {
-        var result = CleanUpTestChat();
+        var result = CleanUpTestChat(autoConfirm: true);
         if (requestedCleanup is null) return (false, result);
         for (var attempt = 0; attempt < 12; attempt++)
         {
             if (ArchiveWasRequested && DesktopChat.CheckArchiveNotice(Title))
                 return (true, "Archive confirmed by ChatGPT. Delete was unavailable.");
             if (!ArchiveWasRequested && CanConfirmDeletion().Ready)
-                return (true, "Delete was requested and the test chat closed. Checking search next.");
+                return (true, result + " The test chat closed. Checking search next.");
             Thread.Sleep(150);
         }
         return ArchiveWasRequested
             ? (false, "Archive was requested. If ChatGPT archived the chat, use I archived the test chat to confirm.")
-            : (false, "Delete was requested. Complete any confirmation shown in ChatGPT, then resume Auto-run.");
+            : (false, result + " If the dialog is still open, confirm it in ChatGPT and resume Auto-run.");
     }
 
     internal bool ArchiveWasRequested => requestedCleanup?.StartsWith("Archive", StringComparison.Ordinal) == true;

@@ -385,7 +385,7 @@ public partial class MainWindow
                     "Confirm test chat cleanup", MessageBoxButton.YesNo, MessageBoxImage.Question,
                     MessageBoxResult.No) != MessageBoxResult.Yes)
                     return "Cleanup canceled.";
-                var result = await Task.Run(run.CleanUpTestChat);
+                var result = await Task.Run(() => run.CleanUpTestChat());
                 RecordAttempt($"{index + 1}. {result}");
                 outcomes[index] = (result.Contains(" requested for “", StringComparison.Ordinal)
                     ? "Awaiting confirmation" : "Retry", result);
@@ -494,7 +494,7 @@ public partial class MainWindow
         auto.Click += async (_, _) =>
         {
             if (chatTestBusy || openingChat || index >= steps.Length) return;
-            if (index <= 10 && MessageBox.Show(this, $"Auto-run will clean up only “{run.Title}”. It uses Delete when offered, otherwise Archive. Continue?",
+            if (index <= 10 && MessageBox.Show(this, $"Auto-run will clean up only “{run.Title}”. It confirms Delete for this test chat when offered, otherwise it uses Archive. Continue?",
                 "Confirm automatic test cleanup", MessageBoxButton.YesNo, MessageBoxImage.Question,
                 MessageBoxResult.No) != MessageBoxResult.Yes) return;
             using var cancellation = new CancellationTokenSource();

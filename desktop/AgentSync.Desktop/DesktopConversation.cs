@@ -67,7 +67,7 @@ internal static partial class DesktopChat
         return result.Ready ? "Chat actions requested in ChatGPT." : result.Result;
     }
 
-    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false)
+    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false, bool confirmTestDeletion = false)
     {
         var command = archive ? "Archive" : "Delete";
         bool MatchesChat(ConversationSnapshot chat) => !chat.IsNew && chat.Title == expected.Title &&
@@ -108,7 +108,14 @@ internal static partial class DesktopChat
                 {
                     if (!MatchesChat(ReadConversation(window)))
                         return "The confirmed chat could not be verified with its menu open.";
+                    if (confirmTestDeletion && command == "Delete" && FindDeleteDialogs(window).Length != 0)
+                        return "A Delete dialog was already open. Close it before retrying test cleanup.";
                     if (!SelectWorkspaceControl(matches[0], handle)) return $"{command} could not be selected.";
+                    if (confirmTestDeletion && command == "Delete")
+                    {
+                        var confirmation = ConfirmNewTestDeleteDialog(window, handle, expected);
+                        return $"Delete requested for “{expected.Title}”. {confirmation}";
+                    }
                     return $"{command}{(allowArchiveFallback && command == "Archive" ? " (Delete unavailable)" : "")} requested for “{expected.Title}”. Check ChatGPT for the result or a confirmation dialog.";
                 }
                 Thread.Sleep(100);
@@ -120,6 +127,55 @@ internal static partial class DesktopChat
             or COMException or System.ComponentModel.Win32Exception)
         {
             return $"The {command} command became unavailable. Check the chat menu before retrying.";
+        }
+    }
+
+    private static AutomationElement[] FindDeleteDialogs(AutomationElement window)
+    {
+        var exactTitle = new PropertyCondition(AutomationElement.NameProperty, "Delete chat?");
+        return window.FindAll(TreeScope.Descendants, new AndCondition(exactTitle,
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)))
+            .Cast<AutomationElement>()
+            .Where(element =>
+            {
+                var state = element.Current;
+                return state.ControlType == ControlType.Window ||
+                    state.LocalizedControlType is "dialog" or "alert dialog";
+            }).ToArray();
+    }
+
+    private static string ConfirmNewTestDeleteDialog(AutomationElement window, IntPtr handle,
+        ConversationSnapshot expected)
+    {
+        // The caller verified this chat, ruled out preexisting dialogs, and just
+        // invoked its Delete command. Never confirm a dialog on a later retry.
+        try
+        {
+            for (var attempt = 0; attempt < 15; attempt++)
+            {
+                var dialogs = FindDeleteDialogs(window);
+                if (dialogs.Length > 1) return "Multiple Delete dialogs detected. Confirm manually.";
+                if (dialogs.Length == 1)
+                {
+                    var dialog = dialogs[0];
+                    var current = ReadConversation(window);
+                    if (!string.IsNullOrWhiteSpace(current.Title) && current.Title != expected.Title)
+                        return "The active chat changed. Automatic confirmation was withheld.";
+                    if (current.LastMessage is not null && current.LastMessage != expected.LastMessage)
+                        return "The active message changed. Automatic confirmation was withheld.";
+                    var confirm = SearchControl(dialog, ControlType.Button, "Delete");
+                    var cancel = SearchControl(dialog, ControlType.Button, "Cancel");
+                    if (confirm is not null && cancel is not null && SelectWorkspaceControl(confirm, handle))
+                        return "Confirmed the new Delete chat dialog. Verifying removal next.";
+                }
+                Thread.Sleep(100);
+            }
+            return "No confirmable Delete chat dialog was detected. Check ChatGPT before resuming.";
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or COMException or System.ComponentModel.Win32Exception)
+        {
+            return "The Delete dialog changed during confirmation. Check ChatGPT before resuming.";
         }
     }
 
