@@ -306,7 +306,7 @@ internal static partial class DesktopChat
         var latest = datesAvailable ? ranked.OrderByDescending(item => item.Updated).First().Row : ranked[0].Row;
         var shortcut = IsInChatsGroup(latest) ? SearchResultShortcut(latest.Current.Name, query) : null;
         if (!ActivateSearchResult(latest, window, handle, query, shortcut))
-            return "The exact search result was detected, but its activation could not be sent to the focused search panel.";
+            return "The exact search result was detected, but Windows would not focus, invoke, or click the verified row.";
         for (var attempt = 0; attempt < 20; attempt++)
         {
             Thread.Sleep(100);
@@ -315,7 +315,7 @@ internal static partial class DesktopChat
                     datesAvailable ? "Opened the latest exact title match." :
                     "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
         }
-        return $"The exact match was activated{(shortcut is int digit ? $" with Alt+{digit}" : "")}, but search did not close or the chat title could not be verified.";
+        return $"Activation was requested for the exact match, but search did not close or the chat title could not be verified.";
     }
 
     private static string? ReadSearchAbsence(AutomationElement window, List<AutomationElement> containers,
@@ -414,30 +414,40 @@ internal static partial class DesktopChat
     private static bool ActivateSearchResult(AutomationElement row, AutomationElement window,
         IntPtr handle, string query, int? shortcut)
     {
-        if (shortcut is int digit)
+        var field = FindChatSearchField(window);
+        if (field is null || !field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+            ((ValuePattern)value).Current.Value != query || row.Current.IsOffscreen || !row.Current.IsEnabled)
+            return false;
+
+        if (shortcut is int digit && SearchResultShortcut(row.Current.Name, query) == digit && IsInChatsGroup(row))
         {
             SetForegroundWindow(handle);
-            var field = FindChatSearchField(window);
-            if (field is null) return false;
-            field.SetFocus();
-            Thread.Sleep(100);
-            if (GetForegroundWindow() != handle || !field.Current.HasKeyboardFocus ||
-                !field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
-                ((ValuePattern)value).Current.Value != query ||
-                row.Current.IsOffscreen || !row.Current.IsEnabled ||
-                SearchResultShortcut(row.Current.Name, query) != digit || !IsInChatsGroup(row))
-                return false;
-
-            var key = (byte)(0x30 + digit);
-            KeyEvent(0x12, 0, 0, UIntPtr.Zero);
-            try
+            try { field.SetFocus(); }
+            catch (Exception error) when (error is InvalidOperationException or COMException)
             {
-                KeyEvent(key, 0, 0, UIntPtr.Zero);
-                KeyEvent(key, 0, 2, UIntPtr.Zero);
+                // Some providers will invoke or click the verified option without focusing the field.
             }
-            finally { KeyEvent(0x12, 0, 2, UIntPtr.Zero); }
-            return true;
+            Thread.Sleep(100);
+            var focused = AutomationElement.FocusedElement;
+            var searchHasFocus = field.Current.HasKeyboardFocus ||
+                (focused is not null && (focused.Equals(field) || IsWithin(focused, field)));
+            if (GetForegroundWindow() == handle && searchHasFocus && ((ValuePattern)value).Current.Value == query &&
+                !row.Current.IsOffscreen && row.Current.IsEnabled && SearchResultShortcut(row.Current.Name, query) == digit)
+            {
+                var key = (byte)(0x30 + digit);
+                KeyEvent(0x12, 0, 0, UIntPtr.Zero);
+                try
+                {
+                    KeyEvent(key, 0, 0, UIntPtr.Zero);
+                    KeyEvent(key, 0, 2, UIntPtr.Zero);
+                }
+                finally { KeyEvent(0x12, 0, 2, UIntPtr.Zero); }
+                return true;
+            }
         }
+
+        if (((ValuePattern)value).Current.Value != query || row.Current.IsOffscreen || !row.Current.IsEnabled)
+            return false;
 
         if (row.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
         {
