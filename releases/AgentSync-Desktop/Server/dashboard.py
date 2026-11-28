@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import server as mcp_server
+import workflow
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("LOCAL_MCP_DASHBOARD_PORT", "8765"))
@@ -145,6 +146,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/workflow/desktop/chats":
+            if not self.local_host() or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                self.send_json(403, {"error": "Desktop workflow requires a local application"})
+                return
+            self.send_json(200, {"commands": workflow.pending_desktop_chats(DB)})
+            return
         if path == "/":
             body = Path(__file__).with_name("dashboard.html").read_bytes()
             self.send_response(200)
@@ -254,6 +261,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
+            if path == "/api/workflow/desktop/chats":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "Desktop workflow requires a local application"})
+                    return
+                self.send_json(200, workflow.acknowledge_desktop_chat(DB, payload))
+                return
             if path == "/api/diagnostics/desktop":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                     self.send_json(403, {"error": "desktop heartbeat requires a local application"})
@@ -337,6 +350,9 @@ class Handler(BaseHTTPRequestHandler):
                 heartbeat = path == "/api/extension/heartbeat"
                 if not token or not mcp_server.authorize_extension(token, heartbeat=heartbeat):
                     self.send_json(401, {"error": "extension is not paired"})
+                    return
+                if path == "/api/extension/workflow/batches":
+                    self.send_json(200, workflow.import_batch(DB, payload))
                     return
                 if heartbeat:
                     self.send_json(200, {"received": True})
