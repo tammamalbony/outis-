@@ -5,7 +5,8 @@ namespace AgentSync.Desktop;
 
 internal static partial class DesktopChat
 {
-    internal sealed record ConversationSnapshot(string? Title, bool IsNew, string? LastMessage, string? LastResponse);
+    internal sealed record ConversationSnapshot(string? Title, bool IsNew, string? LastMessage, string? LastResponse,
+        bool HasTurnMarkers, string NewChatEvidence);
 
     internal static ConversationSnapshot? ReadCurrentConversation()
     {
@@ -25,12 +26,14 @@ internal static partial class DesktopChat
     {
         var toolbar = window.FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.NameProperty, "Chat toolbar"),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar)));
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
         var title = toolbar?.FindFirst(TreeScope.Children,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))?.Current.Name;
         var region = window.FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group)));
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
         string? message = null, response = null, role = null;
         var lines = new List<string>();
         void Save()
@@ -58,12 +61,27 @@ internal static partial class DesktopChat
             }
             Save();
         }
-        // Avoid treating a missing or inaccessible conversation as a new chat.
-        var explicitNew = string.Equals(title, "New chat", StringComparison.OrdinalIgnoreCase);
-        var welcome = new[] { "What can I help with?", "How can I help you today?", "What’s on your mind?", "What should we work on?", "What are we working on today?" };
-        var hasWelcome = toolbar is null && region is null && window.FindFirst(TreeScope.Descendants,
+        var welcome = new[] { "What can I help with?", "How can I help you today?", "What’s on your mind?",
+            "What should we work on?", "What are we working on today?" };
+        var visibleWelcome = role is null && window.FindFirst(TreeScope.Descendants,
             new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
-                new OrCondition(welcome.Select(text => (Condition)new PropertyCondition(AutomationElement.NameProperty, text)).ToArray()))) is not null;
-        return new(title, explicitNew || hasWelcome, message, response);
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                new OrCondition(welcome.Select(text => (Condition)new PropertyCondition(
+                    AutomationElement.NameProperty, text)).ToArray()))) is not null;
+        var composerPresent = role is null && FindComposerControls(window).Count == 1;
+        var evidence = NewChatEvidence(title, toolbar is not null, role is not null, visibleWelcome, composerPresent);
+        return new(title, evidence is not null, message, response, role is not null,
+            evidence ?? (toolbar is null ? "No new-chat view confirmed" : "Existing chat toolbar is visible"));
+    }
+
+    internal static string? NewChatEvidence(string? title, bool hasToolbar, bool hasTurnMarkers,
+        bool hasWelcome, bool hasComposer)
+    {
+        if (hasTurnMarkers || !hasComposer) return null;
+        if (string.Equals(title, "New chat", StringComparison.OrdinalIgnoreCase))
+            return "New chat title";
+        if (!string.IsNullOrWhiteSpace(title)) return null;
+        if (hasWelcome) return "New-chat welcome screen";
+        return hasToolbar ? null : "Composer visible without a conversation toolbar or any message markers";
     }
 }

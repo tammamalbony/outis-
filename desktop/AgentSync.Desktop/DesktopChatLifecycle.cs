@@ -11,20 +11,35 @@ internal sealed class DesktopChatLifecycle
     internal string Prompt => $"This is a temporary AgentSync Desktop control test. " +
         $"Name this conversation exactly: {Title}. Reply with only this code: {Reply}";
 
-    internal string Instructions(int index) => index switch
+    internal (string Detection, string Validation, string Confirmation) StepEvidence(int index) => index switch
     {
-        0 => "Start creates one temporary chat in the active workspace.",
-        1 => "Requires a fresh conversation and empty composer readback. Voice can confirm the empty state.",
-        2 => "The wizard writes a unique prompt into the confirmed new chat.",
-        3 => "The composer must contain the exact prompt before Send can run.",
-        4 => "Send uses the enabled control beside this composer. The wizard will not resend an uncertain request.",
-        5 => "The latest submitted message must match this run's prompt.",
-        6 => "Wait for Stop to disappear and the latest response to match the unique reply code.",
-        7 => $"If needed, use Chat actions → Rename in ChatGPT. Set this exact title: {Title}",
-        8 => "Search by the exact title. AgentSync attempts to open the matching result.",
-        9 => "AgentSync checks the reopened title, submitted prompt, and reply code together.",
-        11 => "AgentSync checks the Windows search results for an explicit no-results state.",
-        _ => "Use Chat actions → Delete on the verified temporary chat, then record your confirmation."
+        0 => ("Find the main New Chat control in the active workspace.",
+            "Require one main New Chat action.", "Windows accepts the request. Step 2 confirms the new view."),
+        1 => ("Read the chat toolbar, welcome screen, composer, Voice, and conversation markers.",
+            "Require a new-chat view, no submitted messages or replies, and an empty composer. Placeholder text does not count.",
+            "Report which new-chat evidence was found and whether the empty composer was verified."),
+        2 => ("Recheck the new chat and locate its unique composer.",
+            "Require an empty composer before entering the unique prompt.", "Read the composer and compare it with the full prompt."),
+        3 => ("Read the composer through Windows accessibility.",
+            "Compare the entire readback with the generated prompt.", "Advance only on an exact match."),
+        4 => ("Find the enabled Send button next to the composer.",
+            "Require the same exact draft and avoid repeating an uncertain Send.", "Confirm the composer emptied, then verify delivery in Step 6."),
+        5 => ("Read the latest submitted message from the chat.",
+            "Compare it with the unique prompt, allowing line wrapping.", "Advance only when the submitted message matches."),
+        6 => ("Read the latest reply and the Stop control.",
+            "Require a finished reply that contains only this run's exact code.", "Confirm the reply belongs to the verified test prompt."),
+        7 => ("Read the title from ChatGPT’s chat toolbar.",
+            $"Require “{Title}”. Use Chat actions → Rename if needed.",
+            "Confirm the title and both test messages in the same chat."),
+        8 => ("Find the exact test title in ChatGPT search.",
+            "Require an exact search result.", "Open the result and verify the displayed title."),
+        9 => ("Read the reopened conversation title, last message, and last response.",
+            "Match all three to the current run.", "Confirm the search opened the same temporary chat."),
+        10 => ("Check whether the verified test chat is still open.",
+            "Delete only the verified temporary chat from ChatGPT's Chat actions menu.", "Record the operator's explicit confirmation."),
+        11 => ("Search for the exact temporary chat title again.",
+            "Require an explicit no-results status from Windows.", "Mark cleanup complete only when search confirms absence."),
+        _ => throw new ArgumentOutOfRangeException(nameof(index)),
     };
 
     internal (bool Ready, string Result) Create()
@@ -36,12 +51,16 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) CheckNewChat()
     {
         var snapshot = DesktopChat.ReadCurrentConversation();
-        if (snapshot is not { IsNew: true, LastMessage: null, LastResponse: null })
-            return (false, "A fresh chat could not be verified. Make sure the new conversation is open.");
+        if (snapshot is null) return (false, "ChatGPT Desktop could not be read.");
         var composer = DesktopChat.ReadCurrentComposer();
-        return composer is { Supported: true, Detail: "" }
-            ? (true, "New chat detected and empty composer verified.")
-            : (false, "The new chat must have a confirmed empty composer.");
+        var messages = $"Last message: {(snapshot.LastMessage is null ? "none" : "present")}; " +
+            $"last response: {(snapshot.LastResponse is null ? "none" : "present")}.";
+        var composerStatus = !composer.Supported ? composer.Detail :
+            composer.Detail.Length == 0 ? "Empty or placeholder only." : "Draft text present.";
+        var details = $"View: {snapshot.NewChatEvidence}. {messages} Composer: {composerStatus}";
+        return (snapshot.IsNew && !snapshot.HasTurnMarkers &&
+            snapshot.LastMessage is null && snapshot.LastResponse is null &&
+            composer is { Supported: true, Detail: "" }, details);
     }
 
     internal (bool Ready, string Result) Post()

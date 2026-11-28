@@ -45,8 +45,8 @@ public partial class MainWindow
         {
             ("Conversation", "\uE8BD", snapshot => snapshot.Conversation is { IsNew: true }
                 ? "New chat" : snapshot.Conversation?.Title ?? "Not detected"),
-            ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is null ? "Not detected" : "Detected"),
-            ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is null ? "Not detected" : "Detected"),
+            ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
+            ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Window", "\uE770", snapshot => snapshot.Window),
             ("Workspace", "\uE8AB", snapshot => snapshot.Workspace),
             ("Mode", "\uE713", snapshot => snapshot.Mode),
@@ -235,6 +235,8 @@ public partial class MainWindow
         var progress = new ProgressBar { Height = 5, Foreground = ColorBrush("#61D8FF"), Background = ColorBrush("#26334C"), Margin = new Thickness(0, 9, 0, 0) };
         var stepList = new StackPanel();
         var evidence = Text("", 13, Muted);
+        var currentRules = Text("", 12, Muted);
+        currentRules.Margin = new Thickness(0, 8, 0, 0);
         var index = 0;
         var steps = detailed ? new ChatTestStep[]
         {
@@ -272,6 +274,12 @@ public partial class MainWindow
         var promptText = Text("", 12, Muted);
         var reset = Action("Reset", Reset);
 
+        string Rules(int stepIndex)
+        {
+            var (detection, validation, confirmation) = run.StepEvidence(stepIndex);
+            return $"Detection: {detection}\nValidation: {validation}\nConfirmation: {confirmation}";
+        }
+
         void Update()
         {
             var done = index == steps.Length;
@@ -288,9 +296,14 @@ public partial class MainWindow
                 $"Step {index + 1} of {steps.Length} · {steps[index].Label}";
             evidence.Text = done ? "Review the report for the result of each check." : outcomes[index].Detail ??
                 (steps[index].Run is null ? "Check the result in ChatGPT, then record what you saw." :
-                detailed ? run.Instructions(index) : "This check reads the current ChatGPT window.");
+                detailed ? "Waiting to run this check." : "This check reads the current ChatGPT window.");
+            currentRules.Text = detailed && !done ? Rules(index) : "";
             promptText.Text = $"Title: {run.Title}\nExpected reply: {run.Reply}\n\n{run.Prompt}";
-            report.Text = string.Join(Environment.NewLine, entries);
+            var results = string.Join(Environment.NewLine, entries);
+            report.Text = detailed ? string.Join(Environment.NewLine + Environment.NewLine,
+                steps.Select((step, number) => $"{number + 1:00} {step.Label} · {outcomes[number].Label ?? "Pending"}" +
+                    $"\n{Rules(number)}\nObserved: {outcomes[number].Detail ?? "Waiting to run."}")) +
+                $"{Environment.NewLine}{Environment.NewLine}Attempts{Environment.NewLine}{results}" : results;
             stepList.Children.Clear();
             for (var i = 0; i < steps.Length; i++)
             {
@@ -308,7 +321,13 @@ public partial class MainWindow
                 DockPanel.SetDock(badge, Dock.Right);
                 row.Children.Add(badge);
                 row.Children.Add(Text($"{i + 1:00}  {steps[i].Label}", 13, i == index ? Ink : Muted, i == index));
-                stepList.Children.Add(row);
+                if (detailed)
+                {
+                    var description = Text(Rules(i), 12, Muted);
+                    description.Margin = new Thickness(8, 4, 0, 7);
+                    stepList.Children.Add(new Expander { Header = row, Content = description, Foreground = Ink });
+                }
+                else stepList.Children.Add(row);
             }
         }
 
@@ -443,7 +462,7 @@ public partial class MainWindow
         var intro = Text(detailed ? "Create, verify, find, and delete one temporary chat." :
             "Check the controls exposed by the active ChatGPT window.", 13, Muted);
         var header = Card(Stack(title, intro, progress), 14);
-        var currentStep = Card(detailed ? Stack(status, evidence, buttons, stopAuto, autoStatus) :
+        var currentStep = Card(detailed ? Stack(status, evidence, currentRules, buttons, stopAuto, autoStatus) :
             Stack(status, evidence, buttons), 14);
         var checklist = Card(Stack(Text("Steps", 15, Ink, true), stepList), 14);
         foreach (var card in new[] { header, currentStep, checklist })

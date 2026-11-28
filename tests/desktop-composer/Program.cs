@@ -16,6 +16,15 @@ internal static class Program
             return 0;
         }
 
+        Require(DesktopChat.NewChatEvidence(null, false, false, false, true) is not null,
+            "A fresh composer must be detected without a welcome phrase or chat toolbar.");
+        Require(DesktopChat.NewChatEvidence(null, false, true, false, true) is null,
+            "A conversation with a message marker cannot be treated as new.");
+        Require(DesktopChat.NewChatEvidence("Existing chat", true, false, false, true) is null,
+            "An existing title must block new-chat detection even when no messages are exposed.");
+        Require(DesktopChat.NewChatEvidence(null, false, false, false, false) is null,
+            "Missing UI evidence cannot be treated as a fresh composer.");
+        Console.WriteLine("PASS New chat detection: recognizes a blank view without requiring a welcome phrase.");
         CheckAutoRun().GetAwaiter().GetResult();
 
         const string placeholder = "Work with Codex\r\n\u200B";
