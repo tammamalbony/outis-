@@ -37,9 +37,9 @@ internal static partial class DesktopChat
                 SearchControl(toolbar, ControlType.Button, "Conversation options");
             if (menu is null) return (false, "Chat actions was not detected. Use the three dots in the verified chat header.");
             SetForegroundWindow(handle);
-            if (GetForegroundWindow() != handle || !isTestChat(ReadConversation(window)))
-                return (false, "Could not verify the foreground test chat. Open its menu manually.");
-            return SelectWorkspaceControl(menu, handle)
+            if (!isTestChat(ReadConversation(window)))
+                return (false, "The active chat changed before opening Chat actions.");
+            return OpenChatActions(menu, handle)
                 ? (true, "Chat actions requested. Choose Delete, or Archive if Delete is unavailable. Return and record the action.")
                 : (false, "Could not open Chat actions. Use the three dots in the verified chat header.");
         }
@@ -50,45 +50,78 @@ internal static partial class DesktopChat
         }
     }
 
-    internal static string ArchiveCurrentChat(ConversationSnapshot expected)
+    private static bool OpenChatActions(AutomationElement menu, IntPtr handle)
     {
-        var opened = OpenVerifiedTestChatMenu(chat => chat.Title == expected.Title &&
-            chat.LastMessage == expected.LastMessage && chat.LastResponse == expected.LastResponse);
-        if (!opened.Ready) return opened.Result.Replace("test chat", "chat");
+        if (menu.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var pattern))
+        {
+            var expand = (ExpandCollapsePattern)pattern;
+            if (expand.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) expand.Expand();
+            return true;
+        }
+        return SelectWorkspaceControl(menu, handle);
+    }
+
+    internal static string OpenCurrentChatMenu()
+    {
+        var result = OpenVerifiedTestChatMenu(chat => !chat.IsNew && !string.IsNullOrWhiteSpace(chat.Title));
+        return result.Ready ? "Chat actions requested in ChatGPT." : result.Result;
+    }
+
+    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive)
+    {
+        var command = archive ? "Archive" : "Delete";
+        bool MatchesChat(ConversationSnapshot chat) => !chat.IsNew && chat.Title == expected.Title &&
+            chat.LastMessage == expected.LastMessage;
+        var opened = OpenVerifiedTestChatMenu(MatchesChat);
+        if (!opened.Ready) return opened.Result;
 
         try
         {
             var windows = FindWindows();
-            if (windows.Count != 1) return "ChatGPT window changed before Archive.";
+            if (windows.Count != 1) return $"ChatGPT window changed before {command}.";
             var handle = windows[0];
             var window = AutomationElement.FromHandle(handle);
+            var available = new AndCondition(
+                new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)),
+                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, command),
+                    new PropertyCondition(AutomationElement.NameProperty, command + " chat")),
+                new PropertyCondition(AutomationElement.IsEnabledProperty, true),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
             for (var attempt = 0; attempt < 15; attempt++)
             {
-                var matches = window.FindAll(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
-                    new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Archive"),
-                        new PropertyCondition(AutomationElement.NameProperty, "Archive chat")),
-                    new PropertyCondition(AutomationElement.IsEnabledProperty, true),
-                    new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-                if (matches.Count > 1) return "Multiple Archive commands were found. Use the chat menu directly.";
-                if (matches.Count == 1)
+                var matches = window.FindAll(TreeScope.Descendants, available).Cast<AutomationElement>()
+                    .Where(item => item.Current.ControlType == ControlType.MenuItem || IsInChatActionMenu(item))
+                    .ToArray();
+                if (matches.Length > 1) return $"Multiple {command} commands were found. Use Chat actions directly.";
+                if (matches.Length == 1)
                 {
-                    var current = ReadConversation(window);
-                    if (GetForegroundWindow() != handle || current.Title != expected.Title ||
-                        current.LastMessage != expected.LastMessage || current.LastResponse != expected.LastResponse)
-                        return "Could not verify the confirmed chat with its menu open.";
-                    if (!SelectWorkspaceControl(matches[0], handle)) return "Archive could not be selected.";
-                    return $"Archive requested for “{expected.Title}”. Check ChatGPT for confirmation.";
+                    if (!MatchesChat(ReadConversation(window)))
+                        return "The confirmed chat could not be verified with its menu open.";
+                    if (!SelectWorkspaceControl(matches[0], handle)) return $"{command} could not be selected.";
+                    return $"{command} requested for “{expected.Title}”. Check ChatGPT for the result or a confirmation dialog.";
                 }
                 Thread.Sleep(100);
             }
-            return "Archive was not found in the open chat menu.";
+            return $"{command} was not found in Chat actions." +
+                (archive ? "" : " Use Archive if Delete is unavailable.");
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
             or COMException or System.ComponentModel.Win32Exception)
         {
-            return "The Archive command became unavailable. Check the chat menu before retrying.";
+            return $"The {command} command became unavailable. Check the chat menu before retrying.";
         }
+    }
+
+    private static bool IsInChatActionMenu(AutomationElement item)
+    {
+        for (var parent = TreeWalker.ControlViewWalker.GetParent(item); parent is not null;
+             parent = TreeWalker.ControlViewWalker.GetParent(parent))
+        {
+            if (parent.Current.ControlType == ControlType.Menu) return true;
+            if (parent.Current.ControlType == ControlType.Window) break;
+        }
+        return false;
     }
 
     private static ConversationSnapshot ReadConversation(AutomationElement window)

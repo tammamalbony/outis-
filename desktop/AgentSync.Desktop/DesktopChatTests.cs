@@ -17,7 +17,7 @@ internal static partial class DesktopChat
         ("Chat mode", ControlType.Button, ["Chat"]),
         ("Work mode", ControlType.Button, ["Work"]),
         ("Effort", ControlType.Slider, ["Effort", "Reasoning effort"]),
-        ("Chat menu", ControlType.Button, ["Conversation options", "Chat options", "More options"]),
+        ("Chat menu", ControlType.Button, ["Chat actions", "Conversation options", "Chat options", "More options"]),
         ("Copy reply", ControlType.Button, ["Copy response", "Copy message", "Copy reply"]),
     ];
 
