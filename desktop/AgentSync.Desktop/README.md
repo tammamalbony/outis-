@@ -19,8 +19,8 @@ Open **ChatGPT test → Detailed test** and start a run. AgentSync creates a tem
 
 - **Detected:** Windows exposes the active chat, composer, Send and Stop controls, title, and conversation messages. Missing or ambiguous observations stay pending.
 - **Validated:** The composer readback and last submitted message must match the test prompt. The latest reply must match the test code once Stop is absent. The visible chat title must match the generated title. Rename it in ChatGPT if the app did not give it that name.
-- **Confirmed:** Search opens the exact title. AgentSync checks the title and both messages again to prove it reopened the same test chat. Delete that chat in ChatGPT, confirm the cleanup in the wizard, then run the final search. AgentSync requires an explicit no-results status before marking cleanup verified.
+- **Confirmed:** Search opens the exact title. AgentSync checks the title and both messages again to prove it reopened the same test chat. The test ends with cleanup of that chat. AgentSync uses Delete when available or offers Archive as a fallback.
 
-Use **Copy test title** when renaming. **Copy report** includes each check, retry, and the result of the cleanup search. If Send is uncertain, inspect the conversation before starting another run.
+Use **Copy test title** when renaming. **Copy report** includes each check, retry, and the cleanup result. If Send is uncertain, inspect the conversation before starting another run.
 
-Choose **Auto-run** to advance through automated checks. It waits briefly for a new chat or submitted message and gives the reply up to 45 seconds. It pauses if a check still cannot be verified or deletion needs your confirmation. Record deletion, then choose **Auto-run** again to verify cleanup. **Stop auto-run** stops between checks and preserves the report.
+Choose **Auto-run** to advance through automated checks. It waits briefly for a new chat or submitted message and gives the reply up to 45 seconds. It pauses if a check still cannot be verified or deletion needs your confirmation. Auto-run asks you to approve cleanup in the wizard before it starts. **Stop auto-run** stops between checks and preserves the report.

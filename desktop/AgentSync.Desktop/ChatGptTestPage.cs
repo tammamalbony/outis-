@@ -273,7 +273,6 @@ public partial class MainWindow
             new("Search and reopen the exact chat", () => run.Search()),
             new("Confirm title and both messages after reopening", () => run.CheckReopened()),
             new("Delete or archive the test chat in ChatGPT", null),
-            new("Check that the test title no longer appears", () => run.CheckDeleted()),
         } : DesktopChat.TestControls.Select(item =>
             new ChatTestStep(item.Label, () => DesktopChat.InspectTestControl(item.Label))).ToArray();
 
@@ -491,12 +490,46 @@ public partial class MainWindow
             stopAuto.IsEnabled = false;
             autoStatus.Text = "Stopping after the current check…";
         };
-        auto.Click += async (_, _) =>
+        var cleanupTitle = Text("", 13, Ink, true);
+        var cleanupButtons = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var cleanupApproval = Card(Stack(
+            ChatTestCaption("\uE7BA", "Run with automatic cleanup", 16),
+            Text("Auto-run will clean up this temporary chat when the test finishes.", 13, Muted),
+            cleanupTitle,
+            Text("Delete is permanent. If Delete is unavailable, Auto-run will use Archive.", 12, Muted),
+            cleanupButtons), 14);
+        cleanupApproval.Background = ColorBrush("#172235");
+        cleanupApproval.BorderBrush = ColorBrush("#426484");
+        cleanupApproval.Margin = new Thickness(0, 12, 0, 0);
+        cleanupApproval.Visibility = Visibility.Collapsed;
+        var approve = Action("Start Auto-run", async () =>
+        {
+            cleanupApproval.Visibility = Visibility.Collapsed;
+            buttons.IsEnabled = true;
+            await StartAutoRun();
+        }, true);
+        var cancelApproval = Action("Cancel", () =>
+        {
+            cleanupApproval.Visibility = Visibility.Collapsed;
+            buttons.IsEnabled = true;
+            auto.Focus();
+        });
+        cancelApproval.Margin = new Thickness(8, 0, 0, 0);
+        cleanupButtons.Children.Add(approve);
+        cleanupButtons.Children.Add(cancelApproval);
+        auto.Click += (_, _) =>
         {
             if (chatTestBusy || openingChat || index >= steps.Length) return;
-            if (index <= 10 && MessageBox.Show(this, $"Auto-run will clean up only “{run.Title}”. It confirms Delete for this test chat when offered, otherwise it uses Archive. Continue?",
-                "Confirm automatic test cleanup", MessageBoxButton.YesNo, MessageBoxImage.Question,
-                MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            cleanupTitle.Text = run.Title;
+            cleanupApproval.Visibility = Visibility.Visible;
+            buttons.IsEnabled = false;
+            cancelApproval.Focus();
+            cleanupApproval.BringIntoView();
+        };
+
+        async Task StartAutoRun()
+        {
+            if (chatTestBusy || openingChat || index >= steps.Length) return;
             using var cancellation = new CancellationTokenSource();
             chatAutoRun = cancellation;
             stopAuto.IsEnabled = true;
@@ -530,7 +563,7 @@ public partial class MainWindow
                 stopAuto.Visibility = Visibility.Collapsed;
                 Update();
             }
-        };
+        }
 
         archive.Click += (_, _) =>
         {
@@ -540,7 +573,6 @@ public partial class MainWindow
                 return;
             RecordAttempt($"{index + 1}. Archive confirmed by operator.");
             outcomes[index++] = ("Confirmed", "Archive confirmed by operator.");
-            outcomes[index++] = ("Skipped", "Deletion search does not apply to an archived chat.");
             autoStatus.Text = "Cleanup completed with Archive.";
             Update();
         };
@@ -608,10 +640,10 @@ public partial class MainWindow
         buttons.Margin = new Thickness(0, 12, 0, 0);
 
         var title = Text(detailed ? "ChatGPT walkthrough" : "Control detector walkthrough", 21, Ink, true);
-        var intro = Text(detailed ? "Create, verify, find, and delete one temporary chat." :
+        var intro = Text(detailed ? "Create, verify, find, and clean up one temporary chat." :
             "Check the controls exposed by the active ChatGPT window.", 13, Muted);
         var header = Card(Stack(title, intro, progress), 14);
-        var currentStep = Card(detailed ? Stack(status, evidence, currentRules, buttons, stopAuto, autoStatus) :
+        var currentStep = Card(detailed ? Stack(status, evidence, currentRules, buttons, cleanupApproval, stopAuto, autoStatus) :
             Stack(status, evidence, buttons), 14);
         var checklist = Card(Stack(Text("Steps", 15, Ink, true), stepList), 14);
         foreach (var card in new[] { header, currentStep, checklist })

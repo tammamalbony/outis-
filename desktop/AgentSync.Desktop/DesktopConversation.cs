@@ -166,7 +166,7 @@ internal static partial class DesktopChat
                     var confirm = SearchControl(dialog, ControlType.Button, "Delete");
                     var cancel = SearchControl(dialog, ControlType.Button, "Cancel");
                     if (confirm is not null && cancel is not null && SelectWorkspaceControl(confirm, handle))
-                        return "Confirmed the new Delete chat dialog. Verifying removal next.";
+                        return "Confirmed the new Delete chat dialog.";
                 }
                 Thread.Sleep(100);
             }
@@ -176,67 +176,6 @@ internal static partial class DesktopChat
             or COMException or System.ComponentModel.Win32Exception)
         {
             return "The Delete dialog changed during confirmation. Check ChatGPT before resuming.";
-        }
-    }
-
-    internal static HashSet<string>? ReadCodexSidebarChats()
-    {
-        try
-        {
-            var windows = FindWindows();
-            if (windows.Count != 1) return null;
-            var window = AutomationElement.FromHandle(windows[0]);
-            var (switcher, workspace) = FindWorkspaceSwitcher(window);
-            var search = SearchControl(window, ControlType.Button, "Search") ??
-                SearchControl(window, ControlType.Button, "Search chats");
-            if (workspace != "Codex" || switcher is null || search is null) return null;
-
-            var switchBounds = switcher.Current.BoundingRectangle;
-            var searchBounds = search.Current.BoundingRectangle;
-            if (switchBounds.IsEmpty || searchBounds.IsEmpty || searchBounds.Right <= switchBounds.Left) return null;
-            // These sidebar controls remain available after deleting the last open chat.
-            var left = switchBounds.Left - 40;
-            var right = searchBounds.Right + 40;
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            var items = window.FindAll(TreeScope.Descendants, new AndCondition(
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-            foreach (AutomationElement item in items)
-            {
-                var state = item.Current;
-                var bounds = state.BoundingRectangle;
-                if (bounds.IsEmpty || bounds.Right <= left || bounds.Right > right + 2 ||
-                    string.IsNullOrWhiteSpace(state.Name)) continue;
-                var button = SearchControl(item, ControlType.Button, state.Name);
-                if (button is not null && button.Current.BoundingRectangle.Right <= right)
-                    names.Add(state.Name);
-            }
-            return names;
-        }
-        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
-            or COMException or System.ComponentModel.Win32Exception)
-        {
-            return null;
-        }
-    }
-
-    internal static bool CheckDeleteNotice()
-    {
-        try
-        {
-            var windows = FindWindows();
-            if (windows.Count != 1) return false;
-            var window = AutomationElement.FromHandle(windows[0]);
-            return window.FindFirst(TreeScope.Descendants, new AndCondition(
-                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-                new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.StatusBar),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)),
-                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat deleted"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Conversation deleted")))) is not null;
-        }
-        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
-        {
-            return false;
         }
     }
 
