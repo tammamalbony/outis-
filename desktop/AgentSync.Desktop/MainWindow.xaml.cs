@@ -56,17 +56,17 @@ public partial class MainWindow : Window
     private void Show(string name, bool scrollToTop = true)
     {
         current = name;
-        dashboardSignals.Clear();
+        RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
+        chatTestLiveStatus = null;
         Page.Children.Clear();
         foreach (var (label, button) in navigation)
         {
             button.Background = label == name ? ColorBrush("#242424") : Brushes.Transparent;
             if (button.Content is TextBlock icon) icon.Foreground = label == name ? Accent : Muted;
         }
-        Page.Children.Add(Text(name, 22, Ink, true));
+        if (name != "Dashboard") Page.Children.Add(Text(name, 22, Ink, true));
         switch (name)
         {
-            case "Dashboard": Dashboard(); break;
             case "ChatGPT test": ShowChatGptTest(); break;
             case "Chat queue": ShowChatQueue(); break;
             case "Chat search": NavigationPage(); break;
@@ -76,30 +76,6 @@ public partial class MainWindow : Window
         if (scrollToTop) PageScroll.ScrollToTop();
     }
 
-    private void Dashboard()
-    {
-        var metrics = new System.Windows.Controls.Primitives.UniformGrid
-        {
-            Columns = 2, Margin = new Thickness(0, 16, -10, 5)
-        };
-        metrics.Children.Add(LiveMetric("ChatGPT Desktop", "Window"));
-        metrics.Children.Add(LiveMetric("Local server", "Local server"));
-        metrics.Children.Add(LiveMetric("Chrome extension", "Extension"));
-        metrics.Children.Add(LiveMetric("Optional MCP connection", "MCP"));
-        Page.Children.Add(metrics);
-    }
-
-    private Border Metric(string label, string value, Brush color, int size, string? signal = null)
-    {
-        var number = Text(value, size, color, true);
-        number.Margin = new Thickness(0, 3, 0, 0);
-        if (signal is not null) dashboardSignals[signal] = number;
-        var card = Card(Stack(Text(label, 17, Muted), number), 10);
-        card.BorderThickness = new Thickness(0);
-        card.MinHeight = 73;
-        card.Margin = new Thickness(0, 0, 10, 10);
-        return card;
-    }
     private void NavigationPage()
     {
         var query = Input("", "Chat title or keyword");

@@ -7,29 +7,52 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
+    private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
     private void ShowChatGptTest()
     {
         var navigation = new WrapPanel { Margin = new Thickness(0, 14, 0, 10) };
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var live = BuildChatTestLiveStatus();
         var detector = BuildChatTestWizard(false);
         var walkthrough = BuildChatTestWizard(true);
-        var quick = new Button { Content = "Control detector" };
-        var detailed = new Button { Content = "Detailed test" };
-        void Select(bool full)
+        var tabs = new[] { ("Live status", live), ("Control detector", detector), ("Detailed test", walkthrough) };
+        foreach (var (title, view) in tabs)
         {
-            content.Content = full ? walkthrough : detector;
-            quick.Background = ColorBrush(full ? "#242424" : "#193754");
-            detailed.Background = ColorBrush(full ? "#193754" : "#242424");
+            var button = new Button { Content = title, Margin = new Thickness(0, 0, 8, 5) };
+            button.Click += (_, _) => Select(view);
+            navigation.Children.Add(button);
         }
-        quick.Click += (_, _) => Select(false);
-        detailed.Click += (_, _) => Select(true);
-        quick.Margin = new Thickness(0, 0, 8, 0);
-        navigation.Children.Add(quick);
-        navigation.Children.Add(detailed);
+        void Select(UIElement view)
+        {
+            content.Content = view;
+            for (var i = 0; i < tabs.Length; i++)
+                ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
+        }
         Page.Children.Add(navigation);
         Page.Children.Add(content);
-        Select(false);
+        Select(live);
+        RefreshLiveStatus();
+    }
+
+    private UIElement BuildChatTestLiveStatus()
+    {
+        chatTestLiveStatus = Text("Checking the ChatGPT window…", 13, Muted);
+        var live = Card(Stack(Text("ChatGPT Desktop", 17, Ink, true), chatTestLiveStatus), 14);
+        live.Margin = new Thickness(0, 0, 0, 9);
+        var diagnostics = Text("Run a scan to see which controls Windows exposes.", 13, Muted);
+        var scan = new WrapPanel { Margin = new Thickness(0, 8, 0, 6) };
+        scan.Children.Add(Action("Scan controls", async () => await RunChatTestAction(scan, diagnostics,
+            () => string.Join(Environment.NewLine, DesktopChat.TestControls.Select(control =>
+                $"{control.Label}: {DesktopChat.InspectTestControl(control.Label).Detail}")))));
+        scan.Children.Add(Action("Copy diagnostics", () => Copy(diagnostics.Text, "ChatGPT diagnostics copied.")));
+        var details = new Expander
+        {
+            Header = "Controls and diagnostics",
+            Foreground = Ink,
+            Content = Stack(BuildChatTestControls(), scan, diagnostics)
+        };
+        return Stack(live, Card(details, 14));
     }
 
     private UIElement BuildChatTestControls()
@@ -45,8 +68,6 @@ public partial class MainWindow
             buttons.Children.Add(button);
         }
 
-        Add("Detect controls", () => string.Join(Environment.NewLine, DesktopChat.TestControls.Select(item =>
-            $"{item.Label}: {DesktopChat.InspectTestControl(item.Label).Detail}")));
         Add("Open new chat", DesktopChat.OpenNewChat);
         foreach (var label in new[] { "Chat mode", "Work mode", "Chat menu", "Copy reply", "Stop" })
             Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
@@ -73,19 +94,19 @@ public partial class MainWindow
         var stepList = new StackPanel();
         var evidence = Text("", 13, Muted);
         var index = 0;
-        var steps = detailed ? new (string Label, Func<(bool Ready, string Result)>? Run)[]
+        var steps = detailed ? new ChatTestStep[]
         {
-            ("Request a new chat", () => DesktopChat.InvokeTestControl("New chat")),
-            ("Confirm that the new chat is open and its composer is empty", null),
-            ("Detect the composer", () => DesktopChat.InspectTestControl("Composer")),
-            ("Detect the voice button", () => DesktopChat.InspectTestControl("Voice")),
-            ("Enter the unique test prompt", () => DesktopChat.TestDraft(prompt, false)),
-            ("Detect the Send arrow", () => DesktopChat.InspectTestControl("Send arrow")),
-            ("Submit the exact test prompt", () => DesktopChat.SendTestDraft(prompt)),
-            ("Confirm the message was sent and the reply matches the code in the prompt", null),
-            ("Inspect chat menu, archive, and delete on the temporary chat if needed", null),
+            new("Request a new chat", () => DesktopChat.InvokeTestControl("New chat")),
+            new("Confirm that the new chat is open and its composer is empty", null),
+            new("Detect the composer", () => DesktopChat.InspectTestControl("Composer")),
+            new("Detect the voice button", () => DesktopChat.InspectTestControl("Voice")),
+            new("Enter the unique test prompt", () => DesktopChat.TestDraft(prompt, false)),
+            new("Detect the Send arrow", () => DesktopChat.InspectTestControl("Send arrow")),
+            new("Submit the exact test prompt", () => DesktopChat.SendTestDraft(prompt)),
+            new("Confirm the message was sent and the reply matches the code in the prompt", null),
+            new("Inspect chat menu, archive, and delete on the temporary chat if needed", null),
         } : DesktopChat.TestControls.Select(item =>
-            (Label: item.Label, Run: (Func<(bool Ready, string Result)>?)(() => DesktopChat.InspectTestControl(item.Label)))).ToArray();
+            new ChatTestStep(item.Label, () => DesktopChat.InspectTestControl(item.Label))).ToArray();
 
         var outcomes = new (string Label, string? Detail)[steps.Length];
         var next = new Button { MinHeight = 29, Background = ColorBrush("#193754") };
@@ -197,8 +218,6 @@ public partial class MainWindow
         }
         if (detailed) panel.Children.Add(new Expander { Header = "Test prompt", Content = promptText, Foreground = Ink });
         panel.Children.Add(new Expander { Header = "Run report", Content = report, Foreground = Ink });
-        if (!detailed)
-            panel.Children.Add(new Expander { Header = "Individual control actions", Content = BuildChatTestControls(), Foreground = Ink });
         Update();
         return panel;
     }

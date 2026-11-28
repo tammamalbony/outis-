@@ -2,7 +2,6 @@ using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace AgentSync.Desktop;
@@ -11,8 +10,8 @@ public partial class MainWindow
 {
     private enum SignalTone { Neutral, Positive, Warning, Error }
 
-    private readonly Dictionary<string, (Ellipse Dot, TextBlock Value)> indicators = [];
-    private readonly Dictionary<string, TextBlock> dashboardSignals = [];
+    private readonly Dictionary<string, (TextBlock Icon, TextBlock Value)> indicators = [];
+    private TextBlock? chatTestLiveStatus;
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool refreshingControls;
     private bool refreshingConnections;
@@ -23,12 +22,9 @@ public partial class MainWindow
     private void InitializeLiveStatus()
     {
         LiveIndicators.Children.Add(Text("Live status", 18, Ink, true));
-        AddStatusGroup("ChatGPT Desktop",
-            ("Window", "\uE770"), ("Composer", "\uE8A5"), ("Voice", "\uE720"),
-            ("Send arrow", "\uE724"), ("Stop", "\uE73B"), ("Attachments", "\uE723"));
+        AddStatusGroup("Connections", ("ChatGPT Desktop", "\uE770"), ("Local server", "\uE968"),
+            ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
-        AddStatusGroup("AgentSync connections",
-            ("Local server", "\uE968"), ("MCP", "\uE774"), ("Extension", "\uE756"));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
 
         StatusToggle.Click += (_, _) =>
@@ -105,19 +101,16 @@ public partial class MainWindow
         foreach (var (label, icon) in signals)
         {
             var row = new DockPanel { Margin = new Thickness(0, 0, 0, 2) };
-            var dot = new Ellipse { Width = 7, Height = 7, Fill = Muted, Margin = new Thickness(7, 0, 0, 0) };
-            DockPanel.SetDock(dot, Dock.Right);
-            row.Children.Add(dot);
 
-            var badge = Glyph(icon, 13);
+            var badge = Glyph(icon, 19);
             badge.Foreground = Muted;
-            badge.Width = 21;
+            badge.Width = 30;
             DockPanel.SetDock(badge, Dock.Left);
             row.Children.Add(badge);
 
             var value = Text("Checking…", 11, Muted);
             row.Children.Add(Stack(Text(label, 12, Ink, true), value));
-            indicators[label] = (dot, value);
+            indicators[label] = (badge, value);
             LiveIndicators.Children.Add(new Border
             {
                 Background = ColorBrush("#202020"),
@@ -131,7 +124,7 @@ public partial class MainWindow
 
     private void SetSignal(string name, string state, SignalTone tone)
     {
-        var (dot, value) = indicators[name];
+        var (icon, value) = indicators[name];
         var color = tone switch
         {
             SignalTone.Positive => ColorBrush("#18CB75"),
@@ -139,20 +132,9 @@ public partial class MainWindow
             SignalTone.Error => ColorBrush("#FF8A80"),
             _ => Muted
         };
-        dot.Fill = color;
+        icon.Foreground = color;
         value.Foreground = color;
         value.Text = state;
-        if (dashboardSignals.TryGetValue(name, out var metric))
-        {
-            metric.Text = state;
-            metric.Foreground = color;
-        }
-    }
-
-    private Border LiveMetric(string title, string signal)
-    {
-        var observation = indicators[signal].Value;
-        return Metric(title, observation.Text, observation.Foreground, 20, signal: signal);
     }
 
     private async void RefreshLiveStatus()
@@ -171,16 +153,11 @@ public partial class MainWindow
             if (statusClosed) return;
             openChatGptButton.Visibility = snapshot.Window == "Not found" ? Visibility.Visible : Visibility.Collapsed;
             var found = snapshot.Window == "Detected";
-            SetSignal("Window", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
-            foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
+            SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
+            if (chatTestLiveStatus is { } live)
             {
-                var state = snapshot.Controls.GetValueOrDefault(name) ?? "Unavailable";
-                SetSignal(name, state, state switch
-                {
-                    "Visible" => SignalTone.Positive,
-                    "Disabled" or "Multiple matches" => SignalTone.Warning,
-                    _ => SignalTone.Neutral
-                });
+                var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
+                live.Text = string.Join("  ·  ", controls.Prepend($"Window: {snapshot.Window}"));
             }
         }
         finally { refreshingControls = false; }
@@ -211,7 +188,7 @@ public partial class MainWindow
             var paired = snapshot.TryGetProperty("paired", out var flag) && flag.ValueKind == System.Text.Json.JsonValueKind.True;
             var extensionHeartbeat = paired && IsFresh(ReadText(snapshot, "extension_heartbeat_at"), 90);
             var recent = paired && IsFresh(ReadText(snapshot, "extension_last_seen"), 15);
-            SetSignal("Extension", extensionHeartbeat ? "Heartbeat detected" : recent ? "Recent contact · awaiting heartbeat" :
+            SetSignal("Chrome extension", extensionHeartbeat ? "Heartbeat detected" : recent ? "Recent contact · awaiting heartbeat" :
                 paired ? "Paired · no recent heartbeat" : "Not paired",
                 extensionHeartbeat || recent ? SignalTone.Positive : SignalTone.Warning);
             try { await serverConnection.DesktopHeartbeat(endpoint); }
@@ -237,6 +214,6 @@ public partial class MainWindow
         startLocalServerButton.Visibility = status == "Offline" ? Visibility.Visible : Visibility.Collapsed;
         SetSignal("Local server", status, SignalTone.Error);
         SetSignal("MCP", "Unverified", SignalTone.Neutral);
-        SetSignal("Extension", "Unverified", SignalTone.Neutral);
+        SetSignal("Chrome extension", "Unverified", SignalTone.Neutral);
     }
 }
