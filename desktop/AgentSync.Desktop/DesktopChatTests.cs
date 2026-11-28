@@ -298,10 +298,12 @@ internal static partial class DesktopChat
         return false;
     }
 
-    private static string? ReadComposerForCheck(AutomationElement control, AutomationElement window, out bool appendOnly)
+    internal static string? ReadComposerForCheck(AutomationElement control, AutomationElement window, out bool appendOnly)
     {
         var text = ReadComposer(control, out appendOnly);
-        if (text is not null || !HasComposerVoice(control, window)) return text;
+        // The composer shows Voice in its empty state even when UI Automation
+        // reports the visible placeholder as field text.
+        if (text == "" || !HasComposerVoice(control, window)) return text;
         appendOnly = true;
         return "";
     }

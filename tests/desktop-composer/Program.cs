@@ -6,6 +6,7 @@ using AgentSync.Desktop;
 
 internal static class Program
 {
+    private const string FixturePlaceholder = "An unfamiliar fixture placeholder";
     [STAThread]
     private static int Main(string[] args)
     {
@@ -48,12 +49,18 @@ internal static class Program
             Require(fields.Count == 1, $"Expected one composer, found {fields.Count}.");
             var composer = fields.Single();
             const string draft = "AgentSync composer test";
+            Require(DesktopChat.ReadComposer(composer) == FixturePlaceholder, "Expected the exposed fixture placeholder.");
+            Require(DesktopChat.ReadComposerForCheck(composer, window, out var appendOnly) == "" && appendOnly,
+                "Voice should make an unknown placeholder read as empty and require append-only input.");
+            ((ValuePattern)composer.GetCurrentPattern(ValuePattern.Pattern)).SetValue("");
             Require(DesktopChat.ReadComposer(composer) == "", "Expected empty initial draft.");
             Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice for an empty composer.");
 
             Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Post");
             Require(DesktopChat.ReadComposer(composer) == draft, "Readback differs from posted text.");
             Require(!DesktopChat.HasComposerVoice(composer, window), "Voice must not count when Send is visible.");
+            Require(DesktopChat.ReadComposerForCheck(composer, window, out _) == draft,
+                "A visible Send button must keep the real draft readable.");
             Console.WriteLine("PASS Read composer: exact posted text returned.");
             var other = DesktopChat.ChangeTestDraft(composer, window, "Other draft", true);
             Require(!other.Supported && DesktopChat.ReadComposer(composer) == draft, "Clear changed a draft owned by another run.");
@@ -87,7 +94,7 @@ internal static class Program
         var submitted = new TextBox { IsReadOnly = true };
         AutomationProperties.SetAutomationId(submitted, "fixture-submitted");
         var group = new StackPanel();
-        var draft = new TextBox();
+        var draft = new TextBox { Text = FixturePlaceholder };
         var send = new Button { Content = "Send", Visibility = Visibility.Collapsed };
         // Keep Voice visible after typing to verify that the coexisting Send wins.
         var voice = new Button { Content = "Start voice mode" };
