@@ -9,7 +9,7 @@ internal static partial class DesktopChat
     [
         ("Workspace", ControlType.Button, ["ChatGPT", "Codex"]),
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
-        ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex"]),
+        ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex", "Ask ChatGPT", "Message", "Type a message"]),
         ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
         ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
         ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
@@ -21,8 +21,9 @@ internal static partial class DesktopChat
         ("Copy reply", ControlType.Button, ["Copy response", "Copy message", "Copy reply"]),
     ];
 
-    private static AutomationElementCollection FindTestControls(AutomationElement window, string label)
+    private static IReadOnlyList<AutomationElement> FindTestControls(AutomationElement window, string label)
     {
+        if (label == "Composer") return FindComposerControls(window);
         var selector = TestControls.Single(item => item.Label == label);
         var names = selector.Names.Select(name => (Condition)new PropertyCondition(
             AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray();
@@ -44,7 +45,47 @@ internal static partial class DesktopChat
         return window.FindAll(TreeScope.Descendants, new AndCondition(
             matchType,
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-            matchName));
+            matchName)).Cast<AutomationElement>().ToArray();
+    }
+
+    private static IReadOnlyList<AutomationElement> FindComposerControls(AutomationElement window)
+    {
+        var edits = window.FindAll(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)))
+            .Cast<AutomationElement>().ToArray();
+        var names = TestControls.Single(item => item.Label == "Composer").Names;
+        var ids = new[] { "prompt-textarea", "composer-input", "chat-input" };
+        var named = edits.Where(edit => ids.Contains(edit.Current.AutomationId, StringComparer.OrdinalIgnoreCase) ||
+            names.Contains(edit.Current.Name, StringComparer.OrdinalIgnoreCase) ||
+            names.Contains(edit.Current.HelpText, StringComparer.OrdinalIgnoreCase)).ToArray();
+        if (named.Length == 1) return named;
+
+        var anchors = window.FindAll(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Composer options"),
+                new PropertyCondition(AutomationElement.NameProperty, "Add files and more"),
+                new PropertyCondition(AutomationElement.NameProperty, "Attach files"))));
+        var scoped = new List<AutomationElement>();
+        foreach (AutomationElement anchor in anchors)
+        {
+            var container = TreeWalker.ControlViewWalker.GetParent(anchor);
+            for (var depth = 0; depth < 3 && container is not null && !container.Equals(window); depth++)
+            {
+                var local = edits.Where(edit => IsWithin(edit, container)).ToArray();
+                if (local.Length == 1 && (named.Length == 0 || named.Contains(local[0])) &&
+                    (local[0].TryGetCurrentPattern(ValuePattern.Pattern, out _) ||
+                     local[0].TryGetCurrentPattern(TextPattern.Pattern, out _)))
+                {
+                    if (!scoped.Contains(local[0])) scoped.Add(local[0]);
+                    break;
+                }
+                if (local.Length > 1) break;
+                container = TreeWalker.ControlViewWalker.GetParent(container);
+            }
+        }
+        return scoped.Count > 0 ? scoped : named;
     }
 
     private static (AutomationElement? Button, string Workspace) FindWorkspaceSwitcher(AutomationElement window)
@@ -238,7 +279,9 @@ internal static partial class DesktopChat
             SetForegroundWindow(handle);
             control.SetFocus();
             Thread.Sleep(100);
-            if (GetForegroundWindow() != handle || !control.Current.HasKeyboardFocus || ReadComposer(control) != expected)
+            var focused = AutomationElement.FocusedElement;
+            if (GetForegroundWindow() != handle || focused is null ||
+                (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposer(control) != expected)
                 return (false, "Could not verify focus and draft text. Bring ChatGPT forward and retry.");
             if (clear)
             {
