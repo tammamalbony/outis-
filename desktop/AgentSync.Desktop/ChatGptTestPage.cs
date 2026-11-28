@@ -7,6 +7,7 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
+    private CancellationTokenSource? chatAutoRun;
     private Action<DesktopChat.DesktopSignals>? updateTestOptions;
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
@@ -26,6 +27,7 @@ public partial class MainWindow
         }
         void Select(UIElement view)
         {
+            if (view != walkthrough) chatAutoRun?.Cancel();
             content.Content = view;
             for (var i = 0; i < tabs.Length; i++)
                 ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
@@ -254,12 +256,15 @@ public partial class MainWindow
         var outcomes = new (string Label, string? Detail)[steps.Length];
         var next = new Button { MinHeight = 29, Background = ColorBrush("#193754") };
         var skip = new Button { Content = "Record as unavailable", Margin = new Thickness(8, 0, 0, 0) };
+        var auto = new Button { Content = "Auto-run", Margin = new Thickness(8, 0, 0, 0) };
         var copy = Action("Copy report", () => Copy(report.Text, "ChatGPT test report copied."));
+        var autoStatus = Text("", 12, Muted);
         void Reset()
         {
             index = 0;
             run = new DesktopChatLifecycle();
             entries.Clear();
+            autoStatus.Text = "";
             Array.Clear(outcomes);
             Update();
         }
@@ -275,6 +280,7 @@ public partial class MainWindow
                 outcomes[index].Label == "Retry" ? "Retry check" : index == 0 ? "Start" : "Run next check";
             skip.IsEnabled = !detailed && !done && outcomes[index].Label == "Retry";
             copy.IsEnabled = entries.Count > 0;
+            auto.IsEnabled = !done && steps[index].Run is not null;
             progress.Maximum = steps.Length;
             progress.Value = index;
             var unavailable = outcomes.Count(outcome => outcome.Label == "Unavailable");
@@ -306,6 +312,79 @@ public partial class MainWindow
             }
         }
 
+        var stopAuto = new Button { Content = "Stop auto-run", Visibility = Visibility.Collapsed,
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
+
+
+        async Task<bool> RunStep(CancellationToken cancellationToken, bool waitForResult)
+        {
+            var stepIndex = index;
+            var step = steps[stepIndex];
+            var started = Stopwatch.StartNew();
+            var budget = !waitForResult ? TimeSpan.Zero : stepIndex switch
+            {
+                1 or 5 => TimeSpan.FromSeconds(10),
+                6 => TimeSpan.FromSeconds(45),
+                _ => TimeSpan.Zero
+            };
+            (bool Ready, string Result) result;
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result = await Task.Run(step.Run!);
+                if (result.Ready || started.Elapsed >= budget || cancellationToken.IsCancellationRequested) break;
+                autoStatus.Text = $"Waiting on step {stepIndex + 1} · {result.Result}";
+                await Task.Delay(500, cancellationToken);
+            } while (true);
+            entries.Add($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
+            outcomes[stepIndex] = (result.Ready ? "Passed" : "Retry", result.Result);
+            if (result.Ready) index++;
+            Update();
+            return result.Ready;
+        }
+
+        stopAuto.Click += (_, _) =>
+        {
+            chatAutoRun?.Cancel();
+            stopAuto.IsEnabled = false;
+            autoStatus.Text = "Stopping after the current check…";
+        };
+        auto.Click += async (_, _) =>
+        {
+            if (chatTestBusy || openingChat || index >= steps.Length || steps[index].Run is null) return;
+            using var cancellation = new CancellationTokenSource();
+            chatAutoRun = cancellation;
+            stopAuto.IsEnabled = true;
+            stopAuto.Visibility = Visibility.Visible;
+            autoStatus.Text = "Auto-run started.";
+            try
+            {
+                await RunChatTestAction(buttons, status, async () =>
+                {
+                    while (!cancellation.IsCancellationRequested && index < steps.Length && steps[index].Run is not null)
+                    {
+                        autoStatus.Text = $"Auto-running step {index + 1} of {steps.Length}…";
+                        if (!await RunStep(cancellation.Token, waitForResult: true)) break;
+                    }
+                    autoStatus.Text = cancellation.IsCancellationRequested ? "Auto-run stopped." :
+                        index == steps.Length ? "Auto-run completed." : steps[index].Run is null
+                            ? "Auto-run paused for deletion confirmation."
+                            : "Auto-run paused. Review the current check before continuing.";
+                    return autoStatus.Text;
+                });
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                autoStatus.Text = "Auto-run stopped.";
+            }
+            finally
+            {
+                chatAutoRun = null;
+                stopAuto.Visibility = Visibility.Collapsed;
+                Update();
+            }
+        };
+
         next.Click += async (_, _) =>
         {
             if (chatTestBusy || openingChat || index >= steps.Length) return;
@@ -331,12 +410,8 @@ public partial class MainWindow
             {
                 await RunChatTestAction(buttons, status, async () =>
                 {
-                    var started = Stopwatch.StartNew();
-                    var result = await Task.Run(step.Run);
-                    entries.Add($"{index + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
-                    outcomes[index] = (result.Ready ? "Passed" : "Retry", result.Result);
-                    if (result.Ready) index++;
-                    return result.Result;
+                    await RunStep(CancellationToken.None, waitForResult: false);
+                    return evidence.Text;
                 });
             }
             Update();
@@ -350,7 +425,8 @@ public partial class MainWindow
             Update();
         };
         buttons.Children.Add(next);
-        if (!detailed) buttons.Children.Add(skip);
+        if (detailed) buttons.Children.Add(auto);
+        else buttons.Children.Add(skip);
         reset.Margin = new Thickness(8, 0, 0, 0);
         copy.Margin = new Thickness(8, 0, 0, 0);
         buttons.Children.Add(reset);
@@ -367,7 +443,8 @@ public partial class MainWindow
         var intro = Text(detailed ? "Create, verify, find, and delete one temporary chat." :
             "Check the controls exposed by the active ChatGPT window.", 13, Muted);
         var header = Card(Stack(title, intro, progress), 14);
-        var currentStep = Card(Stack(status, evidence, buttons), 14);
+        var currentStep = Card(detailed ? Stack(status, evidence, buttons, stopAuto, autoStatus) :
+            Stack(status, evidence, buttons), 14);
         var checklist = Card(Stack(Text("Steps", 15, Ink, true), stepList), 14);
         foreach (var card in new[] { header, currentStep, checklist })
         {

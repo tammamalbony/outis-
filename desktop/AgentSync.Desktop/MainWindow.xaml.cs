@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyDarkCaption();
+        Closed += (_, _) => chatAutoRun?.Cancel();
         InitializeLiveStatus();
         AddNavigation(("Dashboard", "\uE80F"), ("Chat search", "\uE721"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
             ("Server", "\uE968"), ("Settings", "\uE713"));
@@ -55,6 +56,7 @@ public partial class MainWindow : Window
 
     private void Show(string name, bool scrollToTop = true)
     {
+        chatAutoRun?.Cancel();
         current = name;
         RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
         updateTestStatus = null;

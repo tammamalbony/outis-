@@ -22,3 +22,5 @@ Open **ChatGPT test → Detailed test** and start a run. AgentSync creates a tem
 - **Confirmed:** Search opens the exact title. AgentSync checks the title and both messages again to prove it reopened the same test chat. Delete that chat in ChatGPT, confirm the cleanup in the wizard, then run the final search. AgentSync requires an explicit no-results status before marking cleanup verified.
 
 Use **Copy test title** when renaming. **Copy report** includes each check, retry, and the result of the cleanup search. If Send is uncertain, inspect the conversation before starting another run.
+
+Choose **Auto-run** to advance through automated checks. It waits briefly for a new chat or submitted message and gives the reply up to 45 seconds. It pauses if a check still cannot be verified or deletion needs your confirmation. Record deletion, then choose **Auto-run** again to verify cleanup. **Stop auto-run** stops between checks and preserves the report.
