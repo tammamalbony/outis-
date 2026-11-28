@@ -26,6 +26,9 @@ public partial class MainWindow
             ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
+        AddStatusGroup("ChatGPT controls",
+            ("Composer", "\uE8A5"), ("Voice", "\uE720"), ("Send arrow", "\uE724"),
+            ("Stop", "\uE73B"), ("Attachments", "\uE723"));
 
         StatusToggle.Click += (_, _) =>
         {
@@ -154,6 +157,16 @@ public partial class MainWindow
             openChatGptButton.Visibility = snapshot.Window == "Not found" ? Visibility.Visible : Visibility.Collapsed;
             var found = snapshot.Window == "Detected";
             SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
+            foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
+            {
+                var state = snapshot.Controls.GetValueOrDefault(name) ?? "Unavailable";
+                SetSignal(name, state, state switch
+                {
+                    "Visible" => SignalTone.Positive,
+                    "Disabled" or "Multiple matches" => SignalTone.Warning,
+                    _ => SignalTone.Neutral
+                });
+            }
             if (chatTestLiveStatus is { } live)
             {
                 var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
