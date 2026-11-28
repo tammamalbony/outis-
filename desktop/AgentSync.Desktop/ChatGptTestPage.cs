@@ -327,15 +327,9 @@ public partial class MainWindow
                 6 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
-            (bool Ready, string Result) result;
-            do
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                result = await Task.Run(step.Run!);
-                if (result.Ready || started.Elapsed >= budget || cancellationToken.IsCancellationRequested) break;
-                autoStatus.Text = $"Waiting on step {stepIndex + 1} · {result.Result}";
-                await Task.Delay(500, cancellationToken);
-            } while (true);
+            var observed = await DesktopChatAutoRun.Check(step.Run!, budget, TimeSpan.FromMilliseconds(500),
+                detail => autoStatus.Text = $"Waiting on step {stepIndex + 1} · {detail}", cancellationToken);
+            if (observed is not { } result) return false;
             entries.Add($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
             outcomes[stepIndex] = (result.Ready ? "Passed" : "Retry", result.Result);
             if (result.Ready) index++;
@@ -361,11 +355,13 @@ public partial class MainWindow
             {
                 await RunChatTestAction(buttons, status, async () =>
                 {
-                    while (!cancellation.IsCancellationRequested && index < steps.Length && steps[index].Run is not null)
-                    {
-                        autoStatus.Text = $"Auto-running step {index + 1} of {steps.Length}…";
-                        if (!await RunStep(cancellation.Token, waitForResult: true)) break;
-                    }
+                    await DesktopChatAutoRun.Advance(
+                        () => index < steps.Length && steps[index].Run is not null,
+                        token =>
+                        {
+                            autoStatus.Text = $"Auto-running step {index + 1} of {steps.Length}…";
+                            return RunStep(token, waitForResult: true);
+                        }, cancellation.Token);
                     autoStatus.Text = cancellation.IsCancellationRequested ? "Auto-run stopped." :
                         index == steps.Length ? "Auto-run completed." : steps[index].Run is null
                             ? "Auto-run paused for deletion confirmation."
@@ -391,20 +387,24 @@ public partial class MainWindow
             var step = steps[index];
             if (step.Run is null)
             {
-                var deletion = await Task.Run(run.CanConfirmDeletion);
-                if (!deletion.Ready)
+                await RunChatTestAction(buttons, status, async () =>
                 {
-                    outcomes[index] = ("Retry", deletion.Result);
-                    entries.Add($"{index + 1}. {deletion.Result}");
-                    Update();
-                    return;
-                }
-                if (MessageBox.Show(this, $"Did you delete only “{run.Title}” using its Chat actions menu?",
-                    "Confirm test chat deletion",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-                entries.Add($"{index + 1}. {step.Label} · Confirmed by operator");
-                outcomes[index] = ("Confirmed", "Confirmed by operator");
-                index++;
+                    var deletion = await Task.Run(run.CanConfirmDeletion);
+                    if (!deletion.Ready)
+                    {
+                        outcomes[index] = ("Retry", deletion.Result);
+                        entries.Add($"{index + 1}. {deletion.Result}");
+                        return deletion.Result;
+                    }
+                    if (MessageBox.Show(this, $"Did you delete only “{run.Title}” using its Chat actions menu?",
+                        "Confirm test chat deletion",
+                        MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                        return "Deletion confirmation is pending.";
+                    entries.Add($"{index + 1}. {step.Label} · Confirmed by operator");
+                    outcomes[index] = ("Confirmed", deletion.Result);
+                    index++;
+                    return deletion.Result;
+                });
             }
             else
             {

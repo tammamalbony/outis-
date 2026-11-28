@@ -16,6 +16,8 @@ internal static class Program
             return 0;
         }
 
+        CheckAutoRun().GetAwaiter().GetResult();
+
         const string placeholder = "Work with Codex\r\n\u200B";
         Require(DesktopChat.NormalizeComposerText(placeholder, out var recognized) == "" &&
             recognized, "A confirmed composer placeholder must read as empty.");
@@ -83,6 +85,50 @@ internal static class Program
                 if (!fixture.WaitForExit(3000)) fixture.Kill();
             }
         }
+    }
+
+    private static async Task CheckAutoRun()
+    {
+        var step = 0;
+        await DesktopChatAutoRun.Advance(() => step < 3 && step != 1, _ =>
+        {
+            step++;
+            return Task.FromResult(true);
+        }, CancellationToken.None);
+        Require(step == 1, "Auto-run passed the manual checkpoint.");
+        step++; // Simulate the operator confirming the manual step.
+        await DesktopChatAutoRun.Advance(() => step < 3, _ =>
+        {
+            step++;
+            return Task.FromResult(true);
+        }, CancellationToken.None);
+        Require(step == 3, "Auto-run did not resume after confirmation.");
+
+        var attempts = 0;
+        var delayed = await DesktopChatAutoRun.Check(
+            () => (++attempts >= 2, "Read-only check"), TimeSpan.FromSeconds(1),
+            TimeSpan.FromMilliseconds(10), _ => { }, CancellationToken.None);
+        Require(delayed is { Ready: true } && attempts == 2, "Auto-run did not retry a pending observation.");
+
+        attempts = 0;
+        var action = await DesktopChatAutoRun.Check(
+            () => { attempts++; return (false, "Send not verified"); }, TimeSpan.Zero,
+            TimeSpan.Zero, _ => { }, CancellationToken.None);
+        Require(action is { Ready: false } && attempts == 1, "An unverified action must not be retried automatically.");
+        var failedSteps = 0;
+        await DesktopChatAutoRun.Advance(() => failedSteps < 3, _ =>
+        {
+            failedSteps++;
+            return Task.FromResult(false);
+        }, CancellationToken.None);
+        Require(failedSteps == 1, "Auto-run continued after a failed step.");
+
+        using var stop = new CancellationTokenSource();
+        var interrupted = await DesktopChatAutoRun.Check(() => (false, "Waiting for reply"),
+            TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(50), _ => stop.Cancel(), stop.Token);
+        Require(interrupted is { Ready: false, Result: "Waiting for reply" },
+            "Stopping during a wait lost the last observation.");
+        Console.WriteLine("PASS Auto-run: pauses, resumes, retries observations, stops after failures, and preserves evidence on cancel.");
     }
 
     private static void RunFixture()
