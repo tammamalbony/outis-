@@ -215,11 +215,11 @@ internal static partial class DesktopChat
     }
 
     internal static (bool Supported, string Detail) InspectTestControl(string label) =>
-        UseTestControl(label, (control, _) =>
+        UseTestControl(label, (control, window) =>
         {
             var enabled = control.Current.IsEnabled;
             var detail = enabled ? "Visible and enabled" : "Visible and disabled";
-            if (label == "Composer" && ReadComposer(control) is { } draft)
+            if (label == "Composer" && ReadComposerForCheck(control, window, out _) is { } draft)
                 detail += draft.Length == 0 ? " · empty" : " · draft present";
             if (label == "Effort" && control.TryGetCurrentPattern(RangeValuePattern.Pattern, out var range))
                 detail += $" · value {((RangeValuePattern)range).Current.Value}";
@@ -279,8 +279,35 @@ internal static partial class DesktopChat
         return raw;
     }
 
+    internal static bool HasComposerVoice(AutomationElement composer, AutomationElement window)
+    {
+        var voices = FindTestControls(window, "Voice");
+        if (voices.Count == 0) return false;
+        var send = FindTestControls(window, "Send arrow");
+        var stop = FindTestControls(window, "Stop");
+        var container = TreeWalker.ControlViewWalker.GetParent(composer);
+        for (var depth = 0; depth < 4 && container is not null && !container.Equals(window); depth++)
+        {
+            var nearby = voices.Where(voice => IsWithin(voice, container)).ToArray();
+            if (nearby.Length > 0)
+                return nearby.Length == 1 && nearby[0].Current.IsEnabled &&
+                    !send.Any(button => IsWithin(button, container)) &&
+                    !stop.Any(button => IsWithin(button, container));
+            container = TreeWalker.ControlViewWalker.GetParent(container);
+        }
+        return false;
+    }
+
+    private static string? ReadComposerForCheck(AutomationElement control, AutomationElement window, out bool appendOnly)
+    {
+        var text = ReadComposer(control, out appendOnly);
+        if (text is not null || !HasComposerVoice(control, window)) return text;
+        appendOnly = true;
+        return "";
+    }
+
     internal static (bool Supported, string Detail) ReadCurrentComposer() =>
-        UseTestControl("Composer", (control, _) => ReadComposer(control) is { } text
+        UseTestControl("Composer", (control, window) => ReadComposerForCheck(control, window, out _) is { } text
             ? (true, text) : (false, "Windows did not expose readable composer text."));
 
     internal static (bool Supported, string Detail) TestDraft(string prompt, bool clear) =>
@@ -292,15 +319,15 @@ internal static partial class DesktopChat
         var expected = clear ? prompt : "";
         var replacement = clear ? "" : prompt;
         var result = clear ? "Test draft cleared and verified." : "Test draft entered and verified.";
-        var current = ReadComposer(control, out var placeholder);
+        var current = ReadComposerForCheck(control, window, out var appendOnly);
         if (!control.Current.IsEnabled || current is null)
             return (false, "Windows did not expose readable composer text.");
         if (current != expected)
             return (false, clear ? "Only this test's exact draft can be cleared." : "The composer must be empty.");
 
-        // When the accessibility provider reports placeholder text, type without
+        // When only the placeholder or Voice indicates an empty composer, type without
         // replacing the field. This preserves any content the provider misclassified.
-        if (!placeholder && control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
+        if (!appendOnly && control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
             !((ValuePattern)pattern).Current.IsReadOnly)
         {
             try { ((ValuePattern)pattern).SetValue(replacement); }
@@ -316,7 +343,7 @@ internal static partial class DesktopChat
         Thread.Sleep(100);
         var focused = AutomationElement.FocusedElement;
         if (GetForegroundWindow() != handle || focused is null ||
-            (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposer(control) != expected)
+            (!focused.Equals(control) && !IsWithin(focused, control)) || ReadComposerForCheck(control, window, out _) != expected)
             return (false, "Could not verify focus and draft text. Bring ChatGPT forward and retry.");
         if (clear)
         {
@@ -329,7 +356,7 @@ internal static partial class DesktopChat
         }
         else
         {
-            if (placeholder)
+            if (appendOnly)
             {
                 // Collapse any selection so typing cannot overwrite a real draft.
                 KeyEvent(0x27, 0, 0, UIntPtr.Zero);

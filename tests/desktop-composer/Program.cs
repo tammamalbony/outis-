@@ -49,9 +49,11 @@ internal static class Program
             var composer = fields.Single();
             const string draft = "AgentSync composer test";
             Require(DesktopChat.ReadComposer(composer) == "", "Expected empty initial draft.");
+            Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice for an empty composer.");
 
             Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Post");
             Require(DesktopChat.ReadComposer(composer) == draft, "Readback differs from posted text.");
+            Require(!DesktopChat.HasComposerVoice(composer, window), "Voice must not count when Send is visible.");
             Console.WriteLine("PASS Read composer: exact posted text returned.");
             var other = DesktopChat.ChangeTestDraft(composer, window, "Other draft", true);
             Require(!other.Supported && DesktopChat.ReadComposer(composer) == draft, "Clear changed a draft owned by another run.");
@@ -86,8 +88,11 @@ internal static class Program
         AutomationProperties.SetAutomationId(submitted, "fixture-submitted");
         var group = new StackPanel();
         var draft = new TextBox();
-        var send = new Button { Content = "Send", IsEnabled = false };
-        draft.TextChanged += (_, _) => send.IsEnabled = draft.Text.Length > 0;
+        var send = new Button { Content = "Send", Visibility = Visibility.Collapsed };
+        // Keep Voice visible after typing to verify that the coexisting Send wins.
+        var voice = new Button { Content = "Start voice mode" };
+        draft.TextChanged += (_, _) => send.Visibility =
+            draft.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         send.Click += (_, _) =>
         {
             if (submitted.Text.Length > 0) throw new InvalidOperationException("Duplicate send.");
@@ -96,6 +101,7 @@ internal static class Program
         };
         group.Children.Add(new Button { Content = "Composer options" });
         group.Children.Add(draft);
+        group.Children.Add(voice);
         group.Children.Add(send);
         layout.Children.Add(unrelated);
         layout.Children.Add(submitted);
