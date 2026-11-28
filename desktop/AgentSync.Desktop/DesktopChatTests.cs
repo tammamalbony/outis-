@@ -219,8 +219,8 @@ internal static partial class DesktopChat
         {
             var enabled = control.Current.IsEnabled;
             var detail = enabled ? "Visible and enabled" : "Visible and disabled";
-            if (label == "Composer" && control.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
-                detail += string.IsNullOrEmpty(((ValuePattern)value).Current.Value) ? " · empty" : " · draft present";
+            if (label == "Composer" && ReadComposer(control) is { } draft)
+                detail += draft.Length == 0 ? " · empty" : " · draft present";
             if (label == "Effort" && control.TryGetCurrentPattern(RangeValuePattern.Pattern, out var range))
                 detail += $" · value {((RangeValuePattern)range).Current.Value}";
             if (control.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
@@ -245,13 +245,34 @@ internal static partial class DesktopChat
             return (true, $"{label} action requested. Check ChatGPT for the result.");
         });
 
-    internal static string? ReadComposer(AutomationElement control)
+    internal static string? ReadComposer(AutomationElement control) => ReadComposer(control, out _);
+
+    private static string? ReadComposer(AutomationElement control, out bool placeholder)
     {
+        string? raw = null;
         if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
-            return ((ValuePattern)value).Current.Value;
-        if (control.TryGetCurrentPattern(TextPattern.Pattern, out var text))
-            return ((TextPattern)text).DocumentRange.GetText(4096).TrimEnd('\r', '\n');
-        return null;
+            raw = ((ValuePattern)value).Current.Value;
+        else if (control.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+            raw = ((TextPattern)text).DocumentRange.GetText(4096).TrimEnd('\r', '\n');
+
+        var label = control.Current.Name;
+        var hasPlaceholderText = raw == label && IsComposerPlaceholder(label) &&
+            control.FindFirst(TreeScope.Children, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                new PropertyCondition(AutomationElement.NameProperty, label))) is not null;
+        return NormalizeComposerText(raw, label, hasPlaceholderText, out placeholder);
+    }
+
+    private static bool IsComposerPlaceholder(string label) =>
+        TestControls.Single(item => item.Label == "Composer").Names.Contains(label, StringComparer.OrdinalIgnoreCase);
+
+    internal static string? NormalizeComposerText(string? raw, string label, bool hasPlaceholderText, out bool placeholder)
+    {
+        placeholder = raw is not null && raw == label && hasPlaceholderText && IsComposerPlaceholder(label);
+        if (placeholder || (raw is not null && raw.All(character =>
+            char.IsWhiteSpace(character) || character is '\u200B' or '\uFEFF')))
+            return "";
+        return raw;
     }
 
     internal static (bool Supported, string Detail) ReadCurrentComposer() =>
@@ -267,12 +288,15 @@ internal static partial class DesktopChat
         var expected = clear ? prompt : "";
         var replacement = clear ? "" : prompt;
         var result = clear ? "Test draft cleared and verified." : "Test draft entered and verified.";
-        if (!control.Current.IsEnabled || ReadComposer(control) is null)
+        var current = ReadComposer(control, out var placeholder);
+        if (!control.Current.IsEnabled || current is null)
             return (false, "Windows did not expose readable composer text.");
-        if (ReadComposer(control) != expected)
+        if (current != expected)
             return (false, clear ? "Only this test's exact draft can be cleared." : "The composer must be empty.");
 
-        if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
+        // When the accessibility provider reports placeholder text, type without
+        // replacing the field. This preserves any content the provider misclassified.
+        if (!placeholder && control.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
             !((ValuePattern)pattern).Current.IsReadOnly)
         {
             try { ((ValuePattern)pattern).SetValue(replacement); }
