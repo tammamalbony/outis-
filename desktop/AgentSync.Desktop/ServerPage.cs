@@ -41,7 +41,7 @@ public partial class MainWindow
                 diagram.Children.Add(LinkNode("AgentSync Server", serverLink));
                 diagram.Children.Add(LinkArrow());
                 diagram.Children.Add(LinkNode("AgentSync Extension", extensionLink));
-                var checkedLabel = serverChecked is { } time ? $"Last checked {time.ToLocalTime():g}" : "Run a connection test to check live status.";
+                var checkedLabel = serverChecked is { } time ? $"Last checked {time.ToLocalTime():g}" : "Select Check readiness in Connections to test the components.";
                 Section(ServerConnection.Name, Stack(diagram, Text(mcpStatus, 13, Muted), Text(checkedLabel, 13, Muted)),
                     ServerAction("Refresh status", async () => await CheckServer(false)));
                 var info = Text($"{serverEndpoint}\n{(serverConnection.OwnsServer ? "Started from this window" : "No server process owned by this window")}", 14, Muted);
@@ -55,9 +55,9 @@ public partial class MainWindow
                     ServerAction("Start server", StartLocalServer, true), stopServer);
                 break;
             case "Connections":
-                Section("Desktop and extension round trip",
-                    Text("Open the AgentSync extension’s Local MCP panel in Chrome. The test verifies a fresh reply from the server and waits for the paired extension to acknowledge the diagnostic request.", 14, Muted),
-                    ServerAction("Run connection test", () => CheckServer(true), true));
+                Section("One-click readiness",
+                    Text("Keep Chrome open with AgentSync paired. This checks the local server, the Chrome extension, the Desktop connection, and the bundled MCP plugin. See Reports for the result of each check.", 14, Muted),
+                    ServerAction("Check readiness", () => CheckServer(true), true));
                 var copyCode = Action("Copy code", () => Copy(currentPairingCode!, "Pairing code copied."));
                 copyCode.IsEnabled = currentPairingCode is not null;
                 Section("Pair the extension", Text(string.IsNullOrEmpty(serverPairing)
@@ -84,7 +84,7 @@ public partial class MainWindow
                 break;
             case "Reports":
                 Section("Connection report", serverReport.Count == 0
-                    ? Text("Run a connection test or refresh the status to generate a report.", 14, Muted)
+                    ? Text("Check readiness or refresh the status to generate a report.", 14, Muted)
                     : Table(["Step", "Result", "Details"], serverReport),
                     Action("Copy report", () => Copy(
                         $"{ServerConnection.Name} · {serverEndpoint}\n" +
@@ -204,12 +204,32 @@ public partial class MainWindow
         desktopLink = "Connected";
         serverLink = "Reachable";
         AddServerStep("2 · Verify server reply", "Passed", "Server name and unique request ID matched.");
-        var lastMcp = ReadText(status, "mcp_last_seen");
-        var hasHeartbeat = IsFresh(lastMcp, 15);
-        mcpStatus = hasHeartbeat ? "MCP heartbeat detected" : "MCP heartbeat unavailable";
-        AddServerStep("3 · Check MCP heartbeat", hasHeartbeat ? "Passed" : "Unavailable",
-            hasHeartbeat ? $"MCP process last seen {lastMcp}." :
-            "The local HTTP service is reachable. Start AgentSync Desktop MCP in your MCP client to get a live MCP heartbeat.");
+        if (activeProbe)
+        {
+            try
+            {
+                var plugin = await serverConnection.CheckMcpPlugin(endpoint);
+                var passed = plugin.TryGetProperty("passed", out var verified) && verified.ValueKind == JsonValueKind.True;
+                mcpStatus = passed ? "MCP tool call passed" : "MCP tool call failed";
+                AddServerStep("3 · Call bundled MCP plugin", passed ? "Passed" : "Failed",
+                    ReadText(plugin, "detail") ?? "MCP response did not include probe details.");
+            }
+            catch (Exception error) when (IsConnectionError(error))
+            {
+                mcpStatus = "MCP tool call failed";
+                AddServerStep("3 · Call bundled MCP plugin", "Failed", DescribeError(error));
+            }
+            var window = await Task.Run(DesktopChat.Observe);
+            AddServerStep("Desktop · Detect ChatGPT window", window.Window == "Detected" ? "Passed" : "Failed",
+                window.Window == "Detected" ? $"Desktop detected ChatGPT. Workspace: {window.Workspace}." :
+                    $"ChatGPT window: {window.Window}. Open one ChatGPT Desktop window.");
+        }
+        else
+        {
+            var lastMcp = ReadText(status, "mcp_last_seen");
+            mcpStatus = IsFresh(lastMcp, 15) ? "MCP heartbeat detected" : "MCP heartbeat unavailable";
+            AddServerStep("3 · Read MCP heartbeat", "Observed", lastMcp ?? "No MCP heartbeat recorded.");
+        }
 
         var lastExtension = ReadText(status, "extension_last_seen");
         if (!status.TryGetProperty("paired", out var paired) || paired.ValueKind != JsonValueKind.True)
@@ -222,7 +242,7 @@ public partial class MainWindow
         {
             extensionLink = IsFresh(lastExtension, 15) ? "Recently seen" : "Awaiting activity";
             AddServerStep("4 · Read extension activity", "Observed",
-                lastExtension is null ? "Paired. No authenticated contact recorded." : $"Paired. Last contact {lastExtension}. Run a connection test for a fresh acknowledgement.");
+                lastExtension is null ? "Paired. No authenticated contact recorded." : $"Paired. Last contact {lastExtension}. Select Check readiness for a fresh acknowledgement.");
         }
         else
         {
@@ -232,13 +252,15 @@ public partial class MainWindow
                 await serverConnection.Probe(endpoint, nonce);
                 AddServerStep("5 · Queue diagnostic request", "Passed", "Request placed in the paired extension’s outbox.");
                 extensionLink = "Waiting for reply";
-                Feedback.Text = "Waiting up to 12 seconds for the extension to acknowledge…";
+                Feedback.Text = "Waiting up to 75 seconds for the paired Chrome extension…";
                 RenderServer();
-                var deadline = DateTimeOffset.UtcNow.AddSeconds(12);
+                var deadline = DateTimeOffset.UtcNow.AddSeconds(75);
                 while (DateTimeOffset.UtcNow < deadline)
                 {
                     await Task.Delay(500);
                     status = await serverConnection.Status(endpoint, nonce);
+                    if (ReadText(status, "name") != ServerConnection.Name || ReadText(status, "nonce") != nonce)
+                        throw new IOException("Readiness reply did not match the server identity and request ID.");
                     if (ReadText(status, "probe") != "acknowledged") continue;
                     extensionLink = "Connected";
                     break;
@@ -249,7 +271,7 @@ public partial class MainWindow
                 {
                     extensionLink = "No acknowledgement";
                     AddServerStep("6 · Verify acknowledgement", "Failed",
-                        "No reply within 12 seconds. Open the AgentSync extension’s Local MCP panel, check its pairing status, then retry.");
+                        "No reply within 75 seconds. Check that Chrome is open, the extension is updated, and pairing is active.");
                 }
             }
             catch (Exception error) when (IsConnectionError(error))
@@ -260,7 +282,14 @@ public partial class MainWindow
         }
         serverChecked = DateTimeOffset.Now;
         Feedback.Text = $"Desktop {desktopLink.ToLowerInvariant()} · Extension {extensionLink.ToLowerInvariant()}.";
-        if (activeProbe) serverTab = "Reports";
+        if (activeProbe)
+        {
+            var failed = serverReport.Count(step => step[1] == "Failed");
+            Feedback.Text = failed == 0
+                ? "Readiness passed: Desktop, server, extension, and bundled MCP replied."
+                : $"Readiness did not pass. Review {failed} failed check(s) in Reports.";
+            serverTab = "Reports";
+        }
     }
 
     private async Task GetPairing(bool rotate)

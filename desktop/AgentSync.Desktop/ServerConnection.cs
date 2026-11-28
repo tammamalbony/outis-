@@ -11,7 +11,7 @@ internal sealed class ServerConnection
     public const string Name = "AgentSync Desktop MCP";
     private readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
     {
-        Timeout = TimeSpan.FromSeconds(3),
+        Timeout = Timeout.InfiniteTimeSpan,
         MaxResponseContentBufferSize = 65536
     };
     private Process? owned;
@@ -79,6 +79,9 @@ internal sealed class ServerConnection
     public Task<JsonElement> Probe(Uri endpoint, string nonce) =>
         Request(endpoint, "/api/diagnostics/probe", new { nonce });
 
+    public Task<JsonElement> CheckMcpPlugin(Uri endpoint) =>
+        Request(endpoint, "/api/diagnostics/mcp", new { }, timeoutSeconds: 6);
+
     public Task<JsonElement> PairingCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code");
     public Task<JsonElement> RotateCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code", new { });
 
@@ -91,11 +94,12 @@ internal sealed class ServerConnection
             batch_id = batch, agent_id = agent, name, initialization_confirmed = true
         });
 
-    private async Task<JsonElement> Request(Uri endpoint, string path, object? payload = null)
+    private async Task<JsonElement> Request(Uri endpoint, string path, object? payload = null, int timeoutSeconds = 3)
     {
         using var request = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post, new Uri(endpoint, path));
         if (payload is not null) request.Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
-        using var response = await http.SendAsync(request);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        using var response = await http.SendAsync(request, deadline.Token);
         if (!response.IsSuccessStatusCode)
         {
             var hint = (int)response.StatusCode switch

@@ -23,6 +23,16 @@ export function sendLocalMcpHeartbeat(): Promise<void> {
       signal: AbortSignal.timeout(4500),
     });
     if (!response.ok) throw new Error('AgentSync heartbeat returned HTTP ' + response.status);
+    const {diagnostic_ids: ids} = await response.json() as {diagnostic_ids?: number[]};
+    if (ids?.length) {
+      const ack = await fetch(api + '/api/extension/ack', {
+        method: 'POST',
+        headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+        body: JSON.stringify({ids}),
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!ack.ok) throw new Error('AgentSync diagnostic reply returned HTTP ' + ack.status);
+    }
   })().finally(() => { heartbeatRequest = undefined; });
   return heartbeatRequest;
 }

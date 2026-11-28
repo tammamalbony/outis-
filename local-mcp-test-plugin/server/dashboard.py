@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import tempfile
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -31,6 +33,73 @@ def connect() -> sqlite3.Connection:
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
     return db
+
+
+def check_mcp_plugin() -> dict:
+    """Probe the bundled stdio plugin using an isolated store."""
+    batch_id = "readiness-check"
+    title = "AgentSync readiness A0"
+    task = {"id": "check-1", "prompt": "Validate the isolated workflow handoff."}
+    requests = [
+        {"id": 1, "method": "initialize", "params": {
+            "protocolVersion": mcp_server.PROTOCOL_VERSION,
+            "capabilities": {}, "clientInfo": {"name": "AgentSync readiness", "version": "1"},
+        }},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list"},
+        {"id": 3, "method": "tools/call", "params": {"name": "ping", "arguments": {}}},
+        {"id": 4, "method": "tools/call", "params": {"name": "get_a0_task", "arguments": {"chat_name": title}}},
+        {"id": 5, "method": "tools/call", "params": {"name": "confirm_a0_repository_ready", "arguments": {
+            "chat_name": title, "confirmation": "Isolated readiness fixture",
+        }}},
+        {"id": 6, "method": "tools/call", "params": {"name": "get_a0_task", "arguments": {"chat_name": title}}},
+    ]
+    payload = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentsync-readiness-") as isolated:
+            fixture = Path(isolated) / "LocalMcpTest" / "events.sqlite3"
+            fixture.parent.mkdir()
+            workflow.import_batch(fixture, {
+                "batch_id": batch_id, "files": [{"name": "readiness.md", "content": task["prompt"]}],
+                "tasks": [task], "desktop_chats": {"A0": title},
+            })
+            if workflow.pending_desktop_chats(fixture) != [{"batch_id": batch_id, "agent_id": "A0", "name": title}]:
+                return {"passed": False, "detail": "The test batch did not produce the expected Desktop handoff."}
+            workflow.acknowledge_desktop_chat(fixture, {
+                "batch_id": batch_id, "agent_id": "A0", "name": title, "initialization_confirmed": True,
+            })
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("server.py"))],
+                input=payload, capture_output=True, text=True, encoding="utf-8", timeout=4,
+                env={**os.environ, "LOCALAPPDATA": isolated, "PYTHONIOENCODING": "utf-8"},
+            )
+        if process.returncode:
+            return {"passed": False, "detail": f"MCP process exited with code {process.returncode}."}
+        replies = {reply["id"]: reply.get("result", {})
+                   for line in process.stdout.splitlines() if line.strip()
+                   if "id" in (reply := json.loads(line))}
+        identity = replies.get(1, {}).get("serverInfo", {}).get("name")
+        tools = {tool.get("name") for tool in replies.get(2, {}).get("tools", [])}
+        ping = replies.get(3, {})
+        if identity != mcp_server.SERVER_NAME or not {"ping", "get_a0_task", "confirm_a0_repository_ready"} <= tools or (
+            ping.get("isError") or not any(item.get("text", "").startswith("pong") for item in ping.get("content", []))
+        ):
+            return {"passed": False, "detail": "MCP did not return the expected identity, workflow tools, and ping reply."}
+
+        def tool_payload(request_id: int) -> dict:
+            reply = replies.get(request_id, {})
+            content = reply.get("content", [])
+            return json.loads(content[0].get("text", "{}")) if content and not reply.get("isError") else {}
+
+        if (tool_payload(4).get("state") != "awaiting_repository_confirmation" or
+            tool_payload(5).get("state") != "repository_ready" or
+            tool_payload(6) != {"batch_id": batch_id, "state": "task_available", "task": task}):
+            return {"passed": False, "detail": "MCP did not verify the expected A0 task release and repository confirmation."}
+        return {"passed": True, "detail": "Bundled MCP initialized and replied to ping. The isolated batch passed Desktop registration, repository confirmation, and exact task release."}
+    except subprocess.TimeoutExpired:
+        return {"passed": False, "detail": "Bundled MCP did not respond within four seconds."}
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        return {"passed": False, "detail": "Bundled MCP could not start or returned invalid protocol data."}
 
 
 def latest_mcp_heartbeat(db: sqlite3.Connection) -> str | None:
@@ -214,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "extension is not paired"})
                 return
             with connect() as db:
-                rows = db.execute("SELECT id,kind,name,payload_json,created_at FROM extension_outbox WHERE acknowledged=0 AND (kind!='connection-check' OR julianday(created_at)>julianday('now','-1 minute')) ORDER BY id LIMIT 100").fetchall()
+                rows = db.execute("SELECT id,kind,name,payload_json,created_at FROM extension_outbox WHERE acknowledged=0 AND (kind!='connection-check' OR julianday(created_at)>julianday('now','-2 minutes')) ORDER BY id LIMIT 100").fetchall()
             items = [{"id": r[0], "kind": r[1], "name": r[2], "payload": json.loads(r[3]), "created_at": r[4]} for r in rows]
             self.send_json(200, {"items": items})
             return
@@ -267,6 +336,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_json(200, workflow.acknowledge_desktop_chat(DB, payload))
                 return
+            if path == "/api/diagnostics/mcp":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "desktop diagnostic requests only"})
+                    return
+                self.send_json(200, check_mcp_plugin())
+                return
             if path == "/api/diagnostics/desktop":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                     self.send_json(403, {"error": "desktop heartbeat requires a local application"})
@@ -288,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_json(409, {"error": "extension is not paired"})
                         return
                     db.execute("DELETE FROM extension_outbox WHERE kind=? AND (name=? OR created_at<?)",
-                        ("connection-check", nonce, (now - timedelta(minutes=1)).isoformat()))
+                        ("connection-check", nonce, (now - timedelta(minutes=2)).isoformat()))
                     db.execute("INSERT INTO extension_outbox(kind,name,payload_json,created_at) VALUES (?,?,?,?)",
                         ("connection-check", nonce, json.dumps({"message": "AgentSync Desktop connection check"}), now.isoformat()))
                 self.send_json(200, {"queued": True})
@@ -355,7 +430,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, workflow.import_batch(DB, payload))
                     return
                 if heartbeat:
-                    self.send_json(200, {"received": True})
+                    with connect() as db:
+                        checks = db.execute(
+                            "SELECT id FROM extension_outbox WHERE acknowledged=0 AND kind='connection-check' "
+                            "AND julianday(created_at)>julianday('now','-2 minutes') ORDER BY id LIMIT 100"
+                        ).fetchall()
+                    self.send_json(200, {"received": True, "diagnostic_ids": [row[0] for row in checks]})
                     return
                 if path == "/api/extension/items":
                     kind = payload.get("kind") if isinstance(payload, dict) else None
