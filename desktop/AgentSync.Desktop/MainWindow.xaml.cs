@@ -57,7 +57,7 @@ public partial class MainWindow : Window
     {
         current = name;
         RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
-        chatTestLiveStatus = null;
+        updateTestStatus = null;
         updateTestOptions = null;
         Page.Children.Clear();
         foreach (var (label, button) in navigation)

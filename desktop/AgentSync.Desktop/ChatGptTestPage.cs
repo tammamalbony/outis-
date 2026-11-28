@@ -41,9 +41,56 @@ public partial class MainWindow
 
     private UIElement BuildChatTestLiveStatus()
     {
-        chatTestLiveStatus = Text("Checking the ChatGPT window…", 13, Muted);
-        var title = ChatTestCaption("\uE770", "ChatGPT Desktop");
-        var live = Card(Stack(title, chatTestLiveStatus), 14);
+        var tiles = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var signals = new (string Label, string Icon, Func<DesktopChat.DesktopSignals, string> Read)[]
+        {
+            ("Window", "\uE770", snapshot => snapshot.Window),
+            ("Workspace", "\uE8AB", snapshot => snapshot.Workspace),
+            ("Mode", "\uE713", snapshot => snapshot.Mode),
+            ("Composer", "\uE8A5", snapshot => snapshot.Controls.GetValueOrDefault("Composer", "Unavailable")),
+            ("Voice", "\uE720", snapshot => snapshot.Controls.GetValueOrDefault("Voice", "Unavailable")),
+            ("Send", "\uE724", snapshot => snapshot.Controls.GetValueOrDefault("Send arrow", "Unavailable")),
+            ("Stop", "\uE73B", snapshot => snapshot.Controls.GetValueOrDefault("Stop", "Unavailable")),
+            ("Attachments", "\uE723", snapshot => snapshot.Controls.GetValueOrDefault("Attachments", "Unavailable")),
+        };
+        var updates = new List<Action<DesktopChat.DesktopSignals>>();
+        foreach (var (label, glyph, read) in signals)
+        {
+            var icon = Glyph(glyph, 16);
+            icon.Foreground = Muted;
+            icon.Margin = new Thickness(0, 0, 6, 0);
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var value = Text("Checking…", 11, Muted);
+            row.Children.Add(icon);
+            row.Children.Add(Stack(Text(label, 11, Ink, true), value));
+            var tile = Card(row, 7);
+            tile.Background = ColorBrush("#1C1C1C");
+            tile.MinWidth = 98;
+            tile.Margin = new Thickness(0, 0, 6, 6);
+            if (label == "Mode") tile.Visibility = Visibility.Collapsed;
+            tiles.Children.Add(tile);
+            updates.Add(snapshot =>
+            {
+                if (label == "Mode")
+                    tile.Visibility = snapshot.Workspace == "ChatGPT" ? Visibility.Visible : Visibility.Collapsed;
+                var status = read(snapshot);
+                value.Text = status == "Hidden while Send is visible" ? "Hidden" : status;
+                var tone = status switch
+                {
+                    "Visible" or "Detected" or "ChatGPT" or "Codex" or "Chat" or "Work" => "#62D8A6",
+                    "Unknown" or "Disabled" or "Multiple matches" or "Unavailable" => "#FFBE7A",
+                    _ => "#C6C6C6"
+                };
+                icon.Foreground = value.Foreground = ColorBrush(tone);
+                tile.ToolTip = $"{label}: {status}";
+                System.Windows.Automation.AutomationProperties.SetName(tile, $"{label}: {status}");
+            });
+        }
+        updateTestStatus = snapshot =>
+        {
+            foreach (var update in updates) update(snapshot);
+        };
+        var live = Card(Stack(ChatTestCaption("\uE770", "ChatGPT Desktop"), tiles), 14);
         live.Margin = new Thickness(0, 0, 0, 9);
         var diagnostics = new StackPanel();
         var diagnosticStatus = Text("Scan to see the controls Windows exposes.", 13, Muted);

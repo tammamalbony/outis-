@@ -11,7 +11,7 @@ public partial class MainWindow
     private enum SignalTone { Neutral, Positive, Warning, Error }
 
     private readonly Dictionary<string, (TextBlock Icon, TextBlock Value)> indicators = [];
-    private TextBlock? chatTestLiveStatus;
+    private Action<DesktopChat.DesktopSignals>? updateTestStatus;
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool refreshingControls;
     private bool refreshingConnections;
@@ -164,12 +164,7 @@ public partial class MainWindow
                     detail is "Disabled" or "Multiple matches" ? SignalTone.Warning : SignalTone.Neutral);
             }
             updateTestOptions?.Invoke(snapshot);
-            if (chatTestLiveStatus is { } live)
-            {
-                var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
-                live.Text = string.Join("  ·  ", (snapshot.Workspace == "ChatGPT" ? controls.Prepend($"Mode: {snapshot.Mode}") : controls)
-                    .Prepend($"Workspace: {snapshot.Workspace}").Prepend($"Window: {snapshot.Window}"));
-            }
+            updateTestStatus?.Invoke(snapshot);
         }
         finally { refreshingControls = false; }
     }
