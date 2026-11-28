@@ -7,8 +7,7 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
-    private readonly List<Button> chatEffortButtons = [];
-    private readonly List<Button> chatModeButtons = [];
+    private Action<DesktopChat.DesktopSignals>? updateTestOptions;
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
     private void ShowChatGptTest()
@@ -63,6 +62,8 @@ public partial class MainWindow
         var buttons = new WrapPanel();
         var results = Text("Open ChatGPT Desktop and run a check.", 13, Muted);
         var prompt = NewChatTestPrompt();
+        var options = BuildChatOptions(out var update);
+        updateTestOptions = update;
         Button Add(string title, Func<string> action)
         {
             var button = Action(title, async () => await RunChatTestAction(buttons, results, action));
@@ -71,27 +72,14 @@ public partial class MainWindow
             return button;
         }
 
-        Add("Switch to ChatGPT", () => DesktopChat.SwitchWorkspace("ChatGPT"));
-        Add("Switch to Codex", () => DesktopChat.SwitchWorkspace("Codex"));
         Add("Open new chat", DesktopChat.OpenNewChat);
-        foreach (var label in new[] { "Chat mode", "Work mode" })
-        {
-            var mode = Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
-            mode.Visibility = Visibility.Collapsed;
-            chatModeButtons.Add(mode);
-        }
         foreach (var label in new[] { "Chat menu", "Copy reply", "Stop" })
             Add(label, () => DesktopChat.InvokeTestControl(label).Detail);
-        foreach (var (label, index) in new[] { ("Low", 0), ("Medium", 1), ("High", 2) })
-        {
-            var effort = Add($"Effort: {label}", () => DesktopChat.TestEffort(index).Detail);
-            effort.Visibility = Visibility.Collapsed;
-            chatEffortButtons.Add(effort);
-        }
         Add("Post test draft", () => DesktopChat.TestDraft(prompt, false).Detail);
         Add("Clear test draft", () => DesktopChat.TestDraft(prompt, true).Detail);
         Add("Submit test prompt", () => DesktopChat.SendTestDraft(prompt).Detail);
         panel.Children.Add(Text("Control checks target the open ChatGPT window. Use a fresh chat for draft and submit checks.", 13, Muted));
+        panel.Children.Add(options);
         panel.Children.Add(buttons);
         panel.Children.Add(results);
         return panel;

@@ -12,6 +12,7 @@ public partial class MainWindow
 
     private readonly Dictionary<string, (TextBlock Icon, TextBlock Value)> indicators = [];
     private TextBlock? chatTestLiveStatus;
+    private Action<DesktopChat.DesktopSignals>? updateSidebarOptions;
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool refreshingControls;
     private bool refreshingConnections;
@@ -26,9 +27,31 @@ public partial class MainWindow
             ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
+        var showControls = new CheckBox
+        {
+            Content = "Show control indicators", Foreground = Ink,
+            IsChecked = true, Margin = new Thickness(0, 10, 0, 0)
+        };
+        LiveIndicators.Children.Add(showControls);
+        var firstControl = LiveIndicators.Children.Count;
         AddStatusGroup("ChatGPT controls",
             ("Composer", "\uE8A5"), ("Voice", "\uE720"), ("Send arrow", "\uE724"),
             ("Stop", "\uE73B"), ("Attachments", "\uE723"));
+        var controlRows = LiveIndicators.Children.Cast<UIElement>().Skip(firstControl).ToArray();
+        void ShowControlIndicators()
+        {
+            foreach (var row in controlRows)
+                row.Visibility = showControls.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        }
+        showControls.Checked += (_, _) => ShowControlIndicators();
+        showControls.Unchecked += (_, _) => ShowControlIndicators();
+        var options = BuildChatOptions(out var update);
+        updateSidebarOptions = update;
+        LiveIndicators.Children.Add(new Expander
+        {
+            Header = "ChatGPT controls and search", Foreground = Ink,
+            Margin = new Thickness(0, 10, 0, 0), Content = options
+        });
 
         StatusToggle.Click += (_, _) =>
         {
@@ -167,10 +190,8 @@ public partial class MainWindow
                     _ => SignalTone.Neutral
                 });
             }
-            foreach (var mode in chatModeButtons)
-                mode.Visibility = snapshot.Workspace == "ChatGPT" ? Visibility.Visible : Visibility.Collapsed;
-            foreach (var effort in chatEffortButtons)
-                effort.Visibility = snapshot.Mode == "Chat" ? Visibility.Visible : Visibility.Collapsed;
+            updateSidebarOptions?.Invoke(snapshot);
+            updateTestOptions?.Invoke(snapshot);
             if (chatTestLiveStatus is { } live)
             {
                 var controls = snapshot.Controls.Select(control => $"{control.Key}: {control.Value}");
