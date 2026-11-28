@@ -265,10 +265,17 @@ internal static partial class DesktopChat
 
     internal static string? NormalizeComposerText(string? raw, out bool placeholder)
     {
-        placeholder = raw is not null && IsComposerPlaceholder(raw);
-        if (placeholder || (raw is not null && raw.All(character =>
-            char.IsWhiteSpace(character) || character is '\u200B' or '\uFEFF')))
-            return "";
+        placeholder = false;
+        if (raw is null) return null;
+        var start = 0;
+        var end = raw.Length;
+        static bool IsEditorPadding(char character) =>
+            char.IsWhiteSpace(character) || character is '\u200B' or '\uFEFF';
+        while (start < end && IsEditorPadding(raw[start])) start++;
+        while (end > start && IsEditorPadding(raw[end - 1])) end--;
+        if (start == end) return "";
+        placeholder = IsComposerPlaceholder(raw[start..end]);
+        if (placeholder) return "";
         return raw;
     }
 

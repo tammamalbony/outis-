@@ -15,7 +15,7 @@ internal static class Program
             return 0;
         }
 
-        const string placeholder = "Work with Codex";
+        const string placeholder = "Work with Codex\r\n\u200B";
         Require(DesktopChat.NormalizeComposerText(placeholder, out var recognized) == "" &&
             recognized, "A confirmed composer placeholder must read as empty.");
         Require(DesktopChat.NormalizeComposerText("Work with Codex tomorrow", out recognized) == "Work with Codex tomorrow" &&
