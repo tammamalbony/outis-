@@ -253,8 +253,11 @@ internal static partial class DesktopChat
         }
         var searchBounds = field.Current.BoundingRectangle;
         var scanned = 0;
+        var lastSearchState = "Waiting for completed search results.";
+        string? stableEmptyStatus = null;
+        var stableChecks = 0;
         Thread.Sleep(450);
-        for (var attempt = 0; attempt < 15; attempt++)
+        for (var attempt = 0; attempt < (verifyAbsence ? 30 : 15); attempt++)
         {
             foreach (var container in containers)
             {
@@ -277,20 +280,20 @@ internal static partial class DesktopChat
                 if (results.Count > 0) break;
             }
             if (results.Count > 0) break;
-            Thread.Sleep(100);
+            if (verifyAbsence)
+            {
+                var empty = ReadSearchAbsence(window, containers, query, out lastSearchState);
+                stableChecks = empty is not null && empty == stableEmptyStatus ? stableChecks + 1 : 1;
+                stableEmptyStatus = empty;
+                if (empty is not null && stableChecks >= 4)
+                    return $"Search confirmed no results for the exact title. Observed: {empty}.";
+            }
+            Thread.Sleep(150);
         }
         if (results.Count == 0)
         {
-            if (verifyAbsence && FindChatSearchField(window) is { } activeField &&
-                activeField.TryGetCurrentPattern(ValuePattern.Pattern, out var activeValue) &&
-                ((ValuePattern)activeValue).Current.Value == query && containers.Any(container => container.FindFirst(TreeScope.Descendants,
-                new AndCondition(new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-                    new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "No results"),
-                        new PropertyCondition(AutomationElement.NameProperty, "No results found"),
-                        new PropertyCondition(AutomationElement.NameProperty, "No conversations found")))) is not null))
-                return "Search confirmed no results for the exact title.";
             if (verifyAbsence)
-                return "No exact title is visible, but the search panel did not explicitly confirm no results. Deletion is not yet verified.";
+                return $"Deletion could not be verified by search. {lastSearchState}";
             return scanned > 0
                 ? "Search returned rows, but none exposed the exact title."
                 : "No selectable chat rows were exposed by Windows search.";
@@ -313,6 +316,46 @@ internal static partial class DesktopChat
                     "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
         }
         return $"The exact match was activated{(shortcut is int digit ? $" with Alt+{digit}" : "")}, but search did not close or the chat title could not be verified.";
+    }
+
+    private static string? ReadSearchAbsence(AutomationElement window, List<AutomationElement> containers,
+        string query, out string detail)
+    {
+        if (FindChatSearchField(window) is not { } field ||
+            !field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+            ((ValuePattern)value).Current.Value != query)
+        {
+            detail = "The search field did not expose the exact test title.";
+            return null;
+        }
+
+        var panel = containers.LastOrDefault();
+        if (panel is null)
+        {
+            detail = "The search results panel was not exposed.";
+            return null;
+        }
+        var labels = panel.FindAll(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.StatusBar),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem))))
+            .Cast<AutomationElement>().Select(item => item.Current.Name.Trim()).ToArray();
+
+        if (labels.Any(label => label.StartsWith("Couldn't search ChatGPT chats", StringComparison.OrdinalIgnoreCase) ||
+            label.StartsWith("Could not search ChatGPT chats", StringComparison.OrdinalIgnoreCase) ||
+            label.StartsWith("Searching", StringComparison.OrdinalIgnoreCase)))
+        {
+            detail = "Chat search reported an error or was still searching.";
+            return null;
+        }
+
+        var message = labels.FirstOrDefault(label => label.TrimEnd('.', '…') is
+            "No results" or "No results found" or "No conversations found" or
+            "No matching chats" or "No chats found" or "No matching conversations");
+        detail = message is null ? "The exact title was absent from visible rows, but search did not report an empty result." :
+            $"Search reported “{message}” for the exact title.";
+        return message;
     }
 
     private static DateTimeOffset? SearchResultTimestamp(AutomationElement row)

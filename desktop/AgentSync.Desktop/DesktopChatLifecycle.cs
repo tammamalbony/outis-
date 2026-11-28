@@ -181,7 +181,7 @@ internal sealed class DesktopChatLifecycle
         if (ArchiveWasRequested)
             return (true, "Archive confirmed in Step 11. A deletion search does not apply.");
         var result = DesktopChat.Search(Title, verifyAbsence: true);
-        return (result == "Search confirmed no results for the exact title.", result);
+        return (result.StartsWith("Search confirmed no results for the exact title.", StringComparison.Ordinal), result);
     }
 
     internal static string Normalize(string text) =>
