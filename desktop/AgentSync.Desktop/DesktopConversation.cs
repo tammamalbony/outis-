@@ -30,6 +30,12 @@ internal static partial class DesktopChat
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
         var title = toolbar?.FindFirst(TreeScope.Children,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))?.Current.Name;
+        var persistedChatActions = toolbar?.FindFirst(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat actions"),
+                new PropertyCondition(AutomationElement.NameProperty, "Conversation options"),
+                new PropertyCondition(AutomationElement.NameProperty, "Share")))) is not null;
         var region = window.FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
@@ -69,19 +75,23 @@ internal static partial class DesktopChat
                 new OrCondition(welcome.Select(text => (Condition)new PropertyCondition(
                     AutomationElement.NameProperty, text)).ToArray()))) is not null;
         var composerPresent = role is null && FindComposerControls(window).Count == 1;
-        var evidence = NewChatEvidence(title, toolbar is not null, role is not null, visibleWelcome, composerPresent);
+        var evidence = NewChatEvidence(title, toolbar is not null, role is not null, visibleWelcome, composerPresent, persistedChatActions);
         return new(title, evidence is not null, message, response, role is not null,
-            evidence ?? (toolbar is null ? "No new-chat view confirmed" : "Existing chat toolbar is visible"));
+            evidence ?? (persistedChatActions ? "Saved chat actions are visible" :
+                toolbar is null ? "No new-chat view confirmed" : "Toolbar visible with an unrecognized chat title"));
     }
 
     internal static string? NewChatEvidence(string? title, bool hasToolbar, bool hasTurnMarkers,
-        bool hasWelcome, bool hasComposer)
+        bool hasWelcome, bool hasComposer, bool hasSavedChatActions = false)
     {
-        if (hasTurnMarkers || !hasComposer) return null;
-        if (string.Equals(title, "New chat", StringComparison.OrdinalIgnoreCase))
-            return "New chat title";
-        if (!string.IsNullOrWhiteSpace(title)) return null;
-        if (hasWelcome) return "New-chat welcome screen";
-        return hasToolbar ? null : "Composer visible without a conversation toolbar or any message markers";
+        if (hasTurnMarkers || !hasComposer || hasSavedChatActions) return null;
+        var cleanTitle = title?.Trim();
+        var newTitles = new[] { "New chat", "New conversation", "New thread", "New task", "Untitled chat", "Untitled task" };
+        if (newTitles.Contains(cleanTitle, StringComparer.OrdinalIgnoreCase))
+            return $"New-chat toolbar title ({cleanTitle})";
+        if (hasWelcome) return "New-chat welcome screen without saved chat actions";
+        if (!string.IsNullOrWhiteSpace(cleanTitle)) return null;
+        return hasToolbar ? "Blank chat toolbar without saved chat actions or messages" :
+            "Composer visible without a conversation toolbar or any message markers";
     }
 }

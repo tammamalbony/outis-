@@ -52,15 +52,12 @@ internal sealed class DesktopChatLifecycle
     {
         var snapshot = DesktopChat.ReadCurrentConversation();
         if (snapshot is null) return (false, "ChatGPT Desktop could not be read.");
-        var composer = DesktopChat.ReadCurrentComposer();
+        var composer = DesktopChat.ReadComposerStatus();
         var messages = $"Last message: {(snapshot.LastMessage is null ? "none" : "present")}; " +
             $"last response: {(snapshot.LastResponse is null ? "none" : "present")}.";
-        var composerStatus = !composer.Supported ? composer.Detail :
-            composer.Detail.Length == 0 ? "Empty or placeholder only." : "Draft text present.";
-        var details = $"View: {snapshot.NewChatEvidence}. {messages} Composer: {composerStatus}";
+        var details = $"View: {snapshot.NewChatEvidence}. {messages} Composer: {composer.Detail}";
         return (snapshot.IsNew && !snapshot.HasTurnMarkers &&
-            snapshot.LastMessage is null && snapshot.LastResponse is null &&
-            composer is { Supported: true, Detail: "" }, details);
+            snapshot.LastMessage is null && snapshot.LastResponse is null && composer.Supported, details);
     }
 
     internal (bool Ready, string Result) Post()

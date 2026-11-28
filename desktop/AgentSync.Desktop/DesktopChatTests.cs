@@ -257,11 +257,28 @@ internal static partial class DesktopChat
 
         // The ChatGPT accessibility provider can expose only the placeholder
         // in ValuePattern, with no corresponding name, help text, or child.
-        return NormalizeComposerText(raw, out placeholder);
+        var normalized = NormalizeComposerText(raw, out placeholder);
+        if (normalized is not null && normalized.Length > 0 &&
+            IsMatchingComposerHint(normalized, control.Current.Name, control.Current.HelpText))
+        {
+            placeholder = true;
+            return "";
+        }
+        return normalized;
     }
 
     private static bool IsComposerPlaceholder(string label) =>
-        TestControls.Single(item => item.Label == "Composer").Names.Contains(label, StringComparer.OrdinalIgnoreCase);
+        TestControls.Single(item => item.Label == "Composer").Names.Contains(label, StringComparer.OrdinalIgnoreCase) ||
+        new[] { "Describe a task", "Ask Codex", "Ask Codex anything", "What should we work on?" }
+            .Contains(label.TrimEnd('.', '\u2026'), StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsMatchingComposerHint(string text, string name, string helpText)
+    {
+        var result = text.Trim(' ', '\r', '\n', '\t', '\u200B', '\uFEFF');
+        return !string.IsNullOrEmpty(result) &&
+            (result.Equals(name?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+             result.Equals(helpText?.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
 
     internal static string? NormalizeComposerText(string? raw, out bool placeholder)
     {
@@ -311,6 +328,15 @@ internal static partial class DesktopChat
     internal static (bool Supported, string Detail) ReadCurrentComposer() =>
         UseTestControl("Composer", (control, window) => ReadComposerForCheck(control, window, out _) is { } text
             ? (true, text) : (false, "Windows did not expose readable composer text."));
+
+    internal static (bool Supported, string Detail) ReadComposerStatus() =>
+        UseTestControl("Composer", (control, window) =>
+        {
+            var text = ReadComposerForCheck(control, window, out var appendOnly);
+            if (text is null) return (false, "Windows did not expose readable composer text.");
+            if (text.Length > 0) return (false, $"Draft text present ({text.Length} characters; contents omitted).");
+            return (true, appendOnly ? "Empty: only placeholder text or Voice was detected." : "Empty: no draft text.");
+        });
 
     internal static (bool Supported, string Detail) TestDraft(string prompt, bool clear) =>
         UseTestControl("Composer", (control, window) => ChangeTestDraft(control, window, prompt, clear));

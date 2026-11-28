@@ -24,6 +24,16 @@ internal static class Program
             "An existing title must block new-chat detection even when no messages are exposed.");
         Require(DesktopChat.NewChatEvidence(null, false, false, false, false) is null,
             "Missing UI evidence cannot be treated as a fresh composer.");
+        Require(DesktopChat.NewChatEvidence(null, true, false, false, true) is not null,
+            "An empty toolbar without saved-chat actions must not block a new chat.");
+        Require(DesktopChat.NewChatEvidence("New task", true, false, false, true) is not null,
+            "The Codex new-task heading must be accepted.");
+        Require(DesktopChat.NewChatEvidence("New task", true, false, false, true, true) is null,
+            "A saved conversation with a generic title cannot be treated as new.");
+        Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
+            "An exposed composer description can identify an unfamiliar placeholder.");
+        Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
+            "Draft text that differs from the composer hint must remain visible.");
         Console.WriteLine("PASS New chat detection: recognizes a blank view without requiring a welcome phrase.");
         CheckAutoRun().GetAwaiter().GetResult();
 
