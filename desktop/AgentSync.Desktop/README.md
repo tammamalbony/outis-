@@ -1,0 +1,14 @@
+# AgentSync Desktop MCP
+
+The **Server** sidebar has Overview, Connections, and Reports tabs. **Live status** shows **Open ChatGPT** when it detects no ChatGPT Desktop window.
+
+1. If the local server is offline, choose **Start server** in **Live status**. The same control is under **Server → Overview**. Python 3 and the Windows Python launcher (`py`) are required. The default endpoint is `http://127.0.0.1:8765`, which is also the address expected by the AgentSync Chrome extension.
+2. In **Connections**, select **New code** and **Copy code**. In the AgentSync extension, open **Local MCP bridge**, paste the code, and pair.
+3. Select **Scan Chrome profiles** to list Chrome profiles with AgentSync installed. The bridge currently has one active pairing per server; pairing another profile replaces the previous pairing.
+4. Select **Run connection test**. Keep the extension panel open until the result appears in **Reports**.
+5. Use **Copy report** to share the timestamped steps. **Overview** shows the most recent diagram and whether an MCP process heartbeat was observed.
+6. Use **Stop server** to stop the verified local AgentSync HTTP server. Refresh status first if it was started from another window.
+
+The HTTP service and MCP stdio process share the existing AgentSync local store. To attach a Codex MCP client, configure a local stdio server with the ID `agentsync-desktop`, command `py`, and arguments `-3` and the absolute path to `Server/server.py` in the app folder. The MCP client starts its own stdio process. A reachable local HTTP service can support extension checks before the MCP client is attached.
+
+In the browser extension, **Local MCP bridge → Run connection test** checks the server identity, the desktop and MCP heartbeats, and the extension pairing. Leave AgentSync Desktop running to make its heartbeat available.

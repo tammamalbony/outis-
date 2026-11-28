@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-SERVER_NAME = "Local MCP Test"
+SERVER_NAME = "AgentSync Desktop MCP"
 SERVER_VERSION = "0.4.3"
 PROTOCOL_VERSION = "2025-03-26"
 EVENT_NAME = "test.message.created"
@@ -78,7 +78,10 @@ def init_db() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS server_state (id INTEGER PRIMARY KEY CHECK(id=1), started_at TEXT NOT NULL, last_seen TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS extension_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT, payload_json TEXT NOT NULL, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS extension_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)")
-        db.execute("CREATE TABLE IF NOT EXISTS extension_auth (id INTEGER PRIMARY KEY CHECK(id=1), pairing_hash TEXT, pairing_expires TEXT, pairing_used INTEGER NOT NULL DEFAULT 0, token_hash TEXT, paired_at TEXT, last_seen TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS extension_auth (id INTEGER PRIMARY KEY CHECK(id=1), pairing_hash TEXT, pairing_expires TEXT, pairing_used INTEGER NOT NULL DEFAULT 0, token_hash TEXT, paired_at TEXT, last_seen TEXT, heartbeat_at TEXT)")
+        auth_columns = {column[1] for column in db.execute("PRAGMA table_info(extension_auth)")}
+        if "heartbeat_at" not in auth_columns:
+            db.execute("ALTER TABLE extension_auth ADD COLUMN heartbeat_at TEXT")
         db.execute("INSERT OR IGNORE INTO extension_auth(id,pairing_used) VALUES(1,1)")
         db.commit()
 
@@ -110,23 +113,25 @@ def pair_extension(code: str) -> str | None:
         row = db.execute("SELECT pairing_hash,pairing_expires,pairing_used FROM extension_auth WHERE id=1").fetchone()
         if not row or row[2] or not row[0] or not hmac.compare_digest(row[0], digest) or not row[1] or row[1] < now:
             return None
-        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=? WHERE id=1", (hashlib.sha256(token.encode()).hexdigest(), now, now))
+        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=?,heartbeat_at=NULL WHERE id=1", (hashlib.sha256(token.encode()).hexdigest(), now, now))
         db.commit()
     _extension_pairing_code = None
     record_activity("extension_paired", "Chrome extension paired")
     return token
 
 
-def authorize_extension(token: str) -> bool:
+def authorize_extension(token: str, *, heartbeat: bool = False) -> bool:
     digest = hashlib.sha256(token.encode()).hexdigest()
     now = datetime.now(timezone.utc).isoformat()
     with db_connect() as db:
         row = db.execute("SELECT token_hash FROM extension_auth WHERE id=1").fetchone()
         if not row or not row[0] or not hmac.compare_digest(row[0], digest):
             return False
-        db.execute("UPDATE extension_auth SET last_seen=? WHERE id=1", (now,))
+        update = db.execute(
+            "UPDATE extension_auth SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at) WHERE id=1 AND token_hash=?",
+            (now, now if heartbeat else None, digest))
         db.commit()
-    return True
+        return update.rowcount == 1
 
 
 def queue_extension_item(kind: str, payload: Any, name: str | None = None) -> int:

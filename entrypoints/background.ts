@@ -7,7 +7,7 @@ import {parseMessageBatch,type AgentStatus,type DispatchOrder} from '../src/prot
 import {assertTeamDispatch,readyAssignments,awaitingSetupReply} from '../src/team-lifecycle';
 import {activeTeamIds} from '../src/scheduler';
 import {loadTimingSettings} from '../src/extension-settings';
-import {storeCompletedChatReply} from '../src/local-mcp-client';
+import {localMcpTokenKey,sendLocalMcpHeartbeat,storeCompletedChatReply} from '../src/local-mcp-client';
 import {normalizeCopiedJson} from '../src/json-cleanup';
 import {repositoryWizardWatchForChat,saveRepositoryWizardChatSnapshot} from '../src/repository-wizard';
 import {parseSupervisorPlan} from '../src/team-lifecycle';
@@ -417,6 +417,28 @@ async function handleContinueA0Workflow(message:unknown,sender:BridgeSender){
 }
 
 export default defineBackground(() => {
+  const heartbeatAlarm = 'agentsync-local-mcp-heartbeat';
+  const pingLocalMcp = () => {
+    // The local server may be stopped intentionally. The next alarm retries.
+    void sendLocalMcpHeartbeat().catch(() => {});
+  };
+  const ensureHeartbeatAlarm = async () => {
+    if (!(await browser.alarms.get(heartbeatAlarm)))
+      await browser.alarms.create(heartbeatAlarm, {periodInMinutes: 1});
+  };
+  const startHeartbeat = () => {
+    void ensureHeartbeatAlarm().catch(console.error);
+    pingLocalMcp();
+  };
+  browser.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === heartbeatAlarm) pingLocalMcp();
+  });
+  browser.runtime.onStartup.addListener(startHeartbeat);
+  browser.runtime.onInstalled.addListener(startHeartbeat);
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[localMcpTokenKey]?.newValue) pingLocalMcp();
+  });
+  void ensureHeartbeatAlarm().catch(console.error);
   void browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
   void chatAdapter.syncPageStatusRail().catch(console.error);
   browser.permissions.onAdded.addListener(()=>{void chatAdapter.syncPageStatusRail().catch(console.error);});

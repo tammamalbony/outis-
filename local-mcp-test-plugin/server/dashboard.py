@@ -6,10 +6,10 @@ import re
 import sqlite3
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import server as mcp_server
 
@@ -31,6 +31,13 @@ def connect() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     return db
 
+
+def latest_mcp_heartbeat(db: sqlite3.Connection) -> str | None:
+    row = db.execute(
+        "SELECT occurred_at FROM activity WHERE action=? ORDER BY id DESC LIMIT 1",
+        ("server_heartbeat",),
+    ).fetchone()
+    return row["occurred_at"] if row else None
 
 def backup_current_database() -> Path:
     export_dir = Path(os.environ.get("LOCAL_MCP_EXPORT_DIR", DB.parent / "exports"))
@@ -79,7 +86,7 @@ def import_payload(payload: object) -> tuple[str, str]:
             rows = [tuple(row[column] for column in columns) for row in tables[name]]
             if rows:
                 db.executemany(f"INSERT INTO {name} ({column_sql}) VALUES ({placeholders})", rows)
-        db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL WHERE id=1")
+        db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL WHERE id=1")
         db.commit()
     code, expires = mcp_server.rotate_extension_pairing_code()
     mcp_server.record_activity("data_imported", f"Imported {total_rows} rows; Chrome needs pairing again")
@@ -87,6 +94,7 @@ def import_payload(payload: object) -> tuple[str, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
+    desktop_contact: datetime | None = None
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
@@ -116,7 +124,8 @@ class Handler(BaseHTTPRequestHandler):
     def extension_token(self) -> str | None:
         origin = self.headers.get("Origin", "")
         authorization = self.headers.get("Authorization", "")
-        if not self.is_extension_origin(origin) or not authorization.startswith("Bearer "):
+        # Chromium can omit Origin on a privileged extension GET. The paired bearer still authenticates it.
+        if (origin and not self.is_extension_origin(origin)) or not authorization.startswith("Bearer "):
             return None
         return authorization[7:].strip()
 
@@ -147,6 +156,31 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host():
             self.send_json(403, {"error": "local requests only"})
             return
+        if path == "/agentsync-logo.png":
+            body = Path(__file__).with_name("agentsync-logo.png").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/diagnostics/status":
+            nonce = parse_qs(urlparse(self.path).query).get("nonce", [""])[0]
+            if not re.fullmatch(r"[a-f0-9]{32}", nonce):
+                self.send_json(400, {"error": "invalid diagnostics nonce"})
+                return
+            with connect() as db:
+                extension = db.execute("SELECT token_hash,last_seen,heartbeat_at FROM extension_auth WHERE id=1").fetchone()
+                mcp_heartbeat = latest_mcp_heartbeat(db)
+                probe = db.execute("SELECT acknowledged FROM extension_outbox WHERE name=? AND kind=?", (nonce, "connection-check")).fetchone()
+            self.send_json(200, {"name": mcp_server.SERVER_NAME, "nonce": nonce,
+                "mcp_last_seen": mcp_heartbeat,
+                "desktop_last_seen": Handler.desktop_contact.isoformat() if Handler.desktop_contact else None,
+                "paired": bool(extension and extension["token_hash"]),
+                "extension_last_seen": extension["last_seen"] if extension else None,
+                "extension_heartbeat_at": extension["heartbeat_at"] if extension else None,
+                "probe": ("acknowledged" if probe["acknowledged"] else "waiting") if probe else None})
+            return
         if path == "/api/data/export":
             data = export_payload()
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -173,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "extension is not paired"})
                 return
             with connect() as db:
-                rows = db.execute("SELECT id,kind,name,payload_json,created_at FROM extension_outbox WHERE acknowledged=0 ORDER BY id LIMIT 100").fetchall()
+                rows = db.execute("SELECT id,kind,name,payload_json,created_at FROM extension_outbox WHERE acknowledged=0 AND (kind!='connection-check' OR julianday(created_at)>julianday('now','-1 minute')) ORDER BY id LIMIT 100").fetchall()
             items = [{"id": r[0], "kind": r[1], "name": r[2], "payload": json.loads(r[3]), "created_at": r[4]} for r in rows]
             self.send_json(200, {"items": items})
             return
@@ -182,55 +216,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         now = datetime.now(timezone.utc)
         with connect() as db:
-            state = db.execute("SELECT started_at,last_seen FROM server_state WHERE id=1").fetchone()
+            state = db.execute("SELECT started_at FROM server_state WHERE id=1").fetchone()
+            mcp_heartbeat = latest_mcp_heartbeat(db)
             message = db.execute("SELECT message,received_at FROM messages WHERE id=1").fetchone()
             activity = db.execute("SELECT occurred_at,action,detail FROM activity WHERE action!='server_heartbeat' ORDER BY id DESC LIMIT 15").fetchall()
             event_counts = {r[0]: r[1] for r in db.execute("SELECT delivery_status,COUNT(*) FROM event_queue GROUP BY delivery_status")}
             active_subs = db.execute("SELECT COUNT(*) FROM subscriptions WHERE active=1 AND expires_at>?", (now.isoformat(),)).fetchone()[0]
-            extension_auth = db.execute("SELECT token_hash,paired_at,last_seen FROM extension_auth WHERE id=1").fetchone()
+            extension_auth = db.execute("SELECT token_hash,paired_at,last_seen,heartbeat_at FROM extension_auth WHERE id=1").fetchone()
             extension_pending = db.execute("SELECT COUNT(*) FROM extension_outbox WHERE acknowledged=0").fetchone()[0]
             extension_received = db.execute("SELECT COUNT(*) FROM extension_inbox").fetchone()[0]
-        last_seen = state["last_seen"] if state else None
         online = False
-        if last_seen:
+        if mcp_heartbeat:
             try:
-                online = (now - datetime.fromisoformat(last_seen)).total_seconds() < 12
-            except ValueError:
-                pass
-        log_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LocalMcpTest" / "server.log"
-        cutoff_path = log_path.with_name("activity-cutoff.txt")
-        try:
-            log_cutoff = datetime.fromisoformat(cutoff_path.read_text(encoding="utf-8").strip()) if cutoff_path.exists() else None
-        except (OSError, ValueError):
-            log_cutoff = None
-        if log_path.exists():
-            try:
-                log_mtime = datetime.fromtimestamp(log_path.stat().st_mtime, timezone.utc)
-                if (now - log_mtime).total_seconds() < 20:
-                    online = True
-                    last_seen = log_mtime.isoformat()
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
-                for line in lines:
-                    match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) INFO (.*)$", line)
-                    if match and ("tool=" in match[2] or "Starting Local MCP Test" in match[2] or "event queued" in match[2] or "event delivered" in match[2]):
-                        try:
-                            occurred = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S,%f").astimezone().isoformat()
-                        except ValueError:
-                            occurred = log_mtime.isoformat()
-                        if log_cutoff and datetime.fromisoformat(occurred) < log_cutoff:
-                            continue
-                        activity.append({"occurred_at": occurred, "action": match[2], "detail": "From local MCP server log"})
-            except OSError:
+                online = 0 <= (now - datetime.fromisoformat(mcp_heartbeat)).total_seconds() < 15
+            except (ValueError, TypeError):
                 pass
         activity_items = [{"time": r["occurred_at"], "action": r["action"], "detail": r["detail"]} for r in activity]
-        activity_items.sort(key=lambda r: datetime.fromisoformat(r["time"]).timestamp(), reverse=True)
         self.send_json(200, {
-            "server": {"online": online, "started_at": state["started_at"] if state else None, "last_seen": last_seen},
+            "server": {"online": online, "started_at": state["started_at"] if state else None, "last_seen": mcp_heartbeat},
+            "desktop": {"last_seen": Handler.desktop_contact.isoformat() if Handler.desktop_contact else None},
             "message": dict(message) if message else None,
             "events": {"pending": event_counts.get("pending", 0), "delivered": event_counts.get("delivered", 0), "failed": event_counts.get("failed", 0), "no_subscribers": event_counts.get("no_subscribers", 0), "unknown": event_counts.get("unknown", 0)},
             "subscriptions": {"active": active_subs},
-            "extension": {"paired": bool(extension_auth and extension_auth[0]), "paired_at": extension_auth[1] if extension_auth else None, "last_seen": extension_auth[2] if extension_auth else None, "pending_outbound": extension_pending, "received_items": extension_received},
-            "activity": activity_items[:15],
+            "extension": {"paired": bool(extension_auth and extension_auth[0]), "paired_at": extension_auth[1] if extension_auth else None, "last_seen": extension_auth[2] if extension_auth else None, "heartbeat_at": extension_auth[3] if extension_auth else None, "pending_outbound": extension_pending, "received_items": extension_received},
+            "activity": activity_items,
         })
 
     def do_POST(self) -> None:
@@ -245,6 +254,32 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
+            if path == "/api/diagnostics/desktop":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "desktop heartbeat requires a local application"})
+                    return
+                Handler.desktop_contact = datetime.now(timezone.utc)
+                self.send_json(200, {"name": mcp_server.SERVER_NAME})
+                return
+            if path == "/api/diagnostics/probe":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "desktop diagnostic requests only"})
+                    return
+                nonce = payload.get("nonce", "") if isinstance(payload, dict) else ""
+                if not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce):
+                    raise ValueError("invalid diagnostics nonce")
+                now = datetime.now(timezone.utc)
+                with connect() as db:
+                    paired = db.execute("SELECT token_hash FROM extension_auth WHERE id=1").fetchone()
+                    if not paired or not paired[0]:
+                        self.send_json(409, {"error": "extension is not paired"})
+                        return
+                    db.execute("DELETE FROM extension_outbox WHERE kind=? AND (name=? OR created_at<?)",
+                        ("connection-check", nonce, (now - timedelta(minutes=1)).isoformat()))
+                    db.execute("INSERT INTO extension_outbox(kind,name,payload_json,created_at) VALUES (?,?,?,?)",
+                        ("connection-check", nonce, json.dumps({"message": "AgentSync Desktop connection check"}), now.isoformat()))
+                self.send_json(200, {"queued": True})
+                return
             if path == "/api/bridge/pairing-code":
                 origin = self.headers.get("Origin", "")
                 if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765"):
@@ -261,11 +296,8 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as db:
                     for table in ("event_queue", "subscriptions", "messages", "activity", "extension_inbox", "extension_outbox"):
                         db.execute(f"DELETE FROM {table}")
-                    db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL WHERE id=1")
+                    db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL WHERE id=1")
                     db.commit()
-                log_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LocalMcpTest" / "server.log"
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_path.with_name("activity-cutoff.txt").write_text(datetime.now().astimezone().isoformat(), encoding="utf-8")
                 code, expires = mcp_server.rotate_extension_pairing_code()
                 mcp_server.record_activity("data_cleared", "Local messages, events, extension history, and activity were cleared; Chrome needs pairing again")
                 backup_current_database()
@@ -285,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                 if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765"):
                     self.send_json(403, {"error": "the dashboard can only be stopped from this computer"})
                     return
-                self.send_json(200, {"stopping": True, "message": "Dashboard stopping. Restart it from the Local MCP Test Control terminal."})
+                self.send_json(200, {"stopping": True, "message": "Server stopping. Restart it from AgentSync Desktop."})
                 threading.Thread(target=self.server.shutdown, name="dashboard-shutdown", daemon=True).start()
                 return
             if path.startswith("/api/extension/"):
@@ -302,8 +334,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, {"token": token})
                     return
                 token = self.extension_token()
-                if not token or not mcp_server.authorize_extension(token):
+                heartbeat = path == "/api/extension/heartbeat"
+                if not token or not mcp_server.authorize_extension(token, heartbeat=heartbeat):
                     self.send_json(401, {"error": "extension is not paired"})
+                    return
+                if heartbeat:
+                    self.send_json(200, {"received": True})
                     return
                 if path == "/api/extension/items":
                     kind = payload.get("kind") if isinstance(payload, dict) else None
@@ -357,9 +393,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     mcp_server.init_db()
-    mcp_server.rotate_extension_pairing_code()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Local MCP dashboard: http://{HOST}:{PORT}", flush=True)
+    print(f"AgentSync Desktop MCP: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

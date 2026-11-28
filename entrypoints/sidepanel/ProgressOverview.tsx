@@ -2,7 +2,7 @@ import type {Agent,Team} from '../../src/core';
 
 const segments=[
   {key:'COMPLETED',label:'Accepted',color:'var(--success)'},
-  {key:'WORKING',label:'Working',color:'var(--orange)'},
+  {key:'WORKING',label:'Working',color:'var(--accent)'},
   {key:'BLOCKED',label:'Blocked',color:'var(--danger)'},
   {key:'STOPPED',label:'Stopped',color:'var(--cyan)'},
   {key:'READY',label:'Ready',color:'var(--violet)'},
