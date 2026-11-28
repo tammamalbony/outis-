@@ -300,7 +300,7 @@ public partial class MainWindow
         }
 
         var promptText = Text("", 12, Muted);
-        var openDeletionMenu = new Button { Content = "Open test chat menu" };
+        var openDeletionMenu = new Button { Content = "Clean up test chat" };
         var archive = new Button { Content = "I archived the test chat", Margin = new Thickness(8, 0, 0, 0) };
         var reset = Action("Reset", Reset);
 
@@ -381,10 +381,15 @@ public partial class MainWindow
             if (index >= steps.Length || steps[index].Run is not null) return;
             await RunChatTestAction(buttons, status, async () =>
             {
-                var result = await Task.Run(run.OpenDeletionMenu);
-                RecordAttempt($"{index + 1}. {result.Result}");
-                outcomes[index] = (result.Ready ? "Awaiting deletion" : "Retry", result.Result);
-                return result.Result;
+                if (MessageBox.Show(this, $"Delete “{run.Title}” if Delete is available, or archive it otherwise?",
+                    "Confirm test chat cleanup", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                    MessageBoxResult.No) != MessageBoxResult.Yes)
+                    return "Cleanup canceled.";
+                var result = await Task.Run(run.CleanUpTestChat);
+                RecordAttempt($"{index + 1}. {result}");
+                outcomes[index] = (result.Contains(" requested for “", StringComparison.Ordinal)
+                    ? "Awaiting confirmation" : "Retry", result);
+                return result;
             });
             Update();
         };
@@ -408,7 +413,7 @@ public partial class MainWindow
             status.Text = done ? $"{index} of {steps.Length} recorded · {unavailable} unavailable" :
                 $"Step {index + 1} of {steps.Length} · {steps[index].Label}";
             evidence.Text = done ? "Review the report for the result of each check." : outcomes[index].Detail ??
-                (steps[index].Run is null ? "Open the test chat menu. Choose Delete or, if unavailable, Archive. Then record the matching action here." :
+                (steps[index].Run is null ? "Select Clean up test chat. AgentSync chooses Delete if available, otherwise Archive. Confirm the result in ChatGPT and record the matching action here." :
                 detailed ? "Waiting to run this check." : "This check reads the current ChatGPT window.");
             currentRules.Children.Clear();
             if (detailed && !done) AddRuleRows(currentRules, index);

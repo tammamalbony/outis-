@@ -135,11 +135,12 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) CheckReopened() =>
         searchConfirmed ? CheckTitle() : (false, "The exact title has not been reopened from search.");
 
-    internal (bool Ready, string Result) OpenDeletionMenu()
+    internal string CleanUpTestChat()
     {
-        if (!searchConfirmed) return (false, "First reopen the test chat using Step 9.");
-        return DesktopChat.OpenVerifiedTestChatMenu(chat =>
-            chat.Title == Title && MatchesMessage(chat) && MatchesReply(chat));
+        var chat = DesktopChat.ReadCurrentConversation();
+        if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
+            return "Reopen the verified test chat from Step 9 before cleanup.";
+        return DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true);
     }
 
     internal (bool Ready, string Result) CanConfirmDeletion()

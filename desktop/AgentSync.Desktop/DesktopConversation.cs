@@ -67,7 +67,7 @@ internal static partial class DesktopChat
         return result.Ready ? "Chat actions requested in ChatGPT." : result.Result;
     }
 
-    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive)
+    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false)
     {
         var command = archive ? "Archive" : "Delete";
         bool MatchesChat(ConversationSnapshot chat) => !chat.IsNew && chat.Title == expected.Title &&
@@ -81,25 +81,35 @@ internal static partial class DesktopChat
             if (windows.Count != 1) return $"ChatGPT window changed before {command}.";
             var handle = windows[0];
             var window = AutomationElement.FromHandle(handle);
-            var available = new AndCondition(
+            AutomationElement[] FindCommands(string label)
+            {
+                var available = new AndCondition(
                 new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)),
-                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, command),
-                    new PropertyCondition(AutomationElement.NameProperty, command + " chat")),
+                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, label),
+                    new PropertyCondition(AutomationElement.NameProperty, label + " chat")),
                 new PropertyCondition(AutomationElement.IsEnabledProperty, true),
                 new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
-            for (var attempt = 0; attempt < 15; attempt++)
-            {
-                var matches = window.FindAll(TreeScope.Descendants, available).Cast<AutomationElement>()
+                return window.FindAll(TreeScope.Descendants, available).Cast<AutomationElement>()
                     .Where(item => item.Current.ControlType == ControlType.MenuItem || IsInChatActionMenu(item))
                     .ToArray();
+            }
+
+            for (var attempt = 0; attempt < 15; attempt++)
+            {
+                var matches = FindCommands(command);
+                if (allowArchiveFallback && !archive && attempt == 14 && matches.Length == 0)
+                {
+                    command = "Archive";
+                    matches = FindCommands(command);
+                }
                 if (matches.Length > 1) return $"Multiple {command} commands were found. Use Chat actions directly.";
                 if (matches.Length == 1)
                 {
                     if (!MatchesChat(ReadConversation(window)))
                         return "The confirmed chat could not be verified with its menu open.";
                     if (!SelectWorkspaceControl(matches[0], handle)) return $"{command} could not be selected.";
-                    return $"{command} requested for “{expected.Title}”. Check ChatGPT for the result or a confirmation dialog.";
+                    return $"{command}{(allowArchiveFallback && command == "Archive" ? " (Delete unavailable)" : "")} requested for “{expected.Title}”. Check ChatGPT for the result or a confirmation dialog.";
                 }
                 Thread.Sleep(100);
             }
