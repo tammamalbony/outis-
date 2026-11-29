@@ -1,17 +1,19 @@
 import {browser} from 'wxt/browser';
 import {fingerprint,WorkerExecutor,type JournalPort,type WorkerJournal} from './v2-worker-executor';
-import type {ClientIdentity,PromptCommand,TodoInput,WorkflowView,WorkerServerPort} from './v2-worker-port';
-import {v2ChromeWorkerPort} from './v2-chrome-worker';
+import type {CleanupCommand,CleanupJournal,CleanupJournalPort,ClientIdentity,PromptCommand,TodoInput,WorkflowView,WorkerServerPort} from './v2-worker-port';
+import {v2ChromeCleanupPort,v2ChromeWorkerPort} from './v2-chrome-worker';
 import {loadTimingSettings} from './extension-settings';
 
 const prefix='agentsync.v2.';
 export const v2InstallationKey=prefix+'installation';
 const installationKey=v2InstallationKey;
 const journalPrefix=prefix+'prompt.';
+const cleanupJournalPrefix=prefix+'cleanup.';
 const inputPrefix=prefix+'todo.';
 const viewsKey=prefix+'workflowViews';
 const clientKey=prefix+'client';
 const journalKey=(promptId:string)=>journalPrefix+encodeURIComponent(promptId);
+const cleanupJournalKey=(operationId:string)=>cleanupJournalPrefix+encodeURIComponent(operationId);
 export const v2Journal:JournalPort={
   async get(promptId){const k=journalKey(promptId);return (await browser.storage.local.get(k))[k] as WorkerJournal|undefined;},
   async put(value){await browser.storage.local.set({[journalKey(value.command.promptId)]:value});},
@@ -19,6 +21,10 @@ export const v2Journal:JournalPort={
     const stored=await browser.storage.local.get(null);
     return Object.entries(stored).filter(([key])=>key.startsWith(journalPrefix)).map(([,value])=>value as WorkerJournal);
   },
+};
+export const v2CleanupJournal:CleanupJournalPort={
+  async get(operationId){const key=cleanupJournalKey(operationId);return (await browser.storage.local.get(key))[key] as CleanupJournal|undefined;},
+  async put(value){await browser.storage.local.set({[cleanupJournalKey(value.command.cleanupOperationId)]:value});},
 };
 export type TodoContext=Omit<TodoInput,'requestId'|'name'|'content'>;
 type StoredTodo={input:TodoInput;receipt?:{workflowId:string;duplicate:boolean}};
@@ -132,6 +138,54 @@ export class ExtensionWorkflowClient {
           action:'CLIENT_RECONCILIATION_REQUIRED',outcome:'BLOCKED',evidence:reason.slice(0,1000),retryAllowed:false,
         },command.promptId+':client-error:'+await fingerprint(reason)).catch(()=>{/* disconnected; journal remains */});
       }
+    }
+    for(const command of await this.server.pollCleanup(client))await this.runCleanup(client,command);
+  }
+  private async runCleanup(client:ClientIdentity,command:CleanupCommand):Promise<void>{
+    let journal=await v2CleanupJournal.get(command.cleanupOperationId);
+    const save=async()=>{if(journal)await v2CleanupJournal.put(journal);};
+    const finish=async(result:NonNullable<CleanupJournal['result']>,evidence:string)=>{
+      journal={command,phase:'RESULT',result,evidence,observedAt:new Date().toISOString(),tabId:journal?.tabId};await save();
+      await this.server.cleanupResult(client,command,result,evidence,command.cleanupOperationId+':result');
+      await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');
+      journal.phase='ACKED';await save();
+    };
+    try{
+      if(command.serverState==='ARCHIVED'||command.serverState==='PRESENT'||command.serverState==='FAILED'||command.serverState==='UNCERTAIN'){
+        if(!command.acknowledged)await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');
+        journal={command,phase:'ACKED',result:command.serverState,evidence:'Server already has a durable cleanup result.'};await save();return;
+      }
+      if(journal?.phase==='ACKED')return;
+      if(journal?.phase==='RESULT'){
+        await this.server.cleanupResult(client,command,journal.result!,journal.evidence??'Saved cleanup result.',command.cleanupOperationId+':result');
+        await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');journal.command=command;journal.phase='ACKED';await save();return;
+      }
+      if(journal&&(journal.phase==='INTENDED'||journal.phase==='ATTEMPTED')){
+        await finish('UNCERTAIN','A prior archive intent exists without a durable confirmed result. The archive action will not be retried.');return;
+      }
+      if(!command.dispatchAllowed||command.serverState!=='AUTHORIZED'){
+        await finish('UNCERTAIN','Server cleanup command is not dispatchable; no archive action was attempted by this pass.');return;
+      }
+      const observation=await v2ChromeCleanupPort.inspect(command);
+      if(observation.conversationUrl!==command.conversationUrl){await finish('UNCERTAIN','Observed conversation URL did not match the exact server-authorized reference.');return;}
+      journal={command,phase:'PREPARED',tabId:observation.tabId,evidence:observation.evidence};await save();
+      if(observation.state==='PRESENT'){await finish('PRESENT',observation.evidence);return;}
+      if(observation.state!=='READY'||observation.tabId===undefined){await finish('UNCERTAIN',observation.evidence);return;}
+      if(!journal.evidence)journal.evidence=observation.evidence;
+      await this.server.cleanupIntent(client,command,observation.evidence,command.cleanupOperationId+':intent');
+      journal.phase='INTENDED';await save();
+      // Persist the no-retry boundary before the sole Archive click.
+      journal.phase='ATTEMPTED';await save();
+      let outcome:{result:NonNullable<CleanupJournal['result']>;evidence:string};
+      try{outcome=await v2ChromeCleanupPort.archive(command,observation.tabId);}
+      catch(error){outcome={result:'UNCERTAIN',evidence:error instanceof Error?error.message:'Archive action outcome is uncertain.'};}
+      await finish(outcome.result,outcome.evidence);
+    }catch(error){
+      if(journal?.phase==='RESULT')return;
+      const reason=error instanceof Error?error.message:'Cleanup processing failed.';
+      // Once intent may have reached the server, a lost acknowledgment is ambiguous.
+      // Persist UNCERTAIN before reporting it; never click Archive again.
+      await finish('UNCERTAIN',(journal?.evidence?journal.evidence+'\n':'')+reason).catch(()=>{/* durable local journal remains for exact result replay */});
     }
   }
 }

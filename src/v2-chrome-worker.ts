@@ -3,7 +3,7 @@ import {chooseConversationTab,matchesConversation} from './conversation-tabs';
 import {loadTimingSettings} from './extension-settings';
 import {db} from './database';
 import {exactConversation,type WorkerBrowserPort,type WorkerPage} from './v2-worker-executor';
-import type {PromptCommand} from './v2-worker-port';
+import type {CleanupBrowserPort,CleanupCommand,PromptCommand} from './v2-worker-port';
 
 const home='https://chatgpt.com/';
 const sessionKey=(id:string)=>'agentsync.v2.provisional.'+id;
@@ -108,6 +108,58 @@ async function openExact(url:string):Promise<number>{
   }
   throw new Error('Owned conversation did not load.');
 }
+async function archiveExactPage(tabId:number,expectedUrl:string):Promise<{result:'ARCHIVED'|'PRESENT'|'UNCERTAIN';evidence:string}>{
+  const result=await browser.scripting.executeScript({target:{tabId},func:async(expected:string)=>{
+    const canonical=()=>location.origin==='https://chatgpt.com'&&!location.search&&!location.hash
+      ?location.origin+(location.pathname==='/'?'/':location.pathname.replace(/\/$/,'')):'';
+    const visible=(e:Element|null)=>!!e&&e.getClientRects().length>0;
+    const label=(e:Element)=>((e as HTMLElement).innerText||e.getAttribute('aria-label')||'').trim().replace(/\s+/g,' ');
+    const enabled=(e:HTMLElement)=>visible(e)&&!(e as HTMLButtonElement).disabled&&e.getAttribute('aria-disabled')!=='true'&&!e.closest('[aria-disabled="true"]');
+    const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
+    const composer=()=>document.querySelector<HTMLElement>('[data-testid="prompt-textarea"],#prompt-textarea');
+    const value=(e:HTMLElement|null)=>e instanceof HTMLTextAreaElement||e instanceof HTMLInputElement?e.value:e?.innerText??'';
+    const stopping=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
+    const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||''));
+    const identity=()=>canonical()===expected&&/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+$/.test(canonical());
+    const ready=()=>document.readyState==='complete'&&identity()&&visible(composer())&&!value(composer()).trim()&&voice()&&!stopping();
+    const evidence=(state:string)=>JSON.stringify({state,conversationUrl:expected,observedUrl:canonical(),observedAt:new Date().toISOString(),idle:ready()});
+    if(!identity())return {result:'UNCERTAIN' as const,evidence:evidence('conversation-url-mismatch')};
+    if(!ready())return {result:'PRESENT' as const,evidence:evidence('conversation-present-but-not-idle')};
+    const candidates=buttons().filter(b=>b.getAttribute('aria-label')==='Chat actions'&&b.getAttribute('aria-haspopup')==='menu'&&
+      !(b.getAttribute('aria-controls')||'').startsWith('--native-popover-'));
+    const menuButton=candidates.find(b=>(b.getAttribute('aria-controls')||'').startsWith('radix-'))||candidates.find(b=>!b.getAttribute('aria-controls'));
+    if(candidates.length!==1||!menuButton)return {result:'PRESENT' as const,evidence:evidence('archive-menu-unavailable-or-ambiguous')};
+    if(menuButton.getAttribute('aria-expanded')!=='true')menuButton.click();
+    const deadline=Date.now()+4000;let menuItems:HTMLElement[]=[];
+    while(Date.now()<deadline){
+      const controlled=menuButton.getAttribute('aria-controls');const linked=controlled?document.getElementById(controlled):null;
+      const menu=linked?.matches('[role="menu"]')?linked:Array.from(document.querySelectorAll<HTMLElement>('[role="menu"]')).find(visible);
+      menuItems=Array.from((menu||document).querySelectorAll<HTMLElement>('[role="menuitem"]')).filter(visible);
+      if(menuItems.length)break;await new Promise<void>(resolve=>setTimeout(resolve,100));
+    }
+    if(!identity()||!ready())return {result:'PRESENT' as const,evidence:evidence('conversation-changed-or-became-active-before-archive')};
+    const unarchive=menuItems.filter(item=>/^unarchive(?: chat| conversation)?$/i.test(label(item)));
+    if(unarchive.length===1)return {result:'ARCHIVED' as const,evidence:evidence('provider-menu-shows-unarchive')};
+    const archive=menuItems.filter(item=>/^archive(?: chat| conversation)?$/i.test(label(item)));
+    if(archive.length!==1||!enabled(archive[0]))return {result:'PRESENT' as const,evidence:evidence('unique-archive-action-unavailable')};
+    // One click only. Persisted server intent and local journal must already exist.
+    archive[0].click();
+    const postDeadline=Date.now()+5000;
+    while(Date.now()<postDeadline){
+      const notices=Array.from(document.querySelectorAll<HTMLElement>('[role="status"],[role="alert"]')).filter(visible).map(label).join(' ');
+      if(/\barchived\b.{0,50}\b(chat|conversation)\b|\b(chat|conversation)\b.{0,50}\barchived\b/i.test(notices))
+        return {result:'ARCHIVED' as const,evidence:JSON.stringify({state:'archive-confirmation-notice',url:canonical(),notice:notices.slice(0,300),observedAt:new Date().toISOString()})};
+      if(canonical()==='https://chatgpt.com/')return {result:'ARCHIVED' as const,evidence:evidence('returned-to-new-chat-after-archive')};
+      if(!identity())return {result:'UNCERTAIN' as const,evidence:evidence('conversation-changed-after-archive-click')};
+      await new Promise<void>(resolve=>setTimeout(resolve,100));
+    }
+    return {result:'UNCERTAIN' as const,evidence:evidence('archive-clicked-without-verifiable-final-state')};
+  },args:[expectedUrl]});
+  const value=result[0]?.result as {result?:unknown;evidence?:unknown}|undefined;
+  if(!value||!['ARCHIVED','PRESENT','UNCERTAIN'].includes(String(value.result))||typeof value.evidence!=='string')
+    throw new Error('ChatGPT archive result could not be verified.');
+  return {result:value.result as 'ARCHIVED'|'PRESENT'|'UNCERTAIN',evidence:value.evidence};
+}
 export const v2ChromeWorkerPort:WorkerBrowserPort={
   async prepare(command){
     await requireAccess();
@@ -162,5 +214,22 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
     const page=await inspect(tabId,tab.url,null,command.leaseExpiresAt);
     if(page.url!==home&&page.latestUser!==command.prompt)throw new Error('Provisional conversation does not contain the exact initialization prompt.');
     return page;
+  },
+};
+export const v2ChromeCleanupPort:CleanupBrowserPort={
+  async inspect(command:CleanupCommand){
+    await requireAccess();const url=exactConversation(command.conversationUrl);const tabId=await openExact(url);
+    const page=await inspect(tabId,url,null,new Date(Date.now()+30_000).toISOString());
+    if(exactConversation(page.url)!==url)return {state:'UNCERTAIN',tabId,conversationUrl:page.url,evidence:'Opened tab did not retain the exact authorized conversation URL.'};
+    if(page.state==='IDLE'&&!page.draft)return {state:'READY',tabId,conversationUrl:url,evidence:JSON.stringify({state:'IDLE',url,observedAt:page.observedAt})};
+    if(page.state==='GENERATING'||page.state==='IDLE'||page.draft)
+      return {state:'PRESENT',tabId,conversationUrl:url,evidence:JSON.stringify({state:page.state,draft:page.draft,url,observedAt:page.observedAt})};
+    return {state:'UNCERTAIN',tabId,conversationUrl:url,evidence:JSON.stringify({state:page.state,url,observedAt:page.observedAt})};
+  },
+  async archive(command,tabId){
+    await requireAccess();const url=exactConversation(command.conversationUrl);const tab=await browser.tabs.get(tabId);
+    if(tab.incognito||tab.pendingUrl||!matchesConversation(tab,url))return {result:'UNCERTAIN',evidence:'Authorized tab identity changed before archive.'};
+    await checkLegacy(url);
+    return archiveExactPage(tabId,url);
   },
 };

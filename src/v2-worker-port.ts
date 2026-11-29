@@ -58,6 +58,8 @@ export interface PromptCommand extends Correlation {
   instructionVersion?: string;
   /** Canonical server assignment data. It is treated as untrusted task input. */
   assignment?: Record<string, unknown>;
+  blockerMessageId?: string;
+  continuationStage?: 'C_WORK'|'D_FOLLOW_UP';
   repository?: string;
   baseBranch?: string;
   dispatchAllowed?: boolean;
@@ -96,6 +98,25 @@ export interface RecoveryObservation {
   evidence: string;
   retryAllowed: false;
 }
+export type CleanupOutcome='ARCHIVED'|'PRESENT'|'FAILED'|'UNCERTAIN';
+export interface CleanupCommand {
+  commandId:string;workflowId:string;cleanupOperationId:string;ownerClientId:string;
+  agentId:string;conversationId:string;ownershipEpoch:number;conversationUrl:string;operation:'ARCHIVE';
+  dispatchAllowed:boolean;stateVersion:number;serverState:string;acknowledged:boolean;
+}
+export interface CleanupObservation {state:'READY'|'PRESENT'|'UNCERTAIN';tabId?:number;conversationUrl:string;evidence:string;}
+export interface CleanupJournal {
+  command:CleanupCommand;phase:'PREPARED'|'INTENDED'|'ATTEMPTED'|'RESULT'|'ACKED';
+  tabId?:number;result?:CleanupOutcome;evidence?:string;observedAt?:string;
+}
+export interface CleanupBrowserPort {
+  inspect(command:CleanupCommand):Promise<CleanupObservation>;
+  archive(command:CleanupCommand,tabId:number):Promise<{result:CleanupOutcome;evidence:string}>;
+}
+export interface CleanupJournalPort {
+  get(cleanupOperationId:string):Promise<CleanupJournal|undefined>;
+  put(value:CleanupJournal):Promise<void>;
+}
 /**
  * Required semantics:
  * - Every mutating operation is idempotent on the supplied key and exact payload.
@@ -128,4 +149,8 @@ export interface WorkerServerPort {
   acceptResponse(client: ClientIdentity, command: PromptCommand, receipt: ResponseReceipt, key: string): Promise<void>;
   reportRecovery(client: ClientIdentity, command: PromptCommand, observation: RecoveryObservation, key: string): Promise<void>;
   ackCommand(client: ClientIdentity, command: PromptCommand, key: string): Promise<void>;
+  pollCleanup(client:ClientIdentity):Promise<CleanupCommand[]>;
+  cleanupIntent(client:ClientIdentity,command:CleanupCommand,evidence:string,key:string):Promise<void>;
+  cleanupResult(client:ClientIdentity,command:CleanupCommand,result:CleanupOutcome,evidence:string,key:string):Promise<void>;
+  ackCleanup(client:ClientIdentity,command:CleanupCommand,key:string):Promise<void>;
 }

@@ -43,7 +43,7 @@ export function exactConversation(raw: string): string {
 }
 function commandIdentity(c: PromptCommand): string {
   return JSON.stringify([c.commandId,c.workflowId,c.taskId,c.roundId,c.agentId,c.executionId,c.promptId,
-    c.conversationId,c.agentSlot,c.stage,c.ownerClientId,c.ownershipEpoch,c.promptFingerprint,c.prompt,c.instructionVersion]);
+    c.conversationId,c.agentSlot,c.stage,c.ownerClientId,c.ownershipEpoch,c.promptFingerprint,c.prompt,c.instructionVersion,c.blockerMessageId]);
 }
 function assertCommand(c: PromptCommand, client: ClientIdentity) {
   if (c.ownerClientId !== client.clientId || !/^A[1-5]$/.test(c.agentSlot) ||
@@ -55,6 +55,7 @@ function assertCommand(c: PromptCommand, client: ClientIdentity) {
       typeof c.prompt !== 'string' || !c.prompt.trim() || c.prompt.length>20_000 ||
       !/^[a-f0-9]{64}$/.test(c.promptFingerprint)) throw new Error('Invalid or foreign worker command.');
   if (c.stage!=='A_INITIALIZE' && !c.conversationUrl) throw new Error('Missing registered conversation.');
+  if(c.blockerMessageId&&(c.stage!=='D_FOLLOW_UP'||c.continuationStage!=='D_FOLLOW_UP'))throw new Error('Invalid one-use worker continuation.');
   if(c.conversationUrl) exactConversation(c.conversationUrl);
 }
 function assertGrant(c: PromptCommand, grant: DispatchGrant, action: 'submit'|'observe') {
