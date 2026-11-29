@@ -557,3 +557,30 @@ main[data-theme="dark"] :is(input, select, textarea):focus-visible { outline-col
 main[data-theme="dark"] .local-mcp-diagnostics { border-color: var(--line); }
 main[data-theme="dark"] .local-mcp-check-dot[data-outcome=Passed] { background: var(--success); }
 main[data-theme="dark"] .local-mcp-check-dot[data-outcome=Failed] { background: var(--danger); }
+.repository-wizard { display: grid; gap: 12px; }
+.repository-wizard-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.repository-wizard-header h2 { margin: 0 0 3px; }
+.repository-wizard-header > strong { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.repository-wizard progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.repository-wizard-status, .repository-wizard-evidence {
+  display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--surface-raised);
+}
+.repository-wizard-status small, .repository-wizard-steps small { color: var(--muted); }
+.repository-wizard-steps { display: grid; gap: 7px; list-style: none; margin: 0; padding: 0; }
+.repository-wizard-steps li { border: 1px solid var(--line); border-radius: 11px; }
+.repository-wizard-steps li[data-state="Current"] { border-color: var(--accent); }
+.repository-wizard-steps li[data-state="Failed"] { border-color: #eb7881; }
+.repository-wizard-steps summary {
+  cursor: pointer; display: flex; align-items: center; gap: 9px; padding: 8px 10px;
+}
+.repository-wizard-steps small { display: block; font-weight: 400; }
+.repository-step-icon {
+  display: grid; place-items: center; width: 28px; height: 28px; flex: 0 0 28px;
+  border-radius: 8px; color: var(--accent); background: var(--surface-soft); font-weight: 700;
+}
+.repository-wizard dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; margin: 0; }
+.repository-wizard-steps dl { padding: 0 10px 10px; }
+.repository-wizard dt { color: var(--muted); }
+.repository-wizard dd { margin: 0; overflow-wrap: anywhere; }
+.repository-wizard pre { white-space: pre-wrap; overflow-wrap: anywhere; }

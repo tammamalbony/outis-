@@ -87,18 +87,18 @@ def status(path, run, *, verify=False):
     remote_ref = f"refs/heads/{branch}"
     with tempfile.TemporaryDirectory(prefix="agentsync-result-check-") as directory:
         if not git(directory, "ls-remote", "--refs", REMOTE, remote_ref).strip():
-            return {**report, "detail": "No commit has been pushed to the exact test branch yet."}
+            return {**report, "verification": "waiting", "detail": "No commit has been pushed to the exact test branch yet."}
         git(directory, "init", "--quiet", "--bare")
         git(directory, "fetch", "--quiet", "--depth=2", REMOTE, remote_ref)
         tip = git(directory, "rev-parse", "FETCH_HEAD").strip()
         ancestry = git(directory, "rev-list", "--parents", "-n", "1", tip).split()
         if ancestry != [tip, baseline]:
-            return {**report, "detail": "Expected exactly one new commit whose only parent is the verified baseline."}
+            return {**report, "verification": "failed", "detail": "Expected exactly one new commit whose only parent is the verified baseline."}
         changes = git(directory, "diff-tree", "--no-commit-id", "--name-status", "-r", baseline, tip).strip()
         file_mode = git(directory, "ls-tree", tip, "--", "status.txt")
         if changes != "A\tstatus.txt" or not file_mode.startswith("100644 blob "):
-            return {**report, "detail": "Expected one commit from the verified baseline adding only status.txt."}
+            return {**report, "verification": "failed", "detail": "Expected one commit from the verified baseline adding only status.txt."}
         if git(directory, "show", "FETCH_HEAD:status.txt") != f"AgentSync pass {run}\n":
-            return {**report, "detail": "The pushed status.txt does not contain this run's expected result."}
+            return {**report, "verification": "failed", "detail": "The pushed status.txt does not contain this run's expected result."}
         return {**report, "state": "verified", "commit": tip,
                 "detail": "Verified the pushed commit, its baseline, and the exact status.txt contents."}

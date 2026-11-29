@@ -1,12 +1,67 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {browser} from 'wxt/browser';
 import {localMcpTokenKey} from '../../src/local-mcp-client';
 
 const runKey = 'agentsync.repository-test.run.v1';
 const repo = 'https://github.com/tammamalbony/AgentSyncTest';
-type Run = {batch_id: string; title: string; branch: string; baseline: string;
+
+type Run = {
+  batch_id: string;
+  title: string;
+  branch: string;
+  baseline: string;
   state: 'awaiting_desktop_initialization' | 'awaiting_repository_confirmation' | 'task_available' | 'verified';
-  markdown: string; detail?: string; commit?: string};
+  markdown: string;
+  detail?: string;
+  commit?: string;
+  verification?: 'waiting' | 'failed';
+};
+
+type Step = {
+  title: string;
+  icon: string;
+  detection: string;
+  validation: string;
+  confirmation: string;
+};
+
+const steps: Step[] = [
+  {
+    title: 'Generate the TODO',
+    icon: '▤',
+    detection: 'Connect to the paired local server and read AgentSyncTest main.',
+    validation: 'Check the repository setup marker and AGENTS.md, then record the exact base commit.',
+    confirmation: 'Queue the generated Markdown task and its run-specific A0 chat.',
+  },
+  {
+    title: 'Initialize A0 in Desktop',
+    icon: '▣',
+    detection: 'Find the pending A0 chat in the Desktop Chat queue.',
+    validation: 'Check the exact chat title and the AGENTSYNC READY A0 reply.',
+    confirmation: 'Record initialization in Desktop.',
+  },
+  {
+    title: 'Release the task through MCP',
+    icon: '⇄',
+    detection: 'A0 reads the task state using its registered chat name.',
+    validation: 'A0 checks access to AgentSyncTest and its main branch.',
+    confirmation: 'MCP records repository readiness and makes the task available.',
+  },
+  {
+    title: 'Verify the pushed result',
+    icon: '◆',
+    detection: 'Look for the exact test branch on GitHub.',
+    validation: 'Check for one commit from the recorded baseline adding only status.txt with the exact run text.',
+    confirmation: 'Show the verified commit and finish the run.',
+  },
+];
+
+const completedFor = {
+  awaiting_desktop_initialization: 1,
+  awaiting_repository_confirmation: 2,
+  task_available: 3,
+  verified: steps.length,
+};
 
 async function request(action: 'start' | 'status' | 'verify', run: string): Promise<Run> {
   const stored = await browser.storage.local.get(localMcpTokenKey);
@@ -20,16 +75,40 @@ async function request(action: 'start' | 'status' | 'verify', run: string): Prom
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'AgentSync server declined the repository test.');
-  if (result.batch_id !== run) throw new Error('The server returned a different test run.');
+  if (result.batch_id !== run || !Object.hasOwn(completedFor, result.state)) {
+    throw new Error('The server returned an unexpected test run or state.');
+  }
   return result;
+}
+
+function nextAction(run: Run | undefined, starting: boolean): string {
+  if (!run) return starting ? 'Checking the local server, Desktop, MCP, and repository.' : 'Start the test to generate a TODO from the repository baseline.';
+  if (run.state === 'awaiting_desktop_initialization') {
+    return 'In AgentSync Desktop, open Chat queue, initialize the exact A0 chat shown here, then select Record initialization.';
+  }
+  if (run.state === 'awaiting_repository_confirmation') {
+    return 'In the initialized A0 chat, send the A0 test instructions from Desktop so MCP can confirm repository access and release the task.';
+  }
+  if (run.state === 'task_available') {
+    return run.detail ?? 'A0 has the task. This wizard checks GitHub automatically for the pushed test branch.';
+  }
+  return run.detail ?? 'GitHub confirmed the expected commit and file.';
 }
 
 export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
   const [id, setId] = useState<string>();
   const [run, setRun] = useState<Run>();
   const [loaded, setLoaded] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
+  const [checkedAt, setCheckedAt] = useState<Date>();
+  const [refreshKey, setRefreshKey] = useState(0);
+  const actionInProgress = useRef(false);
+  const phase = run?.state;
+  const verification = run?.verification;
+  const completed = phase ? completedFor[phase] : 0;
+
   useEffect(() => {
     let active = true;
     void browser.storage.local.get(runKey).then(result => {
@@ -40,65 +119,102 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
   }, []);
 
   useEffect(() => {
-    if (!id || busy || run?.state === 'verified') return;
+    if (!id || starting || phase === 'verified') return;
     let active = true;
-    let pending = false;
+    let timer: number | undefined;
     const refresh = async () => {
-      if (pending) return;
-      pending = true;
+      setChecking(true);
       try {
-        const status = await request('status', id);
-        if (active) setRun(previous => previous?.state === 'verified' ? previous :
-          {...status, detail: previous?.state === status.state ? previous.detail : status.detail});
-      } catch {
-        // The first upload may still be pending. Explicit actions show the server error.
-      } finally { pending = false; }
+        const status = await request(phase === 'task_available' ? 'verify' : 'status', id);
+        if (!active) return;
+        setRun(status);
+        setCheckedAt(new Date());
+        setError('');
+        if (status.state === 'verified' || status.verification === 'failed') return;
+      } catch (reason) {
+        if (!active) return;
+        setError(reason instanceof Error ? reason.message : String(reason));
+        if (!phase || verification === 'failed') return;
+      } finally {
+        if (active) setChecking(false);
+      }
+      timer = window.setTimeout(() => void refresh(), phase === 'task_available' ? 15000 : 4000);
     };
     void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 4000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [id, busy, run?.state]);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [id, starting, phase, verification, refreshKey]);
 
-  async function act(action: 'start' | 'verify', fresh = false) {
-    setBusy(true);
+  async function start() {
+    if (actionInProgress.current) return;
+    actionInProgress.current = true;
+    setStarting(true);
+    setChecking(false);
     setError('');
     try {
-      const runId = !fresh && id ? id : crypto.randomUUID().replaceAll('-', '');
+      const runId = !id || phase === 'verified' ? crypto.randomUUID().replaceAll('-', '') : id;
       if (runId !== id) {
         await browser.storage.local.set({[runKey]: runId});
         setId(runId);
         setRun(undefined);
+        setCheckedAt(undefined);
       }
-      setRun(await request(action, runId));
+      setRun(await request('start', runId));
+      setCheckedAt(new Date());
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setBusy(false);
+      actionInProgress.current = false;
+      setStarting(false);
     }
   }
 
-  return <section className="panel" aria-label="Real repository test">
-    <h2>Real repository test</h2>
-    <p>Use <a href={repo} target="_blank" rel="noreferrer">AgentSyncTest</a> to generate one task from the verified baseline. The server queues A0 for Desktop. The test writes to its own branch.</p>
+  return <section className="panel repository-wizard" aria-label="Live repository test">
+    <header className="repository-wizard-header">
+      <div><h2>Live repository test</h2><a href={repo} target="_blank" rel="noreferrer">AgentSyncTest ↗</a></div>
+      <strong>{completed} / {steps.length}</strong>
+    </header>
+    <progress aria-label="Repository test progress" value={completed} max={steps.length}/>
+    <div className="repository-wizard-status" role="status">
+      <strong>{phase === 'verified' ? 'Verified on GitHub' : verification === 'failed' ? 'Result failed validation' :
+        starting ? 'Starting' : phase === 'task_available' ? 'Watching GitHub' : phase ? 'Action needed' : 'Ready to start'}</strong>
+      <span>{nextAction(run, starting)}</span>
+      {checkedAt && <small>Last checked {checkedAt.toLocaleTimeString()}</small>}
+    </div>
     <div className="buttons">
-      {(!run || run.state === 'verified') && <button disabled={!loaded || busy || disabled}
-        onClick={() => void act('start', run?.state === 'verified')}>
-        {busy ? 'Checking…' : !run && id ? 'Retry test start' : 'Start repository test'}
+      {(!run || phase === 'verified') && <button disabled={!loaded || starting || checking || disabled}
+        onClick={() => void start()}>
+        {starting ? 'Starting…' : phase === 'verified' ? 'Start new test' : id ? 'Retry test start' : 'Start live test'}
       </button>}
-      {run && run.state !== 'verified' && <button disabled={busy || disabled} onClick={() => void act('verify')}>Verify pushed result</button>}
+      {run && phase !== 'verified' && <button disabled={checking || disabled}
+        onClick={() => setRefreshKey(value => value + 1)}>{checking ? 'Checking…' : 'Check now'}</button>}
     </div>
     {error && <p role="alert" className="error">{error}</p>}
-    {run && <>
-      <p role="status">{run.detail ?? ({
-        awaiting_desktop_initialization: 'Queued. Open Chat queue in AgentSync Desktop, then refresh and initialize the named A0 chat.',
-        awaiting_repository_confirmation: 'Desktop initialized A0. In that chat, use the MCP instructions from Desktop to confirm the repository and run the task.',
-        task_available: 'A0 can now read the task. After the test branch is pushed, select Verify pushed result.',
-        verified: 'The pushed branch and file passed verification.',
-      })[run.state]}</p>
-      <p><strong>A0 chat:</strong> {run.title}<br/><strong>Test branch:</strong> <code>{run.branch}</code><br/>
-        <strong>Baseline:</strong> <code>{run.baseline}</code></p>
-      {run.commit && <p><a href={repo + '/commit/' + run.commit} target="_blank" rel="noreferrer">Verified commit {run.commit.slice(0, 12)}</a></p>}
-      <details><summary>Generated task list</summary><pre>{run.markdown}</pre></details>
-    </>}
+    <ol className="repository-wizard-steps">
+      {steps.map((step, index) => {
+        const done = index < completed;
+        const current = index === completed;
+        const state = done ? 'Confirmed' : current ? verification === 'failed' ? 'Failed' : 'Current' : 'Pending';
+        return <li key={step.title} data-state={state} aria-current={current ? 'step' : undefined}>
+          <details open={current || undefined}>
+            <summary><span className="repository-step-icon" aria-hidden="true">{done ? '✓' : step.icon}</span>
+              <span>{step.title}<small>{state}</small></span></summary>
+            <dl>
+              <dt>Detection</dt><dd>{step.detection}</dd>
+              <dt>Validation</dt><dd>{step.validation}</dd>
+              <dt>Confirmation</dt><dd>{step.confirmation}</dd>
+            </dl>
+          </details>
+        </li>;
+      })}
+    </ol>
+    {run && <div className="repository-wizard-evidence">
+      <dl>
+        <dt>A0 chat</dt><dd>{run.title}</dd>
+        <dt>Test branch</dt><dd><code>{run.branch}</code></dd>
+        <dt>Baseline</dt><dd><code>{run.baseline}</code></dd>
+      </dl>
+      {run.commit && <p><a href={repo + '/commit/' + run.commit} target="_blank" rel="noreferrer">Verified commit {run.commit.slice(0, 12)} ↗</a></p>}
+      <details><summary>Generated TODO</summary><pre>{run.markdown}</pre></details>
+    </div>}
   </section>;
 }
