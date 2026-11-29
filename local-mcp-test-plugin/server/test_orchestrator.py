@@ -24,7 +24,7 @@ class FoundationTests(unittest.TestCase):
 
     def enroll(self, kind, installation):
         grant = v2.issue_enrollment(self.path, kind)
-        return v2.dispatch(self.path, "register", {"kind": kind, "installationId": installation, "code": grant})
+        return {**v2.dispatch(self.path, "register", {"kind": kind, "installationId": installation, "code": grant}), "kind": kind}
 
     def call(self, actor, operation, body):
         return v2.dispatch(self.path, operation, body, actor["token"])
@@ -50,7 +50,7 @@ class FoundationTests(unittest.TestCase):
         msgid = self.mutate(wid, "reserve", actor, kind="MESSAGE")["id"]
         key = self.key()
         msg = {"schemaVersion": "2.0", "messageId": msgid, "workflowId": wid, "type": kind,
-               "actor": {"kind": "DESKTOP", "clientId": actor["clientId"]}, "sentAt": v2.now(),
+               "actor": {"kind": actor["kind"], "clientId": actor["clientId"]}, "sentAt": v2.now(),
                "idempotencyKey": key, "payload": payload}
         if correlation is not None:
             msg["correlation"] = correlation
@@ -65,22 +65,22 @@ class FoundationTests(unittest.TestCase):
         self.mutate(wid, "conversation", **corr, verifiedProviderReference="fixture:" + wid, evidenceRef=evidence["ref"])
         return corr
 
-    def prepare(self, wid, corr, stage):
-        prompt = self.mutate(wid, "record", kind="PROMPT", content="Prompt " + stage, stage=stage, correlation=corr)
+    def prepare(self, wid, corr, stage, actor=None):
+        prompt = self.mutate(wid, "record", actor, kind="PROMPT", content="Prompt " + stage, stage=stage, correlation=corr)
         pc = {**corr, "promptId": prompt["ref"]}
         payload = {"promptId": prompt["ref"], "agentId": corr["agentId"], "conversationId": corr["conversationId"],
                    "stage": stage, "promptFingerprint": prompt["fingerprint"], "submissionState": "INTENDED"}
         return pc, payload
 
-    def capture(self, wid, corr, stage):
-        pc, payload = self.prepare(wid, corr, stage)
-        self.message(wid, "PROMPT_SUBMISSION", payload, pc)
-        self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc)
-        response = self.mutate(wid, "record", kind="RESPONSE", content="Captured " + stage, correlation=pc)
+    def capture(self, wid, corr, stage, actor=None):
+        pc, payload = self.prepare(wid, corr, stage, actor)
+        self.message(wid, "PROMPT_SUBMISSION", payload, pc, actor)
+        self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc, actor)
+        response = self.mutate(wid, "record", actor, kind="RESPONSE", content="Captured " + stage, correlation=pc)
         self.message(wid, "AGENT_RESPONSE",
                      {"promptId": pc["promptId"], "agentId": pc["agentId"], "conversationId": pc["conversationId"],
                       "responseRef": response["ref"], "responseFingerprint": response["fingerprint"],
-                      "complete": True, "capturedAt": v2.now()}, pc)
+                      "complete": True, "capturedAt": v2.now()}, pc, actor)
         return pc
 
     def ready_planning(self, wid):
@@ -190,8 +190,96 @@ class FoundationTests(unittest.TestCase):
             self.message(wid, "TASK_COMPLETE", {"taskId": result["taskIds"][0],
                          "acceptanceResults": [{"criterion": "check", "passed": True, "evidenceRef": "fake"}],
                          "finishAckMessageIds": ["fake"], "evidenceRefs": ["fake"]})
-        self.assertEqual(caught.exception.error["code"], "NOT_IMPLEMENTED")
+        self.assertIn(caught.exception.status, (400, 403, 409))
         self.assertEqual(self.status(wid)["cursor"], 0)
+
+    def initialize(self, wid, slot, actor, execution=None):
+        agent = next(a for a in self.status(wid, actor)["agents"] if a["slot"] == slot)
+        corr = {k: agent[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+        ev = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Observed exact fixture " + slot)
+        self.mutate(wid, "conversation", actor, **corr, verifiedProviderReference="fixture:" + wid + ":" + slot,
+                    evidenceRef=ev["ref"])
+        if execution:
+            corr.update({k: execution[k] for k in ("taskId", "roundId", "executionId")})
+        pc = self.capture(wid, corr, "A_INITIALIZE", actor)
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc, actor)
+        pc = self.capture(wid, corr, "B_INSTRUCTIONS", actor)
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "instructionVersion": "1", "ready": True}, pc, actor)
+        return corr
+
+    def finish(self, wid, corr, actor):
+        pc = self.capture(wid, corr, "E_FINISH", actor)
+        result = self.message(wid, "FINISH_ACK", {"agentId": corr["agentId"], "executionId": corr["executionId"],
+            "scopeComplete": True, "completed": ["fixture work"], "remaining": [], "limitations": [], "blockers": []},
+            pc, actor)
+        return pc, result["messageId"]
+
+    def test_dependency_round_and_verified_ordered_cursor(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        pc = self.ready_planning(wid)
+        first = {"sourceTaskKey": "first", "title": "First", "description": "First task", "dependencies": [],
+                 "acceptanceCriteria": ["check"], "deliverables": ["file"], "requiredCapabilities": []}
+        second = {**first, "sourceTaskKey": "second", "dependencies": ["first"]}
+        accepted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                "tasks": [first, second]}, pc)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        pc = self.capture(wid, a0, "C_WORK")
+        ev = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture repo preflight")
+        preflight = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": ev["ref"]}]}, pc)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        v2.verify_preflight(self.path, wid, preflight["messageId"], preflight["version"])
+        task = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(task["taskId"], accepted["taskIds"][0])
+        a0["taskId"] = task["taskId"]
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        worker = {"status": "ASSIGNED", "role": "dev", "scope": "fixture", "workPrompt": "work",
+                  "acceptanceCriteria": ["check"], "deliverables": ["file"]}
+        assignments = [
+            {**worker, "agentSlot": "A1", "branch": "worker-one", "allowedFiles": ["src/one.py"]},
+            {**worker, "agentSlot": "A2", "branch": "worker-two", "allowedFiles": ["src/two.py"], "dependencies": ["A1"]},
+            *[{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A3", "A4", "A5")]]
+        plan = {"taskId": task["taskId"], "roundId": rid, "strategy": "fixture", "assignments": assignments}
+        overlapping = [dict(a) for a in assignments]
+        overlapping[1]["allowedFiles"] = ["src"]
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "EXECUTION_PLAN", {**plan, "assignments": overlapping}, pc)
+        result = self.message(wid, "EXECUTION_PLAN", plan, pc)
+        a0.update(roundId=rid, executionId=result["supervisorExecutionId"])
+        finish_ids = []
+        for slot in ("A1", "A2"):
+            commands = self.call(self.extension, "commands", {})["commands"]
+            self.assertEqual([c["payload"]["assignment"]["agentSlot"] for c in commands], [slot])
+            packet = commands[0]["payload"]
+            wc = self.initialize(wid, slot, self.extension, packet)
+            pc = self.capture(wid, wc, "C_WORK", self.extension)
+            result = self.message(wid, "WORKER_RESULT", {"agentSlot": slot, "agentId": wc["agentId"],
+                "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture"],
+                "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+            _, ack = self.finish(wid, wc, self.extension)
+            finish_ids.append(ack)
+        summary = self.call(self.desktop, "summary", {"workflowId": wid})
+        self.assertEqual(summary["round"]["state"], "REVIEW")
+        self.assertEqual([o["outcome"] for o in summary["round"]["outcomes"]],
+                         ["WORK_COMPLETE", "WORK_COMPLETE", "NOT_REQUIRED", "NOT_REQUIRED", "NOT_REQUIRED"])
+        pc, ack = self.finish(wid, a0, self.desktop)
+        finish_ids.append(ack)
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture acceptance evidence")
+        payload = {"taskId": task["taskId"], "acceptanceResults": [{"criterion": "check", "passed": True,
+                   "evidenceRef": evidence["ref"]}], "finishAckMessageIds": finish_ids, "evidenceRefs": [evidence["ref"]]}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_COMPLETE", {**payload, "finishAckMessageIds": finish_ids[:-1]}, pc)
+        report = self.message(wid, "TASK_COMPLETE", payload, pc)
+        self.assertEqual(self.status(wid)["cursor"], 0)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        v2.verify_task(self.path, wid, report["messageId"], report["version"])
+        self.assertEqual(self.status(wid)["cursor"], 1)
+        self.assertEqual(self.call(self.desktop, "active_task", {"workflowId": wid})["task"]["taskId"],
+                         accepted["taskIds"][1])
 
 
 if __name__ == "__main__":
