@@ -72,6 +72,11 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_messages (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_records (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_blockers (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, body TEXT NOT NULL, decision TEXT)",
+    "CREATE TABLE IF NOT EXISTS v2_agents (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, slot TEXT NOT NULL, client_id TEXT NOT NULL, state TEXT NOT NULL, instruction_version TEXT, UNIQUE(workflow_id,slot))",
+    "CREATE TABLE IF NOT EXISTS v2_conversations (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, agent_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, provider_ref TEXT UNIQUE, epoch INTEGER NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_prompts (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT, stage TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response_ref TEXT)",
+    "CREATE TABLE IF NOT EXISTS v2_responses (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, prompt_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, provider_message_id TEXT, UNIQUE(prompt_id,fingerprint))",
+    "CREATE TABLE IF NOT EXISTS v2_repository_ready (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS v2_command_owner ON v2_commands(client_id,acked)",
     "CREATE INDEX IF NOT EXISTS v2_event_workflow ON v2_events(workflow_id,id)",
 )
@@ -176,6 +181,160 @@ def enqueue(db, client_id, workflow_id, kind, body):
     return command
 
 
+def create_agent(db, workflow_id, client_id, slot):
+    aid, cid = uid(), uid()
+    db.execute("INSERT INTO v2_agents VALUES(?,?,?,?,?,NULL)",
+               (aid, workflow_id, slot, client_id, "INITIALIZING"))
+    db.execute("INSERT INTO v2_conversations VALUES(?,?,?,?,NULL,1,?,'CREATION_PENDING')",
+               (cid, workflow_id, aid, client_id, time.time() + limit("LEASE_SECONDS", 120)))
+    return {"agentId": aid, "conversationId": cid, "ownershipEpoch": 1}
+
+
+def owned_conversation(db, client, w, corr, *, fresh=True):
+    need(isinstance(corr, dict), "correlation", "Correlation required")
+    cid = string(corr.get("conversationId"), "correlation.conversationId")
+    aid = string(corr.get("agentId"), "correlation.agentId")
+    c = db.execute("SELECT * FROM v2_conversations WHERE id=? AND workflow_id=? AND agent_id=? AND client_id=?",
+                   (cid, w["id"], aid, client["id"])).fetchone()
+    need(c, "correlation", "Conversation not assigned to caller", "FORBIDDEN", 403)
+    epoch = corr.get("ownershipEpoch")
+    need(type(epoch) is int and epoch == c["epoch"], "correlation.ownershipEpoch",
+         "Stale owner epoch", "STALE_EPOCH", 409)
+    if fresh:
+        need(c["expires"] >= time.time(), "correlation.ownershipEpoch",
+             "Lease expired; reconcile before acting", "LEASE_EXPIRED", 409)
+    a = db.execute("SELECT * FROM v2_agents WHERE id=?", (aid,)).fetchone()
+    return c, a
+
+
+def evidence(db, w, ref, client=None):
+    row = db.execute("SELECT * FROM v2_records WHERE id=? AND workflow_id=? AND kind='EVIDENCE'",
+                     (ref, w["id"])).fetchone()
+    need(row and (client is None or row["client_id"] == client["id"]), "evidenceRef",
+         "Unknown or unauthorized evidence", "INVALID", 400)
+    return row
+
+
+def prompt_for(db, w, c, corr):
+    ref = string(corr.get("promptId"), "correlation.promptId")
+    p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
+                   (ref, w["id"], c["id"])).fetchone()
+    need(p and corr.get("taskId") == p["task_id"], "correlation.promptId",
+         "Prompt or task correlation mismatch")
+    return p
+
+
+def bump(db, w, client, kind, body):
+    return update(db, w, client["id"], w["state"], kind, body, w["resume_state"])
+
+
+def conversation_operation(db, client, w, body):
+    fields(body, ("workflowId", "agentId", "conversationId", "ownershipEpoch",
+                  "verifiedProviderReference", "evidenceRef", "idempotencyKey", "expectedVersion"))
+    c, _ = owned_conversation(db, client, w, body)
+    reference = string(body["verifiedProviderReference"], "verifiedProviderReference", 2048)
+    evidence(db, w, body["evidenceRef"], client)
+    need(w["state"] not in ("CANCELLED", "FAILED", "COMPLETED"), "workflowId", "Terminal workflow", "CONFLICT", 409)
+    need(c["provider_ref"] in (None, reference), "verifiedProviderReference",
+         "Reference change requires reconciled generation replacement", "CONFLICT", 409)
+    need(not db.execute("SELECT 1 FROM v2_conversations WHERE provider_ref=? AND id<>?",
+                        (reference, c["id"])).fetchone(), "verifiedProviderReference",
+         "Reference already registered", "CONFLICT", 409)
+    db.execute("UPDATE v2_conversations SET provider_ref=? WHERE id=?", (reference, c["id"]))
+    w = bump(db, w, client, "CONVERSATION_REGISTERED", {"conversationId": c["id"], "evidenceRef": body["evidenceRef"]})
+    return {"conversationId": c["id"], "ownershipEpoch": c["epoch"], "version": w["version"]}
+
+
+def lease_operation(db, client, w, body):
+    fields(body, ("workflowId", "agentId", "conversationId", "ownershipEpoch", "action",
+                  "idempotencyKey", "expectedVersion"), ("evidenceRef",))
+    c, _ = owned_conversation(db, client, w, body, fresh=False)
+    epoch = c["epoch"]
+    need(w["state"] not in ("COMPLETED", "FAILED", "CANCELLED"), "workflowId",
+         "Terminal workflow", "CONFLICT", 409)
+    if body["action"] == "RENEW":
+        need(c["expires"] >= time.time(), "ownershipEpoch",
+             "Expired lease requires reconciliation", "LEASE_EXPIRED", 409)
+    elif body["action"] == "RECONCILE":
+        need(c["expires"] < time.time(), "ownershipEpoch",
+             "Reconciliation renewal only for expired leases", "CONFLICT", 409)
+        evidence(db, w, body.get("evidenceRef"), client)
+        # Only the same owner may regain its lease. This never authorizes resend.
+        epoch += 1
+        db.execute("UPDATE v2_prompts SET state='RECONCILING' WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED')",
+                   (c["id"],))
+    else:
+        raise Rejected("INVALID", "action", "Unsupported lease action")
+    expires = time.time() + limit("LEASE_SECONDS", 120)
+    db.execute("UPDATE v2_conversations SET epoch=?,expires=? WHERE id=?", (epoch, expires, c["id"]))
+    w = bump(db, w, client, "OWNERSHIP_RENEWED" if epoch == c["epoch"] else "OWNERSHIP_RECONCILED",
+             {"conversationId": c["id"], "ownershipEpoch": epoch})
+    return {"conversationId": c["id"], "ownershipEpoch": epoch, "expiresAt": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+            "version": w["version"], "retryAllowed": False}
+
+
+def store_record(db, client, w, body):
+    fields(body, ("workflowId", "kind", "content", "idempotencyKey", "expectedVersion"),
+           ("correlation", "stage", "providerMessageId"))
+    kind = body["kind"]
+    content = string(body["content"], "content", 300000)
+    ref, fingerprint = uid(), digest(content)
+    if kind == "EVIDENCE":
+        need(not any(k in body for k in ("correlation", "stage", "providerMessageId")),
+             "kind", "Evidence record has no prompt metadata")
+        db.execute("INSERT INTO v2_records VALUES(?,?,?,?,?,?)",
+                   (ref, w["id"], client["id"], kind, content, fingerprint))
+    else:
+        corr = body.get("correlation")
+        c, a = owned_conversation(db, client, w, corr)
+        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+             "correlation", "Unexpected correlation")
+        if kind == "PROMPT":
+            need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
+                 "workflowId", "New prompt dispatch blocked", "CONFLICT", 409)
+            need("promptId" not in corr and "providerMessageId" not in body, "correlation", "Prompt ID is allocated by server")
+            stage = body.get("stage")
+            expected_stage = {"INITIALIZING": "A_INITIALIZE", "INITIALIZED": "B_INSTRUCTIONS", "READY": "C_WORK"}.get(a["state"])
+            need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
+            need((a["slot"] == "PLANNING" and w["state"] == "PREPARING_TASK_LIST") or
+                 (a["slot"] == "A0" and w["state"] != "PREPARING_TASK_LIST"), "agentId", "Agent not active")
+            task_id = None
+            if w["state"] == "EXECUTING_TASKS":
+                active = db.execute("SELECT id FROM v2_tasks WHERE workflow_id=? AND position=? AND state='ACTIVE'",
+                                    (w["id"], w["cursor"])).fetchone()
+                need(active and corr.get("taskId") == active["id"], "correlation.taskId", "Active task required")
+                task_id = active["id"]
+            else:
+                need("taskId" not in corr, "correlation.taskId", "Task not released")
+            need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+                                (c["id"],)).fetchone(), "prompt", "Unresolved prompt", "CONFLICT", 409)
+            # A stable provider reference is required before non-initialization prompts.
+            need(stage == "A_INITIALIZE" or c["provider_ref"], "conversationId", "Verified conversation required")
+            db.execute("INSERT INTO v2_prompts VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)",
+                       (ref, w["id"], c["id"], task_id, stage, content, fingerprint))
+            w = bump(db, w, client, "PROMPT_PREPARED", {"promptId": ref, "conversationId": c["id"], "stage": stage})
+        elif kind == "RESPONSE":
+            need("stage" not in body, "stage", "Response stage is inherited")
+            p = prompt_for(db, w, c, corr)
+            need(p["state"] in ("SUBMISSION_PENDING", "SUBMITTED", "RECONCILING", "RESPONSE_CAPTURED"),
+                 "promptId", "Prompt has no submission intent")
+            provider = body.get("providerMessageId")
+            if provider is not None:
+                string(provider, "providerMessageId", 500)
+            prior = db.execute("SELECT * FROM v2_responses WHERE prompt_id=? AND fingerprint=?",
+                               (p["id"], fingerprint)).fetchone()
+            if prior:
+                need(prior["provider_message_id"] == provider, "providerMessageId", "Conflicting response metadata", "CONFLICT", 409)
+                ref = prior["id"]
+            else:
+                need(p["state"] != "RESPONSE_CAPTURED", "promptId", "Complete response already recorded", "CONFLICT", 409)
+                db.execute("INSERT INTO v2_responses VALUES(?,?,?,?,?,?,?)",
+                           (ref, w["id"], p["id"], client["id"], content, fingerprint, provider))
+        else:
+            raise Rejected("INVALID", "kind", "Unknown record kind")
+    return {"ref": ref, "fingerprint": fingerprint, "version": w["version"]}
+
+
 def upload(db, client, body):
     fields(body, ("idempotencyKey", "todo", "repository", "baseBranch", "instructions", "policy"))
     need(client["kind"] == "EXTENSION", "actor", "Extension required", "FORBIDDEN", 403)
@@ -210,8 +369,9 @@ def upload(db, client, body):
     db.execute("INSERT INTO v2_inputs VALUES(?,?,?)", (ref, wid, encoded(body["todo"])))
     w = member(db, client, wid)
     event(db, w, client["id"], "TODO_UPLOADED", {"originalInputRef": ref})
+    planning = create_agent(db, wid, desktop["id"], "PLANNING")
     enqueue(db, desktop["id"], wid, "PREPARE_TASK_LIST",
-            {"workflowId": wid, "originalInputRef": ref, "todo": body["todo"],
+            {"workflowId": wid, "originalInputRef": ref, "todo": body["todo"], **planning,
              "repository": repository, "baseBranch": branch, **context})
     return {"workflowId": wid, "originalInputRef": ref, "version": 1}
 
@@ -247,8 +407,87 @@ def apply_message(db, client, body):
          and reserved["kind"] == "MESSAGE", "messageId", "Unknown message reservation", "FORBIDDEN", 403)
     need(not db.execute("SELECT 1 FROM v2_messages WHERE id=?", (mid,)).fetchone(),
          "messageId", "Message already consumed", "CONFLICT", 409)
-    need(not m.get("correlation"), "correlation", "Only workflow-level packets supported in this slice")
-    if kind == "TASK_LIST_SUBMITTED":
+    corr = m.get("correlation", {})
+    if kind in ("PROMPT_SUBMISSION", "AGENT_RESPONSE", "INITIALIZATION_ACK", "INSTRUCTIONS_ACK", "REPOSITORY_READY"):
+        c, a = owned_conversation(db, client, w, corr)
+        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+             "correlation", "Unexpected correlation")
+        prompt = prompt_for(db, w, c, corr)
+        if kind == "PROMPT_SUBMISSION":
+            need(p["promptId"] == prompt["id"] and p["agentId"] == a["id"] and p["conversationId"] == c["id"]
+                 and p["stage"] == prompt["stage"] and p["promptFingerprint"] == prompt["fingerprint"],
+                 "payload", "Submission correlation mismatch")
+            old, observed = prompt["state"], p["submissionState"]
+            transitions = {
+                ("PREPARED", "INTENDED"): "SUBMISSION_PENDING",
+                ("SUBMISSION_PENDING", "CONFIRMED"): "SUBMITTED",
+                ("SUBMISSION_PENDING", "UNCERTAIN"): "RECONCILING",
+                ("SUBMISSION_PENDING", "REJECTED"): "FAILED",
+                ("SUBMITTED", "UNCERTAIN"): "RECONCILING",
+            }
+            target = transitions.get((old, observed))
+            need(target, "payload.submissionState", "Invalid submission transition; reconciliation required", "CONFLICT", 409)
+            if observed == "INTENDED":
+                need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
+                     "workflowId", "Dispatch paused or stopped", "CONFLICT", 409)
+            db.execute("UPDATE v2_prompts SET state=? WHERE id=?", (target, prompt["id"]))
+            w = bump(db, w, client, "PROMPT_SUBMISSION_" + observed, {"promptId": prompt["id"]})
+            result = {"promptState": target}
+        elif kind == "AGENT_RESPONSE":
+            need(p["promptId"] == prompt["id"] and p["agentId"] == a["id"] and p["conversationId"] == c["id"],
+                 "payload", "Response correlation mismatch")
+            response = db.execute("SELECT * FROM v2_responses WHERE id=? AND prompt_id=? AND client_id=?",
+                                  (p["responseRef"], prompt["id"], client["id"])).fetchone()
+            need(response and response["fingerprint"] == p["responseFingerprint"] and
+                 response["provider_message_id"] == p.get("providerMessageId"), "payload.responseRef", "Durable response mismatch")
+            need(p["complete"] and prompt["state"] == "SUBMITTED", "payload.complete",
+                 "Complete confirmed submission required; uncertain responses remain evidence", "CONFLICT", 409)
+            db.execute("UPDATE v2_prompts SET state='RESPONSE_CAPTURED',response_ref=? WHERE id=?",
+                       (response["id"], prompt["id"]))
+            w = bump(db, w, client, "RESPONSE_CAPTURED", {"promptId": prompt["id"], "responseRef": response["id"]})
+            result = {"responseRef": response["id"]}
+        else:
+            need(prompt["state"] == "RESPONSE_CAPTURED" and c["provider_ref"], "correlation", "Verified chat and captured response required")
+            if kind == "INITIALIZATION_ACK":
+                need(prompt["stage"] == "A_INITIALIZE" and a["state"] == "INITIALIZING" and
+                     p["agentId"] == a["id"] and p["conversationId"] == c["id"] and
+                     p["acknowledgedIdentity"] and p["waitConfirmed"], "payload", "Initialization acknowledgment invalid")
+                db.execute("UPDATE v2_agents SET state='INITIALIZED' WHERE id=?", (a["id"],))
+                db.execute("UPDATE v2_conversations SET state='INITIALIZED' WHERE id=?", (c["id"],))
+                w = bump(db, w, client, "INITIALIZATION_CONFIRMED", {"agentId": a["id"]})
+                result = {}
+            elif kind == "INSTRUCTIONS_ACK":
+                need(prompt["stage"] == "B_INSTRUCTIONS" and a["state"] == "INITIALIZED" and
+                     p["agentId"] == a["id"] and p["conversationId"] == c["id"] and p["ready"],
+                     "payload", "Instructions acknowledgment invalid")
+                db.execute("UPDATE v2_agents SET state='READY',instruction_version=? WHERE id=?", (p["instructionVersion"], a["id"]))
+                db.execute("UPDATE v2_conversations SET state='READY' WHERE id=?", (c["id"],))
+                if a["slot"] == "A0" and w["state"] == "INITIALIZING_A0":
+                    w = update(db, w, client["id"], "REPOSITORY_PREFLIGHT", "INSTRUCTIONS_CONFIRMED", {"agentId": a["id"]})
+                else:
+                    w = bump(db, w, client, "INSTRUCTIONS_CONFIRMED", {"agentId": a["id"]})
+                result = {}
+            else:
+                need(a["slot"] == "A0" and a["state"] == "READY" and w["state"] == "REPOSITORY_PREFLIGHT" and
+                     prompt["stage"] == "C_WORK" and p["repository"] == w["repository"] and
+                     p["baseBranch"] == w["base_branch"], "payload", "Repository preflight correlation mismatch")
+                # Until a trusted preflight verifier is integrated, retain the structured report
+                # without releasing execution. A client report is not independent repository verification.
+                need(all(check["result"] == "PASS" for check in p["checks"]), "payload.checks", "Passing checks required")
+                for check in p["checks"]:
+                    evidence(db, w, check["evidenceRef"], client)
+                need(not db.execute("SELECT 1 FROM v2_repository_ready WHERE workflow_id=?", (w["id"],)).fetchone(),
+                     "workflowId", "Preflight report already recorded", "CONFLICT", 409)
+                db.execute("INSERT INTO v2_repository_ready VALUES(?,?,?)", (w["id"], mid, encoded(p)))
+                w = bump(db, w, client, "REPOSITORY_PREFLIGHT_REPORTED", {"messageId": mid})
+                result = {"verificationPending": True}
+    elif kind == "TASK_LIST_SUBMITTED":
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId"}, "correlation", "Planning prompt correlation required")
+        prompt = prompt_for(db, w, c, corr)
+        need(a["slot"] == "PLANNING" and a["state"] == "READY" and c["provider_ref"] and
+             prompt["stage"] == "C_WORK" and prompt["state"] == "RESPONSE_CAPTURED", "correlation",
+             "Verified planning conversation and complete captured response required")
         need(w["state"] == "PREPARING_TASK_LIST", "type", "Planning not active", "CONFLICT", 409)
         need(p["originalInputRef"] == w["input_ref"], "payload.originalInputRef", "Input mismatch")
         prior, ids = set(), []
@@ -270,8 +509,17 @@ def apply_message(db, client, body):
             db.execute("INSERT INTO v2_tasks VALUES(?,?,?,?,?,?)",
                        (tid, w["id"], i, key, encoded(task), "PENDING"))
         w = update(db, w, client["id"], "TASK_LIST_READY", "TASK_LIST_ACCEPTED", {"taskIds": ids})
-        result = {"taskIds": ids, "taskCount": len(ids)}
+        a0 = create_agent(db, w["id"], client["id"], "A0")
+        w = update(db, w, client["id"], "INITIALIZING_A0", "A0_INITIALIZATION_QUEUED", a0)
+        enqueue(db, client["id"], w["id"], "INITIALIZE_A0", {"workflowId": w["id"], **a0})
+        result = {"taskIds": ids, "taskCount": len(ids), "a0": a0}
     elif kind == "BLOCKER":
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId"}, "correlation", "Planning prompt correlation required")
+        prompt = prompt_for(db, w, c, corr)
+        need(a["slot"] == "PLANNING" and a["state"] == "READY" and c["provider_ref"] and
+             prompt["stage"] == "C_WORK" and prompt["state"] == "RESPONSE_CAPTURED", "correlation",
+             "Complete planning response required")
         need(w["state"] == "PREPARING_TASK_LIST", "type", "Only planning blockers supported", "CONFLICT", 409)
         options = {option["optionId"] for option in p["options"]}
         need(len(options) == len(p["options"]) and p["recommendedOptionId"] in options,
@@ -281,6 +529,7 @@ def apply_message(db, client, body):
                    {"blockerMessageId": mid}, w["state"])
         result = {"blockerMessageId": mid}
     elif kind == "USER_DECISION":
+        need(not corr, "correlation", "Decision is workflow scoped")
         need(w["state"] == "WAITING_FOR_USER", "type", "No active planning blocker", "CONFLICT", 409)
         blocker = db.execute("SELECT * FROM v2_blockers WHERE id=? AND workflow_id=? AND decision IS NULL",
                              (p["blockerMessageId"], w["id"])).fetchone()
@@ -337,7 +586,12 @@ def run(db, client, operation, body):
         fields(body, ("workflowId",))
         w = member(db, client, body["workflowId"], desktop=operation != "status")
         if operation == "status":
-            return snapshot(w)
+            agents = db.execute("""SELECT a.id,a.slot,a.state,c.id AS conversation_id,c.epoch,c.expires
+                FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id WHERE a.workflow_id=?""", (w["id"],))
+            return {**snapshot(w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
+                    "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
+                    "leaseExpired": a["expires"] < time.time()} for a in agents],
+                    "taskCount": db.execute("SELECT count(*) FROM v2_tasks WHERE workflow_id=?", (w["id"],)).fetchone()[0]}
         # No task can be released until readiness and acceptance gates are implemented.
         return {**snapshot(w), "task": None, "reason": "EXECUTION_NOT_IMPLEMENTED"}
     if operation == "reserve":
@@ -348,22 +602,20 @@ def run(db, client, operation, body):
         ref = uid()
         db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (ref, w["id"], client["id"], body["kind"]))
         return {"id": ref, "version": w["version"]}
-    if operation == "record":
-        fields(body, ("workflowId", "kind", "content", "idempotencyKey", "expectedVersion"))
-        w = member(db, client, body["workflowId"])
+    if operation in ("record", "conversation", "lease"):
+        w = member(db, client, string(body.get("workflowId"), "workflowId"))
         expected(w, body)
-        need(body["kind"] == "EVIDENCE", "kind", "Prompt/response records require conversation fencing")
-        content = string(body["content"], "content", 20000)
-        ref, fingerprint = uid(), digest(content)
-        db.execute("INSERT INTO v2_records VALUES(?,?,?,?,?,?)",
-                   (ref, w["id"], client["id"], body["kind"], content, fingerprint))
-        return {"ref": ref, "fingerprint": fingerprint, "version": w["version"]}
+        if operation == "record":
+            return store_record(db, client, w, body)
+        if operation == "conversation":
+            return conversation_operation(db, client, w, body)
+        return lease_operation(db, client, w, body)
     if operation == "control":
         fields(body, ("workflowId", "action", "idempotencyKey", "expectedVersion"))
         w = member(db, client, body["workflowId"], desktop=True)
         expected(w, body)
         action = body["action"]
-        if action == "PAUSE" and w["state"] in ("PREPARING_TASK_LIST", "TASK_LIST_READY"):
+        if action == "PAUSE" and w["state"] in ("PREPARING_TASK_LIST", "TASK_LIST_READY", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"):
             w = update(db, w, client["id"], "PAUSED", "WORKFLOW_PAUSED", {}, w["state"])
         elif action == "RESUME" and w["state"] == "PAUSED":
             w = update(db, w, client["id"], w["resume_state"], "WORKFLOW_RESUMED", {})
@@ -375,7 +627,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"upload", "ack", "reserve", "record", "message", "control"}
+MUTATIONS = {"upload", "ack", "reserve", "record", "message", "control", "conversation", "lease"}
 
 
 def dispatch(path, operation, body, token=None):
@@ -386,6 +638,9 @@ def dispatch(path, operation, body, token=None):
         if operation == "register":
             return {"ok": True, **register(db, body)}
         client = auth(db, token)
+        if operation in MUTATIONS or operation == "commands":
+            need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
+                 "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
         if operation in MUTATIONS:
             key = string(body.get("idempotencyKey"), "idempotencyKey")
             fingerprint = digest(encoded(body))
