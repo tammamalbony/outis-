@@ -213,6 +213,126 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(view["recommendedOptionId"], "option-a")
             self.assertEqual(view["options"][1]["consequence"], "Requires a migration.")
 
+    def test_execution_blocker_requires_exact_owner_and_resumes_only_by_decision(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        task = {"sourceTaskKey": "blocked", "title": "Blocked task", "description": "Needs a choice",
+                "dependencies": [], "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                "requiredCapabilities": []}
+        submitted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                      "tasks": [task]}, planning)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        preflight_prompt = self.capture(wid, a0, "C_WORK")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture preflight")
+        preflight = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": evidence["ref"]}]},
+            preflight_prompt)
+        v2.verify_preflight(self.path, wid, preflight["messageId"], preflight["version"])
+        task_id = submitted["taskIds"][0]
+        active_task = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(active_task["taskId"], task_id)
+        a0["taskId"] = task_id
+        plan_prompt = self.capture(wid, a0, "C_WORK")
+        round_id = self.mutate(wid, "reserve", kind="ROUND", taskId=task_id)["id"]
+        worker = {"agentSlot": "A1", "status": "ASSIGNED", "role": "dev", "scope": "fixture",
+                  "workPrompt": "work", "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                  "branch": "worker-one", "allowedFiles": ["src/one.py"]}
+        assignments = [worker, *[{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A2", "A3", "A4", "A5")]]
+        plan = {"taskId": task_id, "roundId": round_id, "strategy": "fixture", "assignments": assignments}
+        started = self.message(wid, "EXECUTION_PLAN", plan, plan_prompt)
+        command = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT")
+        self.call(self.extension, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+        wc = self.initialize(wid, "A1", self.extension, command["payload"])
+        captured = self.capture(wid, wc, "C_WORK", self.extension)
+        blocker = {"question": "Use which implementation?", "why": "Two approaches remain.",
+                   "options": [{"optionId": "use-a", "label": "Approach A", "consequence": "Add one adapter."},
+                               {"optionId": "use-b", "label": "Approach B", "consequence": "Requires a migration."}],
+                   "recommendedOptionId": "use-a", "blockedScope": ["A1 implementation"], "partialWork": "MUST_PAUSE"}
+        rejected = dict(captured)
+        rejected["ownershipEpoch"] += 1
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "BLOCKER", blocker, rejected, self.extension)
+        raised = self.message(wid, "BLOCKER", blocker, captured, self.extension)
+        waiting = self.status(wid)
+        self.assertEqual(waiting["state"], "WAITING_FOR_USER")
+        self.assertEqual(waiting["pendingBlocker"]["scope"], "EXECUTION")
+        self.assertEqual(waiting["pendingBlocker"]["correlation"]["executionId"], started["assignments"][0]["executionId"])
+        desktop_cmd = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                           if c["kind"] == "USER_DECISION_REQUIRED")
+        self.assertEqual(desktop_cmd["payload"]["options"][0]["consequence"], "Add one adapter.")
+        self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
+                     "selectedOptionId": "use-a", "decision": "Proceed with Approach A"})
+        resumed = self.status(wid)
+        self.assertEqual(resumed["state"], "EXECUTING_TASKS")
+        decision_cmd = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                            if c["kind"] == "EXECUTION_DECISION")
+        self.assertEqual(decision_cmd["payload"]["correlation"]["executionId"], started["assignments"][0]["executionId"])
+        self.assertEqual(decision_cmd["payload"]["selectedOptionId"], "use-a")
+        self.assertEqual(decision_cmd["payload"]["continuationStage"], "D_FOLLOW_UP")
+        worker_decision = next(c for c in self.call(self.extension, "commands", {})["commands"]
+                               if c["kind"] == "WORKER_DECISION")
+        self.assertEqual(worker_decision["payload"]["continuationStage"], "D_FOLLOW_UP")
+        wc["blockerMessageId"] = raised["blockerMessageId"]
+        followup = self.capture(wid, wc, "D_FOLLOW_UP", self.extension)
+        owner_status = self.status(wid, self.extension)
+        worker_conversation = next(item for item in owner_status["ownedConversations"]
+                                   if item["conversationId"] == wc["conversationId"])
+        followup_view = next(item for item in worker_conversation["prompts"] if item["promptId"] == followup["promptId"])
+        self.assertEqual(followup_view["blockerMessageId"], raised["blockerMessageId"])
+        history = self.call(self.extension, "commands", {"includeAcknowledged": True})["commands"]
+        historical_decision = next(c for c in history if c["kind"] == "WORKER_DECISION")
+        self.assertFalse(historical_decision["dispatchAllowed"])
+        self.assertEqual(historical_decision["payload"]["blockerMessageId"], raised["blockerMessageId"])
+        result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A1", "agentId": wc["agentId"],
+            "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["resolved fixture"],
+            "remaining": [], "artifacts": [], "checks": [], "blockers": []}, followup, self.extension)
+        self.assertTrue(result["finishCommandQueued"])
+
+    def test_a0_initial_execution_blocker_continues_c_before_allocating_round(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        task = {"sourceTaskKey": "initial-blocker", "title": "Initial decision", "description": "Need user input",
+                "dependencies": [], "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                "requiredCapabilities": []}
+        accepted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                    "tasks": [task]}, planning)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        preflight_prompt = self.capture(wid, a0, "C_WORK")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture preflight")
+        ready = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": evidence["ref"]}]},
+            preflight_prompt)
+        v2.verify_preflight(self.path, wid, ready["messageId"], ready["version"])
+        active = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(active["taskId"], accepted["taskIds"][0])
+        a0["taskId"] = active["taskId"]
+        first_c = self.capture(wid, a0, "C_WORK")
+        blocker = {"question": "Which scope?", "why": "A product choice is needed.",
+                   "options": [{"optionId": "narrow", "label": "Narrow", "consequence": "Less coverage."},
+                               {"optionId": "broad", "label": "Broad", "consequence": "More work."}],
+                   "recommendedOptionId": "narrow", "blockedScope": ["task"], "partialWork": "MUST_PAUSE"}
+        raised = self.message(wid, "BLOCKER", blocker, first_c)
+        waiting = self.status(wid)
+        self.assertEqual(waiting["state"], "WAITING_FOR_USER")
+        self.assertNotIn("roundId", waiting)
+        self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
+                     "selectedOptionId": "narrow", "decision": "Use narrow scope"})
+        decision = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                        if c["kind"] == "EXECUTION_DECISION")
+        self.assertEqual(decision["payload"]["continuationStage"], "C_WORK")
+        self.assertNotIn("roundId", self.status(wid))
+        a0["blockerMessageId"] = raised["blockerMessageId"]
+        continuation = self.capture(wid, a0, "C_WORK")
+        self.assertNotIn("roundId", self.status(wid))
+        round_id = self.mutate(wid, "reserve", kind="ROUND", taskId=active["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        result = self.message(wid, "EXECUTION_PLAN", {"taskId": active["taskId"], "roundId": round_id,
+            "strategy": "No worker needed", "assignments": assignments}, continuation)
+        self.assertEqual(result["roundId"], round_id)
+        self.assertEqual(self.status(wid)["roundId"], round_id)
+
     def test_operator_gated_archive_cleanup(self):
         wid = self.upload()["workflowId"]
         corr = self.planning(wid)
@@ -227,9 +347,45 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(command["payload"]["operation"], "ARCHIVE")
         self.assertNotEqual(command["payload"]["operation"], "DELETE")
         evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed planning chat archived")
+        intent_body = {"workflowId": wid, "cleanupOperationId": command["payload"]["cleanupOperationId"],
+                       "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                       "ownershipEpoch": corr["ownershipEpoch"], "evidenceRef": evidence["ref"],
+                       "idempotencyKey": self.key(), "expectedVersion": self.status(wid)["version"]}
+        intent = self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertTrue(intent["dispatchAllowed"])
+        replay = self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertFalse(replay["dispatchAllowed"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
         result = self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": command["payload"]["cleanupOperationId"],
             "conversationId": corr["conversationId"], "agentId": corr["agentId"],
-            "result": "ARCHIVED", "evidenceRef": evidence["ref"]}, corr)
+            "result": "UNCERTAIN", "evidenceRef": evidence["ref"]}, corr)
+        self.assertEqual(result["state"], "CLEANUP_PENDING")
+        self.assertTrue(result["intentRecorded"])
+        self.assertEqual(self.status(wid)["cleanup"][0]["state"], "UNCERTAIN")
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", evidence["ref"], "")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET epoch=epoch+1 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", evidence["ref"],
+                                 "I independently checked the exact conversation")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET epoch=1 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+            db.execute("INSERT INTO v2_records VALUES(?,?,?,?,?,?)",
+                        ("foreign-evidence", wid, self.other["clientId"], "EVIDENCE", "untrusted", v2.digest("untrusted")))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", "foreign-evidence",
+                                 "I independently checked the exact conversation")
+        result = v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                      self.status(wid)["version"], "ARCHIVED", evidence["ref"],
+                                      "I independently checked the exact conversation")
         self.assertEqual(result["state"], "COMPLETED")
 
     def initialize(self, wid, slot, actor, execution=None):

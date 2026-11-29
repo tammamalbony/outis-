@@ -528,6 +528,9 @@
         "executionId": {
           "$ref": "#/$defs/id"
         },
+        "blockerMessageId": {
+          "$ref": "#/$defs/id"
+        },
         "promptId": {
           "$ref": "#/$defs/id"
         },
