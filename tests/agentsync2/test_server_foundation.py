@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import uuid
 
 from legacy_fixture import seed, snapshot
 from test_protocol_schema import NOW, task
@@ -60,13 +61,58 @@ class ServerFoundationTests(unittest.TestCase):
                          kind="MESSAGE", idempotencyKey=key,
                          expectedVersion=self.state(self.d, workflow)["version"]))["id"]
 
-    def packet(self, workflow, kind, payload, key):
+    def packet(self, workflow, kind, payload, key, correlation=None):
         mid = self.reserve_message(workflow, "reserve-" + key)
         version = self.state(self.d, workflow)["version"]
-        return dict(idempotencyKey=key, expectedVersion=version, message=dict(
+        message = dict(
             schemaVersion="2.0", messageId=mid, type=kind, workflowId=workflow["workflowId"],
             actor=dict(kind="DESKTOP", clientId=self.d["clientId"]), sentAt=NOW,
-            idempotencyKey=key, payload=payload))
+            idempotencyKey=key, payload=payload)
+        if correlation is not None:
+            message["correlation"] = correlation
+        return dict(idempotencyKey=key, expectedVersion=version, message=message)
+
+    def mutate(self, client, workflow, operation, **fields):
+        status = self.state(client, workflow)
+        return self.call(client, operation, dict(workflowId=workflow["workflowId"],
+                    idempotencyKey="qa-" + str(uuid.uuid4()), expectedVersion=status["version"], **fields))
+
+    def capture_planning_stage(self, workflow, correlation, stage):
+        prompt = self.mutate(self.d, workflow, "record", kind="PROMPT", content="QA prompt " + stage,
+                             stage=stage, correlation=correlation)
+        prompt_correlation = {**correlation, "promptId": prompt["ref"]}
+        submission = dict(promptId=prompt["ref"], agentId=correlation["agentId"],
+                          conversationId=correlation["conversationId"], stage=stage,
+                          promptFingerprint=prompt["fingerprint"], submissionState="INTENDED")
+        self.call(self.d, "message", self.packet(workflow, "PROMPT_SUBMISSION", submission,
+                  "intent-" + stage, prompt_correlation))
+        submission["submissionState"] = "CONFIRMED"
+        self.call(self.d, "message", self.packet(workflow, "PROMPT_SUBMISSION", submission,
+                  "confirmed-" + stage, prompt_correlation))
+        response = self.mutate(self.d, workflow, "record", kind="RESPONSE", content="QA response " + stage,
+                               correlation=prompt_correlation)
+        captured = dict(promptId=prompt["ref"], agentId=correlation["agentId"],
+                        conversationId=correlation["conversationId"], responseRef=response["ref"],
+                        responseFingerprint=response["fingerprint"], complete=True, capturedAt=NOW)
+        self.call(self.d, "message", self.packet(workflow, "AGENT_RESPONSE", captured,
+                  "response-" + stage, prompt_correlation))
+        return prompt_correlation
+
+    def ready_planning(self, workflow):
+        agent = self.state(self.d, workflow)["agents"][0]
+        correlation = {key: agent[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        evidence = self.mutate(self.d, workflow, "record", kind="EVIDENCE", content="Verified synthetic planning chat")
+        self.mutate(self.d, workflow, "conversation", **correlation,
+                    verifiedProviderReference="fixture:" + workflow["workflowId"], evidenceRef=evidence["ref"])
+        prompt_correlation = self.capture_planning_stage(workflow, correlation, "A_INITIALIZE")
+        self.call(self.d, "message", self.packet(workflow, "INITIALIZATION_ACK",
+                  dict(agentId=correlation["agentId"], conversationId=correlation["conversationId"],
+                       acknowledgedIdentity=True, waitConfirmed=True), "ack-A", prompt_correlation))
+        prompt_correlation = self.capture_planning_stage(workflow, correlation, "B_INSTRUCTIONS")
+        self.call(self.d, "message", self.packet(workflow, "INSTRUCTIONS_ACK",
+                  dict(agentId=correlation["agentId"], conversationId=correlation["conversationId"],
+                       instructionVersion="qa-v1", ready=True), "ack-B", prompt_correlation))
+        return self.capture_planning_stage(workflow, correlation, "C_WORK")
 
     def rows(self, sql, params=()):
         uri = self.path.resolve().as_uri() + "?mode=ro"
@@ -148,20 +194,22 @@ class ServerFoundationTests(unittest.TestCase):
 
     def test_planning_transaction_rolls_back_invalid_list_then_accepts_order(self):
         workflow = self.upload()
+        correlation = self.ready_planning(workflow)
         payload = dict(originalInputRef=workflow["originalInputRef"],
                        tasks=[task("first"), task("second", ["missing"])])
-        invalid = self.packet(workflow, "TASK_LIST_SUBMITTED", payload, "invalid-list")
+        invalid = self.packet(workflow, "TASK_LIST_SUBMITTED", payload, "invalid-list", correlation)
         before = self.state(self.d, workflow)
+        messages_before = self.rows("SELECT id FROM v2_messages ORDER BY id")
         self.rejected(self.d, "message", invalid, "INVALID")
         self.assertEqual(self.state(self.d, workflow), before)
         self.assertEqual(self.rows("SELECT id FROM v2_tasks"), [])
-        self.assertEqual(self.rows("SELECT id FROM v2_messages"), [])
+        self.assertEqual(self.rows("SELECT id FROM v2_messages ORDER BY id"), messages_before)
         payload["tasks"][1]["dependencies"] = ["first"]
-        valid = self.packet(workflow, "TASK_LIST_SUBMITTED", payload, "valid-list")
+        valid = self.packet(workflow, "TASK_LIST_SUBMITTED", payload, "valid-list", correlation)
         result = self.call(self.d, "message", valid)
         self.assertEqual(result["taskCount"], 2)
         self.assertEqual(result, self.call(self.d, "message", valid))
-        self.assertEqual(result["state"], "TASK_LIST_READY")
+        self.assertEqual(result["state"], "INITIALIZING_A0")
         self.assertEqual(self.rows("SELECT source_key FROM v2_tasks ORDER BY position"),
                          [("first",), ("second",)])
         self.assertEqual(self.rows("SELECT id FROM v2_tasks ORDER BY position"),
