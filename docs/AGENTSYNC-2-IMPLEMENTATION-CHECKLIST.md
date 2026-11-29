@@ -1,0 +1,202 @@
+# AgentSync 2 — Implementation To‑Do List
+
+**Status:** Draft for review. This checklist is based on the pasted “Complete Workflow & Implementation Prompt.” Nothing in this list claims that the repository currently implements these items.
+
+**How we’ll use it:** You can edit this file first. After you approve the scope, we’ll take one unchecked item at a time, inspect the current repository before changing it, agree on any consequential open choice, implement that slice, and record its evidence here. A checked item means its acceptance check passed; it does not mean “code was written.”
+
+## Phase 0 — Confirm scope and baseline
+
+- [x] 0.1 Confirm the repository, branch, and working copy to use.
+- [x] 0.2 Inventory the extension, WPF desktop app, MCP server/plugin, task-preparation skill, docs, and existing tests.
+- [x] 0.3 Compare the actual implementation with the pasted specification; mark each requirement **implemented / partial / missing / conflicting / unverified** with file and evidence.
+- [x] 0.4 Review existing uncommitted work and protect it from accidental overwrite.
+- [x] 0.5 Produce a dependency-ordered gap report and update this checklist to match what the audit finds.
+- [ ] 0.6 Resolve scope and policy choices listed under **Decisions to confirm** before the affected implementation begins.
+
+**Gate:** Reviewed gap report, repository state, and revised checklist. No implementation assumptions are treated as facts before this gate.
+
+## Phase 0 audit result — 2026-11-28
+
+- **Repository:** `tammamalbony/outis-`; default branch `main`; local checkout `C:\Users\SW-13\Desktop\outis-`; baseline `7e66502` (`Move the repository test to the Local MCP bridge tab`). The checkout was clean and matched `origin/main` when inspected.
+- **Inventory:** WXT/TypeScript Chrome extension, WPF Desktop app, Python SQLite local MCP server/plugin, project docs, test suites, and packaged release directories. The source tree also contains an existing Dexie-backed extension workflow/agent system.
+- **Evidence-based comparison:** [Phase 0 gap report](AGENTSYNC-2-PHASE-0-GAP-REPORT.md).
+- **Working-copy protection:** A separate prior audit checkout has unrelated uncommitted changes; it was not used. No repository code or tests were changed/run during this audit.
+- **Next:** Review the decisions under “Decisions to confirm.” Architecture/state contracts are the first implementation dependency.
+## Phase 1 — Architecture, contracts, and migration plan
+
+- [ ] 1.1 Define component boundaries: MCP server owns workflow state; Desktop owns planning/A0 UI control; extension owns assigned browser conversations; MCP plugin is the communication interface.
+- [ ] 1.2 Define workflow/entity identifiers, ownership rules, state machines, event types, and state transitions.
+- [ ] 1.3 Define versioned JSON schemas for plans, worker results, blockers, user decisions, task completion, closeout, cleanup, and recovery.
+- [ ] 1.4 Map existing MCP tools/protocols to required capabilities; specify compatibility adapters instead of duplicating tools.
+- [ ] 1.5 Define durable data model, transaction boundaries, idempotency keys, event history, and migration/backward-compatibility approach.
+- [ ] 1.6 Define extension/desktop authentication, registration, heartbeats, ownership leases, fencing, and scoped permissions.
+- [ ] 1.7 Define configurable capacity limits, timeouts, retry/round limits, and timing settings.
+- [ ] 1.8 Write and review the end-to-end workflow and state diagrams before implementation.
+
+**Gate:** Approved contracts, state model, migration plan, and dependency plan.
+
+## Phase 2 — Durable MCP orchestration foundation
+
+- [ ] 2.1 Add or extend persistent storage for clients, TODO inputs, workflows, tasks/cursor, agents, conversations, prompts/responses, rounds, decisions, repository operations, cleanup, and events.
+- [ ] 2.2 Add migrations, version checks, and safe startup/restart behavior.
+- [ ] 2.3 Implement client registration, independent credentials, heartbeat, ownership leases, and stale-client fencing.
+- [ ] 2.4 Implement durable command/event queues, acknowledgments, idempotency, state-version checks, and duplicate delivery handling.
+- [ ] 2.5 Implement workflow/task/agent/conversation/prompt/round/repository/cleanup state machines with transactional transitions.
+- [ ] 2.6 Persist original TODOs, prompt bodies/fingerprints, complete raw responses/fingerprints, decisions, errors, and recovery evidence.
+- [ ] 2.7 Implement workflow-scoped pause, resume, stop, cancellation, and failure states without affecting unrelated workflows.
+- [ ] 2.8 Add validated, authorized MCP operations for workflow intake, task lists, assignments, responses, blockers, status, recovery, closeout, and cleanup.
+- [ ] 2.9 Add bounded task-specific A0 summaries with references to source records.
+
+**Gate:** Server state survives restart; duplicate requests are safe; state transitions reject stale or unauthorized actions.
+
+## Phase 3 — TODO intake and task preparation
+
+- [ ] 3.1 Extend extension intake to capture TODO content, repository/branch, user instructions, requirements, preferences, permissions, and merge/cleanup policy.
+- [ ] 3.2 Persist each upload and acknowledge it; repeated request IDs must not create duplicate workflows.
+- [ ] 3.3 Route each workflow to an available registered Desktop instance.
+- [ ] 3.4 Create a dedicated planning conversation and invoke the existing task-preparation skill/plugin.
+- [ ] 3.5 Require ordered tasks with IDs, descriptions, dependencies, acceptance criteria, deliverables, capabilities, and repository context.
+- [ ] 3.6 Validate and persist the complete task list; block execution until valid.
+- [ ] 3.7 Pause only the affected workflow when planning needs clarification.
+
+**Gate:** Multiple TODO files become separate, durable workflows with validated task lists.
+
+## Phase 4 — Conversation lifecycle and prompt stages A–E
+
+- [ ] 4.1 Implement stage A initialization: verify empty new chat, send identity/wait prompt, capture stable reference, persist acknowledgment, retain chat.
+- [ ] 4.2 Implement stage B instructions: verify identity/idle state, send versioned role/scope/protocol instructions, validate acknowledgment.
+- [ ] 4.3 Implement stage C work prompts with all correlation IDs, scope, dependencies, branch/worktree, acceptance criteria, and deliverables.
+- [ ] 4.4 Implement stage D follow-ups in the same conversation with prior-round references and bounded retries.
+- [ ] 4.5 Implement stage E finish acknowledgments with files, artifacts, verification, limitations, blockers, and explicit completion status.
+- [ ] 4.6 Persist prompt intent before UI action; record confirmed or uncertain result after it.
+- [ ] 4.7 Use verified URLs/references or a validated fallback; never invent a conversation identity.
+- [ ] 4.8 Preserve production conversations until workflow closeout and authorized cleanup.
+
+**Gate:** A0 and workers can be initialized, instructed, reused, and finished without losing verified conversation identity.
+
+## Phase 5 — Desktop planning and A0 control
+
+- [ ] 5.1 Register Desktop with the server and recover its assigned work after restart.
+- [ ] 5.2 Manage independent planning chats and multiple persistent A0 supervisors.
+- [ ] 5.3 Implement the A0 initialization/instructions lifecycle and persist ownership, identity, reference, acknowledgment, and instruction version.
+- [ ] 5.4 Run repository preflight: accessibility, permissions, branch/commit, setup/version, skills, worktrees, build/tests, conflicts, and protection rules.
+- [ ] 5.5 Prevent duplicate initialization with versioned setup records and repository-level locking.
+- [ ] 5.6 Deliver only the active task, relevant decisions, and needed context to A0.
+- [ ] 5.7 Detect valid protocol packets; save ordinary discussion without treating it as a command.
+- [ ] 5.8 Present blockers with the question, rationale, options, recommendation, consequences, and partial-work status.
+- [ ] 5.9 Recover A0 conversations and reconcile state after Desktop restart.
+
+**Gate:** A workflow cannot start execution before task preparation and repository readiness are accepted.
+
+## Phase 6 — Extension client and worker execution
+
+- [ ] 6.1 Register multiple extension installs/profiles independently and route commands by ownership.
+- [ ] 6.2 Display uploaded workflows, progress, blockers, status, and assigned conversations.
+- [ ] 6.3 Initialize only assigned workers; mark unused slots `NOT_REQUIRED`.
+- [ ] 6.4 Send versioned worker instructions only when needed and wait for acknowledgment before work.
+- [ ] 6.5 Validate A0 plans: all A1–A5 slots, assignments, prompts, dependencies, authorized IDs, repository/file scopes, branches, deliverables, and acceptance criteria.
+- [ ] 6.6 Safely extract/validate JSON; reject malformed, stale, conflicting, cyclic, duplicate, or unauthorized plans; request bounded correction.
+- [ ] 6.7 Dispatch independent work concurrently only within configured capacity and ownership/file-scope rules; honor dependencies and workflow pauses.
+- [ ] 6.8 Confirm actual prompt submission, wait for generation and stable complete response, correlate to the prompt, persist locally and on server before reporting success.
+- [ ] 6.9 Record round outcomes (complete, follow-up, blocked, failed, cancelled, not required); never count failure/blockage as success.
+- [ ] 6.10 Reuse existing workers and A0 for ordinary follow-up rounds.
+
+**Gate:** One workflow’s tasks run sequentially; independent workers/workflows can run concurrently within configured limits.
+
+## Phase 7 — A0 review and task completion
+
+- [ ] 7.1 Submit one consolidated round result referencing every worker response, execution, and artifact.
+- [ ] 7.2 Generate a bounded A0 summary including completed/remaining work, files, branches/commits, tests, errors, blockers, dependencies, conflicts, and next actions.
+- [ ] 7.3 Require A0 to choose `CONTINUE`, `BLOCKED`, `TASK_COMPLETE`, or `TASK_FAILED` with a valid structured packet.
+- [ ] 7.4 For `CONTINUE`, validate the next plan and increment the round without restarting preparation or agents.
+- [ ] 7.5 For `BLOCKED` or `TASK_FAILED`, preserve state and pause/escalate only the affected workflow.
+- [ ] 7.6 Before accepting task completion, verify acceptance criteria, blockers, worker outcomes, finish acknowledgments, artifacts/commits, and test evidence.
+- [ ] 7.7 Let only the server mark a task complete and advance its durable cursor.
+
+**Gate:** No task advances on an unverified A0 completion claim.
+
+## Phase 8 — Repository integration and closeout
+
+- [ ] 8.1 Define isolated worker branches/worktrees, file ownership, and A0-controlled integration.
+- [ ] 8.2 Collect changes and resolve conflicts without losing worker results.
+- [ ] 8.3 Verify required artifacts, full build/test results, outstanding issues, commits, remote synchronization, and pull request state.
+- [ ] 8.4 Enforce configured merge authorization and branch protections; workers cannot merge directly to the target branch.
+- [ ] 8.5 Reconcile uncertain push/PR/merge outcomes against actual remote state before retry.
+- [ ] 8.6 Persist a structured closeout report and enter blocked/waiting-approval state if checks, authorization, or conflicts remain.
+
+**Gate:** Repository outcome is evidenced and accepted before cleanup begins.
+
+## Phase 9 — Recovery and reconciliation
+
+- [ ] 9.1 Reconcile uncertain Send clicks using latest user message, prompt ID/fingerprint, and generation state before retry.
+- [ ] 9.2 Recover provisional submission when Stop appears; recover completed responses without resending.
+- [ ] 9.3 Detect page errors, interrupted generation, missing/partial/unstable responses, and wrong-conversation navigation.
+- [ ] 9.4 Reopen closed tabs from saved references; preserve missing-conversation history and register a verified replacement only after reconciliation.
+- [ ] 9.5 Preserve existing unsent drafts and pause for resolution instead of overwriting.
+- [ ] 9.6 Restore extension, Desktop, and MCP state after restart; recover queues/cursors and reject stale responses.
+- [ ] 9.7 Reconnect after internet loss and reconcile external conversation state before resuming.
+- [ ] 9.8 Pause on usage limits, expired authentication, CAPTCHA, or human verification; require legitimate access restoration.
+- [ ] 9.9 Record late responses as historical evidence; do not apply them to a newer round.
+- [ ] 9.10 Handle invalid JSON, ordinary A0 discussion, unanswered blockers, failed dependencies, unused workers, incomplete results, timeouts, and retry-limit escalation.
+- [ ] 9.11 Recover ownership loss and parallel file conflicts without split-brain writes.
+- [ ] 9.12 Reconcile uncertain repository operations and failed/uncertain conversation deletion before retrying.
+
+**Gate:** Failure injection demonstrates state preservation and safe reconciliation; uncertain external UI actions are never blindly repeated.
+
+## Phase 10 — Security, concurrency, and user interface
+
+- [ ] 10.1 Add configurable concurrency limits at server, Desktop, extension, account, repository, and workflow levels.
+- [ ] 10.2 Enforce independent client credentials, scoped authorization, heartbeat expiry, ownership epochs, and single active execution owner per conversation.
+- [ ] 10.3 Protect secrets; exclude them from prompts, logs, and reports.
+- [ ] 10.4 Treat uploaded content and agent responses as data; validate all plans/tool arguments against workflow scope.
+- [ ] 10.5 Build a Desktop dashboard for clients, workflows, tasks, agents, prompt stage/round, conversations, blockers, recovery, repository, and cleanup.
+- [ ] 10.6 Add controls for start/pause/resume/stop/recover/retry/open chat/respond/approve/view history/export report.
+- [ ] 10.7 Ensure pause stops new dispatch while monitoring current responses; stop preserves and labels running/uncertain work.
+- [ ] 10.8 Add compact extension progress and blocker interface.
+- [ ] 10.9 Make timing configurable and record actual durations for future tuning.
+
+**Gate:** UI reflects durable state and controls cannot bypass server authorization/state rules.
+
+## Phase 11 — Cleanup and workflow completion
+
+- [ ] 11.1 Require all tasks resolved, no active prompts, durable responses/reports, accepted closeout, and allowed policy before cleanup.
+- [ ] 11.2 Send cleanup only to clients owning registered planning/A0/worker conversations.
+- [ ] 11.3 Verify exact conversation identity and idle state before deletion; never touch unrelated chats.
+- [ ] 11.4 Verify and persist each cleanup result; distinguish deleted, archived, present, and uncertain.
+- [ ] 11.5 Recover failed cleanup by reconciliation; retain `CLEANUP_PENDING` until policy requirements pass.
+- [ ] 11.6 Mark workflow `COMPLETED` only after required closeout and cleanup conditions are satisfied.
+
+**Gate:** Cleanup evidence is stored and unrelated conversations remain untouched.
+
+## Phase 12 — Verification, documentation, and release readiness
+
+- [ ] 12.1 Add unit tests for schemas, transitions, idempotency, permissions, scheduling, summaries, and migrations.
+- [ ] 12.2 Add integration tests across server, Desktop, plugin, and extension.
+- [ ] 12.3 Add simulated failure tests for each recovery group in Phase 9.
+- [ ] 12.4 Verify multi-client/multi-workflow scenarios, task ordering, worker dependencies, blockers, retries, restart recovery, and state isolation.
+- [ ] 12.5 Verify repository closeout, unauthorized-merge prevention, uncertain-operation reconciliation, cleanup, and unrelated-chat protection.
+- [ ] 12.6 Run builds and relevant suites for all components; record exact commands and outcomes.
+- [ ] 12.7 Run live smoke checks where supported and clearly mark anything not live-verified.
+- [ ] 12.8 Update `docs/AGENTSYNC-2-WORKFLOW.md`, protocol/tool docs, setup/config docs, diagrams, limitations, and migration guidance.
+- [ ] 12.9 Produce an evidence-based completion report; do not claim features/tests/live checks that were not observed.
+
+**Final gate:** Components communicate, workflow state survives interruption, tasks advance in order, repository results are verified, and cleanup follows the configured policy.
+
+## Decisions to confirm
+
+These are defaults in the pasted prompt, not established repository behavior. We can keep or revise them during review:
+
+- [ ] One persistent A0 supervisor per TODO workflow.
+- [ ] A separate planning conversation prepares the ordered task list.
+- [ ] A1–A5 workers are persistent per workflow and initialized only when needed.
+- [ ] Chrome extension controls workers by default; Desktop worker control is optional.
+- [ ] MCP server is the authoritative workflow-state store; clients keep only recovery journals/temporary state.
+- [ ] Tasks are sequential within one workflow; separate workflows may run concurrently.
+- [ ] Independent workers run in parallel when dependencies, permissions, and isolation allow.
+- [ ] Conversation URL is preferred; verified Desktop reference is fallback.
+- [ ] A0 controls integration; merge happens only when explicitly authorized and repository rules permit.
+- [ ] Cleanup occurs after verified repository closeout; archive is not equivalent to deletion.
+
+## First working session
+
+When you’re ready, start with **Phase 0.1–0.3**: confirm the repository copy, inspect current changes, and produce the evidence-based gap report. We will update this list before any implementation starts.
