@@ -1,0 +1,1565 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tammamalbony/outis-/blob/main/schemas/agentsync-v2-message.schema.json",
+  "title": "AgentSync v2 server message",
+  "description": "Versioned envelope and payload validation for server-mediated AgentSync workflow messages. Workflow-state and authorization checks are additional application requirements.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "messageId",
+    "type",
+    "workflowId",
+    "actor",
+    "sentAt",
+    "payload"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "2.0"
+    },
+    "messageId": {
+      "$ref": "#/$defs/id"
+    },
+    "type": {
+      "enum": [
+        "TASK_LIST_SUBMITTED",
+        "TASK_LIST_ACCEPTED",
+        "INITIALIZATION_ACK",
+        "INSTRUCTIONS_ACK",
+        "REPOSITORY_READY",
+        "EXECUTION_PLAN",
+        "BLOCKER",
+        "USER_DECISION",
+        "PROMPT_SUBMISSION",
+        "AGENT_RESPONSE",
+        "WORKER_RESULT",
+        "ROUND_RESULT",
+        "FOLLOW_UP_PLAN",
+        "FINISH_ACK",
+        "TASK_COMPLETE",
+        "TASK_FAILED",
+        "REPOSITORY_CLOSEOUT",
+        "CLEANUP_RESULT",
+        "RECOVERY_REPORT",
+        "STATUS_REQUEST",
+        "STATUS_RESPONSE"
+      ]
+    },
+    "workflowId": {
+      "$ref": "#/$defs/id"
+    },
+    "actor": {
+      "$ref": "#/$defs/actor"
+    },
+    "sentAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "idempotencyKey": {
+      "$ref": "#/$defs/id"
+    },
+    "correlation": {
+      "$ref": "#/$defs/correlation"
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "TASK_LIST_SUBMITTED"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/taskListSubmission"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "TASK_LIST_ACCEPTED"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/taskListAccepted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "INITIALIZATION_ACK"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/agentAck"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "INSTRUCTIONS_ACK"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/instructionsAck"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "REPOSITORY_READY"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/repositoryReady"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "EXECUTION_PLAN"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/executionPlan"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "BLOCKER"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/blocker"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "USER_DECISION"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/userDecision"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "PROMPT_SUBMISSION"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/promptSubmission"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "AGENT_RESPONSE"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/agentResponse"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "WORKER_RESULT"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/workerResult"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "ROUND_RESULT"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/roundResult"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "FOLLOW_UP_PLAN"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/followUpPlan"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "FINISH_ACK"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/finishAck"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "TASK_COMPLETE"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/taskComplete"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "TASK_FAILED"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/taskFailed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "REPOSITORY_CLOSEOUT"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/repositoryCloseout"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "CLEANUP_RESULT"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/cleanupResult"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "RECOVERY_REPORT"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/recoveryReport"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "STATUS_REQUEST"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/statusRequest"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "STATUS_RESPONSE"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/statusResponse"
+          }
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000
+    },
+    "textList": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "kind",
+        "clientId"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "SERVER",
+            "DESKTOP",
+            "EXTENSION",
+            "PLANNING_AGENT",
+            "SUPERVISOR",
+            "WORKER",
+            "USER"
+          ]
+        },
+        "clientId": {
+          "$ref": "#/$defs/id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "correlation": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "roundId": {
+          "$ref": "#/$defs/id"
+        },
+        "executionId": {
+          "$ref": "#/$defs/id"
+        },
+        "blockerMessageId": {
+          "$ref": "#/$defs/id"
+        },
+        "promptId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "ownershipEpoch": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "sourceTaskKey",
+        "title",
+        "description",
+        "dependencies",
+        "acceptanceCriteria",
+        "deliverables",
+        "requiredCapabilities"
+      ],
+      "properties": {
+        "sourceTaskKey": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "description": {
+          "$ref": "#/$defs/text"
+        },
+        "dependencies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "acceptanceCriteria": {
+          "$ref": "#/$defs/textList"
+        },
+        "deliverables": {
+          "$ref": "#/$defs/textList"
+        },
+        "requiredCapabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          }
+        },
+        "repositoryContext": {
+          "type": "object",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "baseBranch": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "taskListSubmission": {
+      "type": "object",
+      "required": [
+        "originalInputRef",
+        "tasks"
+      ],
+      "properties": {
+        "originalInputRef": {
+          "$ref": "#/$defs/id"
+        },
+        "tasks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/task"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "taskListAccepted": {
+      "type": "object",
+      "required": [
+        "taskIds",
+        "taskCount"
+      ],
+      "properties": {
+        "taskIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "taskCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "additionalProperties": false
+    },
+    "agentAck": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "conversationId",
+        "acknowledgedIdentity",
+        "waitConfirmed"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "acknowledgedIdentity": {
+          "type": "boolean"
+        },
+        "waitConfirmed": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "instructionsAck": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "conversationId",
+        "instructionVersion",
+        "ready"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "instructionVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "ready": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "repositoryReady": {
+      "type": "object",
+      "required": [
+        "repository",
+        "baseBranch",
+        "baseCommit",
+        "checks"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "baseBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "baseCommit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/checkEvidence"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "checkEvidence": {
+      "type": "object",
+      "required": [
+        "name",
+        "result",
+        "evidenceRef"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "result": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "BLOCKED",
+            "NOT_RUN"
+          ]
+        },
+        "evidenceRef": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "assignment": {
+      "type": "object",
+      "required": [
+        "agentSlot",
+        "status"
+      ],
+      "properties": {
+        "agentSlot": {
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4",
+            "A5"
+          ]
+        },
+        "status": {
+          "enum": [
+            "ASSIGNED",
+            "NOT_REQUIRED"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "scope": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "dependencies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "A1",
+              "A2",
+              "A3",
+              "A4",
+              "A5"
+            ]
+          }
+        },
+        "allowedFiles": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        },
+        "branch": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "initializationPrompt": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "instructionsPrompt": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "workPrompt": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "acceptanceCriteria": {
+          "$ref": "#/$defs/textList"
+        },
+        "deliverables": {
+          "$ref": "#/$defs/textList"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ASSIGNED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "role",
+              "scope",
+              "workPrompt",
+              "acceptanceCriteria",
+              "deliverables"
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "executionPlan": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "roundId",
+        "strategy",
+        "assignments"
+      ],
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "roundId": {
+          "$ref": "#/$defs/id"
+        },
+        "strategy": {
+          "$ref": "#/$defs/text"
+        },
+        "assignments": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/assignment"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "blockerOption": {
+      "type": "object",
+      "required": [
+        "optionId",
+        "label",
+        "consequence"
+      ],
+      "properties": {
+        "optionId": {
+          "$ref": "#/$defs/id"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "consequence": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "blocker": {
+      "type": "object",
+      "required": [
+        "question",
+        "why",
+        "options",
+        "recommendedOptionId",
+        "blockedScope",
+        "partialWork"
+      ],
+      "properties": {
+        "question": {
+          "$ref": "#/$defs/text"
+        },
+        "why": {
+          "$ref": "#/$defs/text"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/blockerOption"
+          }
+        },
+        "recommendedOptionId": {
+          "$ref": "#/$defs/id"
+        },
+        "blockedScope": {
+          "$ref": "#/$defs/textList"
+        },
+        "partialWork": {
+          "enum": [
+            "CAN_CONTINUE",
+            "MUST_PAUSE"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "userDecision": {
+      "type": "object",
+      "required": [
+        "blockerMessageId",
+        "selectedOptionId",
+        "decision"
+      ],
+      "properties": {
+        "blockerMessageId": {
+          "$ref": "#/$defs/id"
+        },
+        "selectedOptionId": {
+          "$ref": "#/$defs/id"
+        },
+        "decision": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "promptSubmission": {
+      "type": "object",
+      "required": [
+        "promptId",
+        "agentId",
+        "conversationId",
+        "stage",
+        "promptFingerprint",
+        "submissionState"
+      ],
+      "properties": {
+        "promptId": {
+          "$ref": "#/$defs/id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "stage": {
+          "enum": [
+            "A_INITIALIZE",
+            "B_INSTRUCTIONS",
+            "C_WORK",
+            "D_FOLLOW_UP",
+            "E_FINISH"
+          ]
+        },
+        "promptFingerprint": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "submissionState": {
+          "enum": [
+            "INTENDED",
+            "CONFIRMED",
+            "UNCERTAIN",
+            "REJECTED"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "agentResponse": {
+      "type": "object",
+      "required": [
+        "promptId",
+        "agentId",
+        "conversationId",
+        "responseRef",
+        "responseFingerprint",
+        "complete",
+        "capturedAt"
+      ],
+      "properties": {
+        "promptId": {
+          "$ref": "#/$defs/id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "providerMessageId": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "responseRef": {
+          "$ref": "#/$defs/id"
+        },
+        "responseFingerprint": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "capturedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "required": [
+        "kind",
+        "reference",
+        "description"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "FILE",
+            "COMMIT",
+            "BRANCH",
+            "PULL_REQUEST",
+            "TEST_REPORT",
+            "OTHER"
+          ]
+        },
+        "reference": {
+          "$ref": "#/$defs/id"
+        },
+        "description": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "workerResult": {
+      "type": "object",
+      "required": [
+        "agentSlot",
+        "outcome",
+        "completed",
+        "remaining",
+        "artifacts",
+        "checks",
+        "blockers"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "executionId": {
+          "$ref": "#/$defs/id"
+        },
+        "outcome": {
+          "enum": [
+            "WORK_COMPLETE",
+            "FOLLOW_UP_REQUIRED",
+            "BLOCKED",
+            "FAILED",
+            "CANCELLED",
+            "NOT_REQUIRED"
+          ]
+        },
+        "completed": {
+          "$ref": "#/$defs/textList"
+        },
+        "remaining": {
+          "$ref": "#/$defs/textList"
+        },
+        "artifacts": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/artifact"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/checkEvidence"
+          }
+        },
+        "blockers": {
+          "$ref": "#/$defs/textList"
+        },
+        "agentSlot": {
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4",
+            "A5"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "not": {
+                  "const": "NOT_REQUIRED"
+                }
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "agentId",
+              "executionId"
+            ]
+          }
+        }
+      ]
+    },
+    "roundResult": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "roundId",
+        "outcomes",
+        "summaryRef"
+      ],
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "roundId": {
+          "$ref": "#/$defs/id"
+        },
+        "outcomes": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": {
+            "$ref": "#/$defs/workerResult"
+          }
+        },
+        "summaryRef": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "followUpPlan": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "previousRoundId",
+        "nextRoundId",
+        "plan"
+      ],
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "previousRoundId": {
+          "$ref": "#/$defs/id"
+        },
+        "nextRoundId": {
+          "$ref": "#/$defs/id"
+        },
+        "plan": {
+          "$ref": "#/$defs/executionPlan"
+        }
+      },
+      "additionalProperties": false
+    },
+    "finishAck": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "executionId",
+        "scopeComplete",
+        "completed",
+        "remaining",
+        "limitations",
+        "blockers"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "executionId": {
+          "$ref": "#/$defs/id"
+        },
+        "scopeComplete": {
+          "type": "boolean"
+        },
+        "completed": {
+          "$ref": "#/$defs/textList"
+        },
+        "remaining": {
+          "$ref": "#/$defs/textList"
+        },
+        "artifacts": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/artifact"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/checkEvidence"
+          }
+        },
+        "limitations": {
+          "$ref": "#/$defs/textList"
+        },
+        "blockers": {
+          "$ref": "#/$defs/textList"
+        }
+      },
+      "additionalProperties": false
+    },
+    "taskComplete": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "acceptanceResults",
+        "finishAckMessageIds",
+        "evidenceRefs"
+      ],
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "acceptanceResults": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": [
+              "criterion",
+              "passed",
+              "evidenceRef"
+            ],
+            "properties": {
+              "criterion": {
+                "$ref": "#/$defs/text"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "evidenceRef": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "finishAckMessageIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "taskFailed": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "reason",
+        "remaining",
+        "blockers"
+      ],
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/id"
+        },
+        "reason": {
+          "$ref": "#/$defs/text"
+        },
+        "remaining": {
+          "$ref": "#/$defs/textList"
+        },
+        "blockers": {
+          "$ref": "#/$defs/textList"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "repositoryCloseout": {
+      "type": "object",
+      "required": [
+        "repository",
+        "baseBranch",
+        "headBranch",
+        "headCommit",
+        "pullRequest",
+        "merge",
+        "checks",
+        "blockers"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "baseBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "headBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "headCommit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "pullRequest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 500
+        },
+        "merge": {
+          "enum": [
+            "NOT_AUTHORIZED",
+            "NOT_MERGED",
+            "MERGED",
+            "BLOCKED"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/checkEvidence"
+          }
+        },
+        "blockers": {
+          "$ref": "#/$defs/textList"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cleanupResult": {
+      "type": "object",
+      "required": [
+        "cleanupOperationId",
+        "conversationId",
+        "agentId",
+        "result",
+        "evidenceRef"
+      ],
+      "properties": {
+        "cleanupOperationId": {
+          "$ref": "#/$defs/id"
+        },
+        "conversationId": {
+          "$ref": "#/$defs/id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/id"
+        },
+        "result": {
+          "enum": [
+            "DELETED",
+            "ARCHIVED",
+            "PRESENT",
+            "FAILED",
+            "UNCERTAIN"
+          ]
+        },
+        "evidenceRef": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "recoveryReport": {
+      "type": "object",
+      "required": [
+        "scope",
+        "action",
+        "outcome",
+        "evidenceRefs",
+        "retryAllowed"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "CLIENT",
+            "WORKFLOW",
+            "TASK",
+            "AGENT",
+            "CONVERSATION",
+            "PROMPT",
+            "REPOSITORY",
+            "CLEANUP"
+          ]
+        },
+        "action": {
+          "$ref": "#/$defs/text"
+        },
+        "outcome": {
+          "enum": [
+            "RECONCILED",
+            "RESUMED",
+            "BLOCKED",
+            "FAILED",
+            "UNCERTAIN"
+          ]
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "retryAllowed": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "statusRequest": {
+      "type": "object",
+      "required": [
+        "scope"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "WORKFLOW",
+            "TASK",
+            "AGENT",
+            "CLIENT"
+          ]
+        },
+        "entityId": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "statusResponse": {
+      "type": "object",
+      "required": [
+        "scope",
+        "entityId",
+        "state",
+        "stateVersion",
+        "observedAt"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "WORKFLOW",
+            "TASK",
+            "AGENT",
+            "CLIENT"
+          ]
+        },
+        "entityId": {
+          "$ref": "#/$defs/id"
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "stateVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

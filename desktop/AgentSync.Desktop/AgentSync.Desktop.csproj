@@ -12,8 +12,7 @@
   <ItemGroup>
     <Resource Include="Assets\AgentSync.ico;Assets\agentsync-logo.png" />
     <Content Include="..\..\local-mcp-test-plugin\server\server.py;..\..\local-mcp-test-plugin\server\dashboard.py;..\..\local-mcp-test-plugin\server\workflow.py;..\..\local-mcp-test-plugin\server\test_repository_run.py;..\..\local-mcp-test-plugin\server\dashboard.html;..\..\local-mcp-test-plugin\server\agentsync-logo.png" Link="Server\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <!-- Present after Agent 1 integration; source-only build remains possible on the isolated branch. -->
-    <Content Include="..\..\local-mcp-test-plugin\server\orchestrator.py" Condition="Exists('..\..\local-mcp-test-plugin\server\orchestrator.py')" Link="Server\orchestrator.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\local-mcp-test-plugin\server\orchestrator.py" Link="Server\orchestrator.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\schemas\agentsync-v2-message.schema.json" Link="Server\schemas\agentsync-v2-message.schema.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

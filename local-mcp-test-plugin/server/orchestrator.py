@@ -758,7 +758,10 @@ def validate_message(message):
     # Fail closed if dependency/schema is unavailable, especially packaged legacy builds.
     try:
         from jsonschema import Draft202012Validator, FormatChecker
-        schema_path = Path(__file__).resolve().parents[2] / "schemas" / "agentsync-v2-message.schema.json"
+        module = Path(__file__).resolve()
+        schema_path = module.parent / "schemas" / "agentsync-v2-message.schema.json"
+        if not schema_path.is_file():
+            schema_path = module.parents[2] / "schemas" / schema_path.name
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         checker = FormatChecker()
         if "date-time" not in checker.checkers:

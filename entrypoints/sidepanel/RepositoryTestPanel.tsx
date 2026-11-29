@@ -100,6 +100,7 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
   const [run, setRun] = useState<Run>();
   const [loaded, setLoaded] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
   const [checkedAt, setCheckedAt] = useState<Date>();
@@ -128,7 +129,7 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
   }, []);
 
   useEffect(() => {
-    if (!id || starting || phase === 'verified') return;
+    if (!id || starting || startFailed || phase === 'verified') return;
     let active = true;
     let timer: number | undefined;
     const refresh = async () => {
@@ -154,12 +155,13 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
     };
     void refresh();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [id, starting, phase, verification, refreshKey]);
+  }, [id, starting, startFailed, phase, verification, refreshKey]);
 
   async function start() {
     if (actionInProgress.current) return;
     actionInProgress.current = true;
     setStarting(true);
+    setStartFailed(false);
     setChecking(false);
     setError('');
     try {
@@ -180,6 +182,7 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
       record(`Start failed — ${message}`);
+      setStartFailed(true);
       setError(message);
     } finally {
       actionInProgress.current = false;
@@ -194,7 +197,7 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
       `Repository: ${repo}`,
       `Run ID: ${id ?? 'Not assigned'}`,
       `Progress: ${completed} of ${steps.length} steps confirmed`,
-      `Server state: ${phase ?? (starting ? 'Starting' : 'Waiting to start')}`,
+      `Server state: ${phase ?? (starting ? 'Starting' : startFailed ? 'Start failed' : 'Waiting to start')}`,
       `Last successful check: ${checkedAt?.toISOString() ?? 'None'}`,
       `Current action: ${nextAction(run, starting)}`,
       ...(error ? [`Error: ${error}`] : []),
@@ -238,7 +241,7 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
     <progress aria-label="Repository test progress" value={completed} max={steps.length}/>
     <div className="repository-wizard-status" role="status">
       <strong>{phase === 'verified' ? 'Verified on GitHub' : verification === 'failed' ? 'Result failed validation' :
-        starting ? 'Starting' : phase === 'task_available' ? 'Watching GitHub' : phase ? 'Action needed' : 'Ready to start'}</strong>
+        starting ? 'Starting' : startFailed ? 'Start failed' : phase === 'task_available' ? 'Watching GitHub' : phase ? 'Action needed' : 'Ready to start'}</strong>
       <span>{nextAction(run, starting)}</span>
       {checkedAt && <small>Last checked {checkedAt.toLocaleTimeString()}</small>}
     </div>
