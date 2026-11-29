@@ -36,6 +36,7 @@ internal static class Program
         CheckA0ExecutionContinuation();
         CheckA0RoundReviewPackets();
         CheckA0RepositoryCloseoutPacket();
+        CheckDesktopArchiveGuards();
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
@@ -356,6 +357,30 @@ internal static class Program
         RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("0123456789012345678901234567890123456789", "abc", StringComparison.Ordinal), "owner/repo", "main"),
             "Closeout requires a full commit ID.");
         Console.WriteLine("PASS A0 repository closeout: scoped report, observed checks, commit ID, and merge gate.");
+    }
+
+    private static void CheckDesktopArchiveGuards()
+    {
+        var chat = new DesktopChat.ConversationSnapshot("exact-title", false, "exact prompt", "exact reply", true, "");
+        Require(ProductionConversation.MatchesArchiveTarget(chat, "exact-title", "exact prompt", "exact reply"),
+            "The archive target must match the complete latest durable turn.");
+        Require(!ProductionConversation.MatchesArchiveTarget(chat with { LastResponse = "other reply" },
+            "exact-title", "exact prompt", "exact reply"), "A matching title and prompt are insufficient.");
+        Require(!ProductionConversation.MatchesArchiveTarget(chat with { Title = "another-title" },
+            "exact-title", "exact prompt", "exact reply"), "The registered title must match.");
+        using var receipt = JsonDocument.Parse("""
+            {"dispatchAllowed":true,"operation":"ARCHIVE","cleanupOperationId":"op","conversationId":"chat","ownershipEpoch":2}
+            """);
+        Require(ProductionConversationRunner.AllowsArchiveAttempt(receipt.RootElement, "op", "chat", 2),
+            "An exact fresh archive receipt permits one attempt.");
+        Require(!ProductionConversationRunner.AllowsArchiveAttempt(receipt.RootElement, "op", "chat", 1),
+            "A different ownership epoch cannot authorize archive.");
+        using var replay = JsonDocument.Parse("""
+            {"dispatchAllowed":true,"replayed":true,"operation":"ARCHIVE","cleanupOperationId":"op","conversationId":"chat","ownershipEpoch":2}
+            """);
+        Require(!ProductionConversationRunner.AllowsArchiveAttempt(replay.RootElement, "op", "chat", 2),
+            "Even a replay carrying an affirmative flag cannot authorize archive.");
+        Console.WriteLine("PASS Desktop archive: exact title and latest turn, fenced receipt, and replay rejection.");
     }
 
     private static void RequireThrows(Action action, string message)

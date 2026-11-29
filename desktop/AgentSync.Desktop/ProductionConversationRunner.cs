@@ -98,6 +98,11 @@ internal sealed class ProductionConversationRunner
         if (!command.TryGetProperty("dispatchAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True)
             throw new IOException("Server did not authorize this command. Refresh; do not act from stale metadata.");
         var kind = WorkflowV2Client.RequiredString(command, "kind");
+        if (kind == "CLEANUP_CONVERSATION")
+        {
+            await RunArchiveAsync(command);
+            return;
+        }
         if (kind == "PLANNING_DECISION")
         {
             await RunPlanningDecisionAsync(command);
@@ -142,6 +147,84 @@ internal sealed class ProductionConversationRunner
         }
 
         await FinishPlanningAsync(command, owned, planning, instructions.Body, instructionCheckpoint.Response!, null);
+    }
+
+    internal static bool AllowsArchiveAttempt(JsonElement receipt, string operationId, string conversationId, long epoch) =>
+        receipt.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True &&
+        (!receipt.TryGetProperty("replayed", out var replayed) || replayed.ValueKind == JsonValueKind.False) &&
+        WorkflowV2Client.RequiredString(receipt, "operation") == "ARCHIVE" &&
+        WorkflowV2Client.RequiredString(receipt, "cleanupOperationId") == operationId &&
+        WorkflowV2Client.RequiredString(receipt, "conversationId") == conversationId &&
+        receipt.GetProperty("ownershipEpoch").GetInt64() == epoch;
+
+    private async Task RunArchiveAsync(JsonElement command)
+    {
+        var workflowId = WorkflowV2Client.RequiredString(command, "workflowId");
+        var payload = command.GetProperty("payload");
+        var operationId = WorkflowV2Client.RequiredString(payload, "cleanupOperationId");
+        var conversationId = WorkflowV2Client.RequiredString(payload, "conversationId");
+        var agentId = WorkflowV2Client.RequiredString(payload, "agentId");
+        var epoch = payload.GetProperty("ownershipEpoch").GetInt64();
+        var status = await StatusAsync(workflowId);
+        if (WorkflowV2Client.RequiredString(status, "state") != "CLEANUP_PENDING" ||
+            WorkflowV2Client.RequiredString(payload, "operation") != "ARCHIVE" ||
+            WorkflowV2Client.RequiredString(payload, "workflowId") != workflowId || epoch < 1)
+            throw new IOException("The workflow has no matching archive command.");
+
+        var agent = status.GetProperty("agents").EnumerateArray().Single(item =>
+            WorkflowV2Client.RequiredString(item, "agentId") == agentId);
+        var owned = new OwnedDesktopConversation(workflowId, agentId, conversationId, epoch,
+            WorkflowV2Client.RequiredString(agent, "slot"));
+        var correlation = owned.Correlation();
+        var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
+            WorkflowV2Client.RequiredString(item, "conversationId") == conversationId &&
+            WorkflowV2Client.RequiredString(item, "agentId") == agentId &&
+            item.GetProperty("ownershipEpoch").GetInt64() == epoch &&
+            item.GetProperty("leaseExpired").ValueKind == JsonValueKind.False);
+        var title = RegisteredTitle(conversation);
+        var last = conversation.GetProperty("prompts").EnumerateArray().First();
+        if (WorkflowV2Client.RequiredString(last, "state") != "RESPONSE_CAPTURED")
+            throw new IOException("The most recent Desktop turn has no captured response.");
+        var prompt = await ReadWholeRecordAsync(workflowId, "PROMPT", WorkflowV2Client.RequiredString(last, "promptId"));
+        var response = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(last, "responseRef"));
+        var target = await Task.Run(() => ProductionConversation.ObserveArchiveTarget(title, prompt, response), cancellationToken);
+        if (target is null)
+            throw new IOException("The owned chat could not be uniquely verified as idle with an empty composer. Open it safely and retry.");
+
+        var observed = await protocol.RecordEvidenceAsync(operationId + ":archive-target", workflowId,
+            $"Exact Desktop title and latest durable turn matched with an idle empty composer. Conversation: {conversationId}. Epoch: {epoch}.",
+            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
+        // Use the server response directly. A cached first receipt could otherwise authorize a second invocation.
+        var receipt = await client.CallAsync("cleanup_intent", new
+        {
+            workflowId, cleanupOperationId = operationId, agentId, conversationId, ownershipEpoch = epoch,
+            evidenceRef = observed.Reference, expectedVersion = observed.Version, idempotencyKey = operationId + ":desktop-archive"
+        }, cancellationToken);
+        if (!AllowsArchiveAttempt(receipt, operationId, conversationId, epoch))
+            throw new IOException("No fresh one-use archive authorization. Reconcile the operation with the provider.");
+
+        var archived = await Task.Run(async () =>
+        {
+            var request = DesktopChat.RunCurrentChatCommand(target, archive: true, guardedArchive: true);
+            if (!request.StartsWith("Archive requested", StringComparison.Ordinal)) return false;
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                if (DesktopChat.CheckArchiveNotice(title)) return true;
+                await Task.Delay(200, cancellationToken);
+            }
+            return false;
+        }, cancellationToken);
+        var outcome = archived ? "ARCHIVED" : "UNCERTAIN";
+        var evidence = await protocol.RecordEvidenceAsync(operationId + ":archive-outcome", workflowId,
+            archived ? "The verified Desktop chat left the active view and ChatGPT showed an archive notice."
+                     : "Archive intent was recorded, but Desktop could not verify the result. Operator reconciliation is required.",
+            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
+        await protocol.MessageAsync(operationId + ":archive-result", workflowId, "CLEANUP_RESULT",
+            new { cleanupOperationId = operationId, conversationId, agentId, result = outcome, evidenceRef = evidence.Reference },
+            correlation, evidence.Version, cancellationToken);
+        await Acknowledge(command);
+        await report(archived ? "Desktop archive confirmed and recorded." :
+            "Desktop archive outcome is uncertain. Check ChatGPT and reconcile the existing operation before proceeding.");
     }
 
     internal async Task RunA0ActiveTaskPlanAsync(string workflowId)

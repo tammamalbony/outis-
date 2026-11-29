@@ -8,7 +8,7 @@
 
 - **Server:** durable SQLite orchestration, client credentials, scoped commands, task validation/cursor, prompt and response records, recovery fencing, bounded A0 summaries, operator-gated verification, and ARCHIVE-only cleanup are implemented on `agentsync2/server-orchestrator`. MCP identity is process-bound rather than bound to an A0 conversation; automatic recovery and independent external-evidence verification remain limited. Selected execution blockers have scoped decision and continuation coverage.
 - **Extension:** TODO intake, worker A–E, server leases, response persistence, uncertain-send recovery, one-use worker blocker continuations, and owner/epoch-gated ARCHIVE cleanup are implemented on `agentsync2/extension-workers`. Live Chrome/provider and repository closeout behavior remain unverified or unsupported.
-- **Desktop:** planning and A0 guided conversation runner, blocker decisions, active-task plan, round review, D_FOLLOW_UP, and E_FINISH/TASK_COMPLETE reporting across rounds are implemented on `agentsync2/desktop-orchestration`. Trusted preflight and task verification remain local operator gates; Desktop-owned cleanup, exact-title rename automation, and live provider behavior remain open.
+- **Desktop:** planning and A0 guided conversation runner, blocker decisions, active-task plan, round review, D_FOLLOW_UP, and E_FINISH/TASK_COMPLETE reporting across rounds are implemented on `agentsync2/desktop-orchestration`. Trusted preflight and task verification remain local operator gates; Desktop handles authorized archive for its owned conversations. Exact-title rename automation and live provider behavior remain open.
 - **QA:** schema, dispatcher, worker recovery, and Desktop fixture checks are on the integrated branch. The complete live multi-client workflow and real cleanup are still open.
 - **Evidence:** [integrated test results and limits](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 
@@ -187,7 +187,7 @@
 
 ## Phase 11 — Cleanup and workflow completion
 
-**Audit evidence.** The server checks unresolved tasks/prompts and pending closeout and queues archive by exact owner and epoch. Verified closeout follows the recorded policy. RETAIN completes without cleanup, ARCHIVE_AFTER_CLOSEOUT requires explicit selection, and DELETE_AFTER_CLOSEOUT stays pending. Server tests cover these cases and reject previously queued archive commands when the policy disallows them. Chrome has exact-URL archive checks and persists results. Desktop-owned cleanup, deletion and live archive verification remain open.
+**Audit evidence.** The server checks unresolved tasks/prompts and pending closeout and queues archive by exact owner and epoch. Verified closeout follows the recorded policy. RETAIN completes without cleanup, ARCHIVE_AFTER_CLOSEOUT requires explicit selection, and DELETE_AFTER_CLOSEOUT stays pending. Server tests cover these cases and reject previously queued archive commands when the policy disallows them. Chrome has exact-URL archive checks and persists results. Desktop verifies the exact registered title, latest durable turn and idle empty composer before consuming a one-use archive authorization. Deletion and live archive verification remain open.
 
 - [ ] 11.1 Require all tasks resolved, no active prompts, durable responses/reports, accepted closeout, and allowed policy before cleanup.
 - [ ] 11.2 Send cleanup only to clients owning registered planning/A0/worker conversations.
@@ -244,4 +244,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Completion report
 
-The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes verifying repository integration and closeout against a live repository, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
+The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes verifying repository integration and closeout against a live repository, and proving the end-to-end workflow with dedicated live clients. Deletion still requires implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.

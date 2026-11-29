@@ -112,7 +112,7 @@ public partial class MainWindow
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
-        Section("Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Cleanup is not exposed by the current server API.", 12, Muted), workflowSelector, buttons, workflowDetail),
+        Section("Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Approved Desktop archive commands appear in the owned command queue.", 12, Muted), workflowSelector, buttons, workflowDetail),
             Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
@@ -286,11 +286,11 @@ public partial class MainWindow
                 item.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True);
             if (command.ValueKind != JsonValueKind.Object)
             {
-                Feedback.Text = "No dispatchable Desktop planning/A0 command is available. Worker assignments are extension-owned.";
+                Feedback.Text = "No dispatchable Desktop planning, A0, or archive command is available.";
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;

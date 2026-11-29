@@ -67,11 +67,24 @@ internal static partial class DesktopChat
         return result.Ready ? "Chat actions requested in ChatGPT." : result.Result;
     }
 
-    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false, bool confirmTestDeletion = false)
+    internal static bool CanArchiveObservedChat(ConversationSnapshot expected)
     {
+        var snapshot = Observe();
+        var composer = ReadCurrentComposer();
+        return snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" &&
+            snapshot.Conversation == expected && ReadCurrentConversation() == expected &&
+            snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" &&
+            composer.Supported && composer.Detail == "";
+    }
+
+    internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false,
+        bool confirmTestDeletion = false, bool guardedArchive = false)
+    {
+        if (guardedArchive && (!archive || !CanArchiveObservedChat(expected)))
+            return "Archive target is no longer verified and idle.";
         var command = archive ? "Archive" : "Delete";
         bool MatchesChat(ConversationSnapshot chat) => !chat.IsNew && chat.Title == expected.Title &&
-            chat.LastMessage == expected.LastMessage;
+            chat.LastMessage == expected.LastMessage && (!guardedArchive || chat == expected);
         var opened = OpenVerifiedTestChatMenu(MatchesChat);
         if (!opened.Ready) return opened.Result;
 
@@ -110,7 +123,14 @@ internal static partial class DesktopChat
                         return "The confirmed chat could not be verified with its menu open.";
                     if (confirmTestDeletion && command == "Delete" && FindDeleteDialogs(window).Length != 0)
                         return "A Delete dialog was already open. Close it before retrying test cleanup.";
-                    if (!SelectWorkspaceControl(matches[0], handle)) return $"{command} could not be selected.";
+                    if (guardedArchive)
+                    {
+                        if (!IsInChatActionMenu(matches[0]) || HasArchiveNotice(window) || !CanArchiveObservedChat(expected) ||
+                            !matches[0].TryGetCurrentPattern(InvokePattern.Pattern, out var archiveAction))
+                            return "A unique, verifiable Archive action is unavailable.";
+                        ((InvokePattern)archiveAction).Invoke();
+                    }
+                    else if (!SelectWorkspaceControl(matches[0], handle)) return $"{command} could not be selected.";
                     if (confirmTestDeletion && command == "Delete")
                     {
                         var confirmation = ConfirmNewTestDeleteDialog(window, handle, expected);
@@ -187,17 +207,20 @@ internal static partial class DesktopChat
             if (windows.Count != 1) return false;
             var window = AutomationElement.FromHandle(windows[0]);
             if (ReadConversation(window).Title == title) return false;
-            return window.FindFirst(TreeScope.Descendants, new AndCondition(
-                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
-                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat archived"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Conversation archived")))) is not null;
+            return HasArchiveNotice(window);
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
         {
             return false;
         }
     }
+
+    private static bool HasArchiveNotice(AutomationElement window) =>
+        window.FindFirst(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat archived"),
+                new PropertyCondition(AutomationElement.NameProperty, "Conversation archived")))) is not null;
 
     private static bool IsInChatActionMenu(AutomationElement item)
     {

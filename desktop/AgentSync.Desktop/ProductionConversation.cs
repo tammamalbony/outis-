@@ -4,6 +4,27 @@ namespace AgentSync.Desktop;
 // alone does not authorize mutation, and the search result is not a fabricated provider URL.
 internal static class ProductionConversation
 {
+    internal static bool MatchesArchiveTarget(DesktopChat.ConversationSnapshot? chat, string title,
+        string prompt, string response) =>
+        chat is { IsNew: false, HasTurnMarkers: true } && chat.Title == title &&
+        !string.IsNullOrWhiteSpace(prompt) && !string.IsNullOrWhiteSpace(response) &&
+        DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, response);
+
+    internal static DesktopChat.ConversationSnapshot? ObserveArchiveTarget(string title, string prompt, string response)
+    {
+        var original = DesktopChat.Observe();
+        var composer = DesktopChat.ReadCurrentComposer();
+        if (!composer.Supported || composer.Detail != "" || original.Workspace != "ChatGPT" ||
+            original.Controls.GetValueOrDefault("Stop") != "Not detected")
+            return null;
+        var opened = DesktopChat.Search(title, verifyAbsence: false, requireUnique: true);
+        if (!opened.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+            return null;
+        var active = DesktopChat.Observe();
+        return MatchesArchiveTarget(active.Conversation, title, prompt, response) &&
+            DesktopChat.CanArchiveObservedChat(active.Conversation!) ? active.Conversation : null;
+    }
+
     internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
     {
         // Navigating away from a draft could lose it. Require a readable, empty composer
