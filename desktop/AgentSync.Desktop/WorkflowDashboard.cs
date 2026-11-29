@@ -116,7 +116,7 @@ public partial class MainWindow
         foreach (var button in workflowActions)
             button.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && ((string)button.Tag switch
             {
-                "PAUSE" => selectedWorkflowState is "PREPARING_TASK_LIST" or "TASK_LIST_READY",
+                "PAUSE" => selectedWorkflowState is "PREPARING_TASK_LIST" or "TASK_LIST_READY" or "INITIALIZING_A0" or "REPOSITORY_PREFLIGHT" or "EXECUTING_TASKS",
                 "RESUME" => selectedWorkflowState == "PAUSED",
                 "STOP" => selectedWorkflowState is not null and not ("COMPLETED" or "CANCELLED" or "FAILED"),
                 _ => false // RECOVER is proposed but not implemented by the server slice.
@@ -208,7 +208,7 @@ public partial class MainWindow
                 throw new IOException("Command list contract unavailable.");
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
             workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
-                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId")
+                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId" or "acknowledged" or "dispatchAllowed")
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
         });
