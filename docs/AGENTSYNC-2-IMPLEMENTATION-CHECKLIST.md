@@ -182,6 +182,17 @@
 
 **Final gate:** Components communicate, workflow state survives interruption, tasks advance in order, repository results are verified, and cleanup follows the configured policy.
 
+## Phase 13 — Final integration check by Codex
+
+- [ ] 13.1 Inspect all four agent branches/diffs, verify shared baseline and file ownership, and reconcile handoffs against this checklist.
+- [ ] 13.2 Review API/schema/migration/client compatibility together and resolve integration mismatches.
+- [ ] 13.3 Review authorization, ownership fencing, idempotency, state transitions, correlation, data preservation, and recovery behavior.
+- [ ] 13.4 Run relevant extension, Desktop, server, schema, and integration checks; record exact commands and outcomes.
+- [ ] 13.5 Verify end-to-end and failure scenarios across multiple clients/workflows, task order/dependencies, blockers, restarts, uncertain submissions, repository closeout, and cleanup.
+- [ ] 13.6 Reconcile documentation, completion evidence, remote commits, and remaining blockers; report pass/fail/blocked status against definition of done.
+- [ ] 13.7 Keep merge/release separate until explicitly authorized under the confirmed policy.
+
+**Final gate:** Codex verifies evidence across all four workstreams after their handoffs. Agent completion alone does not close the project.
 ## Decisions to confirm
 
 The user confirmed these target decisions on 2026-11-28. They define intended behavior and do not claim it is already implemented:
