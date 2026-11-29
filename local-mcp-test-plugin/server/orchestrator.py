@@ -1211,6 +1211,21 @@ def compact_task_summary(db, w, task):
     if not task:
         return result
     result["task"] = {"taskId": task["id"], "title": json.loads(task["body"])["title"], "state": task["state"]}
+    # Keep exactly the latest execution for each worker slot across every task
+    # round. A successful worker may not be reassigned in a follow-up round,
+    # but TASK_COMPLETE still requires its exact FINISH_ACK id.
+    result["workerFinishes"] = []
+    for slot, x in sorted(latest_workers(db, task["id"]).items()):
+        finish = json.loads(x["finish_body"]) if x["finish_body"] else None
+        result["workerFinishes"].append({
+            "agentSlot": slot,
+            "executionId": x["id"],
+            "roundId": x["round_id"],
+            "outcome": result_outcome(x) or "PENDING",
+            "resultMessageId": x["result_message_id"],
+            "finishMessageId": x["finish_message_id"],
+            "scopeComplete": finish.get("scopeComplete") if finish else None,
+        })
     r = latest_round(db, task["id"])
     if not r:
         return result

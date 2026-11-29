@@ -462,10 +462,51 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(finish_command["payload"]["executionId"], wc["executionId"])
             _, ack = self.finish(wid, wc, self.extension)
             finish_ids.append(ack)
+
+        # A1 finishes in round one and is not reassigned in round two. Its
+        # FINISH_ACK must remain available for the task-wide TASK_COMPLETE gate.
+        pc = self.capture(wid, a0, "D_FOLLOW_UP")
+        rid2 = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        followup_worker = {"status": "ASSIGNED", "role": "dev", "scope": "follow-up", "workPrompt": "follow-up work",
+                           "acceptanceCriteria": ["check"], "deliverables": ["file"]}
+        followup_assignments = [
+            {"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2")
+        ] + [{**followup_worker, "agentSlot": "A3", "branch": "worker-three",
+              "allowedFiles": ["src/three.py"]}] + [
+            {"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A4", "A5")
+        ]
+        followup_plan = {"taskId": task["taskId"], "roundId": rid2, "strategy": "follow-up",
+                         "assignments": followup_assignments}
+        followup = self.message(wid, "FOLLOW_UP_PLAN", {"taskId": task["taskId"], "previousRoundId": rid,
+                                  "nextRoundId": rid2, "plan": followup_plan}, pc)
+        a0.update(roundId=rid2, executionId=followup["supervisorExecutionId"])
+        packet = next(c["payload"] for c in self.call(self.extension, "commands", {})["commands"]
+                      if c["kind"] == "WORKER_ASSIGNMENT")
+        wc = self.initialize(wid, "A3", self.extension, packet)
+        pc = self.capture(wid, wc, "C_WORK", self.extension)
+        result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A3", "agentId": wc["agentId"],
+            "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture follow-up"],
+            "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+        self.assertTrue(result["finishCommandQueued"])
+        _, ack = self.finish(wid, wc, self.extension)
+        finish_ids.append(ack)
         summary = self.call(self.desktop, "summary", {"workflowId": wid})
         self.assertEqual(summary["round"]["state"], "REVIEW")
         self.assertEqual([o["outcome"] for o in summary["round"]["outcomes"]],
-                         ["WORK_COMPLETE", "WORK_COMPLETE", "NOT_REQUIRED", "NOT_REQUIRED", "NOT_REQUIRED"])
+                         ["NOT_REQUIRED", "NOT_REQUIRED", "WORK_COMPLETE", "NOT_REQUIRED", "NOT_REQUIRED"])
+        finishes = {row["agentSlot"]: row for row in summary["workerFinishes"]}
+        self.assertEqual(set(finishes), {"A1", "A2", "A3"})
+        self.assertEqual(finishes["A1"]["roundId"], rid)
+        self.assertEqual(finishes["A1"]["outcome"], "WORK_COMPLETE")
+        self.assertEqual(finishes["A1"]["finishMessageId"], finish_ids[0])
+        self.assertTrue(finishes["A1"]["resultMessageId"])
+        self.assertEqual(finishes["A1"]["scopeComplete"], True)
+        self.assertEqual(finishes["A2"]["roundId"], rid)
+        self.assertEqual(finishes["A2"]["finishMessageId"], finish_ids[1])
+        self.assertEqual(finishes["A3"]["executionId"], wc["executionId"])
+        self.assertEqual(finishes["A3"]["roundId"], rid2)
+        self.assertEqual(finishes["A3"]["finishMessageId"], finish_ids[2])
+        self.assertTrue(finishes["A3"]["resultMessageId"])
         pc, ack = self.finish(wid, a0, self.desktop)
         finish_ids.append(ack)
         evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture acceptance evidence")
