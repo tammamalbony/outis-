@@ -190,3 +190,7 @@ On November 28, 2026, Windows Desktop built with zero warnings and errors and a 
 The operator approved [AgentSyncTest](https://github.com/tammamalbony/AgentSyncTest) for smoke and demo data. The remote default was verified as `main` at `62ed811ee8969b8e06cb461d7f9ae3a5a2247e4d`. A local two-task TODO uses a read-only README verification followed by an operator choice, with `RETAIN` cleanup and no merge. A detached test worktree built the Desktop and unpacked extension for `http://127.0.0.1:18765`. The generated manifest passed the audit with the isolated host permission, and the isolated HTTP enrollment/upload harness passed on that port using the approved repository identifier for its first workflow. The harness stopped its temporary server. The existing installation on port 8765 was left available.
 
 The next live check requires a dedicated signed-in Chrome profile. A second disposable repository is needed for simultaneous workflows. No provider conversation or repository mutation occurred in this follow-up.
+
+#### First live TODO intake
+
+The operator loaded the isolated extension in Chrome's test profile, registered the staged Desktop app on port 18765, and uploaded the AgentSyncTest TODO from the Chrome side panel. The isolated server showed one registered client of each role with recent heartbeats. The workflow entered `PREPARING_TASK_LIST` with `RETAIN` and `NEVER` merge policy. A `PREPARE_TASK_LIST` command was present and unacknowledged. Provider conversation creation and the planning response were still pending at this checkpoint.
