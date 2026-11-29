@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 import server as mcp_server
 import workflow
+import orchestrator
 import test_repository_run
 
 HOST = "127.0.0.1"
@@ -337,10 +338,53 @@ class Handler(BaseHTTPRequestHandler):
             "activity": activity_items,
         })
 
+    def handle_v2(self, path: str) -> None:
+        origin = self.headers.get("Origin", "")
+        if origin and not self.is_extension_origin(origin):
+            self.send_json(403, {"ok": False, "error": {"code": "FORBIDDEN", "path": "origin", "message": "Local application required"}})
+            return
+        def fail(code, name, field, message):
+            self.send_json(code, {"ok": False, "error": {"code": name, "path": field, "message": message}})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 300 * 1024:
+                fail(413, "REQUEST_SIZE", "$", "Invalid request size")
+                return
+            if self.headers.get("Transfer-Encoding"):
+                fail(400, "INVALID", "$", "Transfer encoding not supported")
+                return
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                fail(415, "INVALID", "$", "Expected application/json")
+                return
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                fail(400, "INVALID", "$", "Incomplete body")
+                return
+            def unique_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("Duplicate JSON field")
+                    result[key] = value
+                return result
+            payload = json.loads(raw, object_pairs_hook=unique_pairs)
+            operation = path.removeprefix("/api/v2/")
+            result = orchestrator.dispatch(DB, operation, payload, self.extension_token())
+            self.send_json(200, result)
+        except orchestrator.Rejected as error:
+            self.send_json(error.status, {"ok": False, "error": error.error})
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            fail(400, "INVALID", "$", "Invalid request")
+        except (sqlite3.Error, RuntimeError):
+            fail(503, "UNAVAILABLE", "$", "Server state unavailable")
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if not self.local_host():
             self.send_json(403, {"error": "local requests only"})
+            return
+        if path.startswith("/api/v2/"):
+            self.handle_v2(path)
             return
         length = int(self.headers.get("Content-Length", "0"))
         if length > (25 * 1024 * 1024 if path == "/api/data/import" else 300 * 1024):
