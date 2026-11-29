@@ -23,7 +23,10 @@ internal static partial class DesktopChat
         var workspaceReady = IsChatWorkspace(snapshot) ||
             (!requireKnownWorkspace && snapshot.Window == "Detected" && snapshot.Workspace == "Unknown");
         var ready = detailedCheck.Ready && workspaceReady && stop == "Not detected";
-        return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.");
+        var nextAction = snapshot.Workspace == "Codex"
+            ? " Select the ChatGPT workspace. If this test already opened a Codex chat, reset the test and start again."
+            : "";
+        return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.{nextAction}");
     }
 
     internal sealed record ConversationSnapshot(string? Title, bool IsNew, string? LastMessage, string? LastResponse,
