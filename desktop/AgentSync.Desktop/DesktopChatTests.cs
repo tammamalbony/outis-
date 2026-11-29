@@ -406,11 +406,6 @@ internal static partial class DesktopChatAdapter
                 return (false, "The composer changed unexpectedly. Check it before retrying.");
         }
 
-        // Unicode keyboard input can turn newline characters into provider-specific
-        // actions, including submission. Only use the keyboard fallback for one line.
-        if (!clear && !CanTypeDraftSafely(prompt))
-            return (false, "Multiline draft insertion could not be verified through the accessible value. No keyboard fallback was attempted; reconcile before retrying.");
-
         var handle = new IntPtr(window.Current.NativeWindowHandle);
         SetForegroundWindow(handle);
         control.SetFocus();
@@ -430,6 +425,7 @@ internal static partial class DesktopChatAdapter
         }
         else
         {
+            if (!CanTypeDraftSafely(prompt)) return PasteMultilineDraft(control, window, prompt);
             if (appendOnly)
             {
                 // Collapse any selection so typing cannot overwrite a real draft.
@@ -443,6 +439,58 @@ internal static partial class DesktopChatAdapter
         }
         return WaitForComposer(window, replacement, out var observed) ? (true, result) :
             (false, "Could not verify the new draft text. " + DraftReadbackDetails(observed, replacement));
+    }
+
+    internal static (bool Supported, string Detail) PasteMultilineDraft(AutomationElement control, AutomationElement window, string prompt)
+    {
+        (bool Supported, string Detail) result = (false, "Clipboard paste failed; inspect the draft before retrying.");
+        var thread = new Thread(() =>
+        {
+            System.Windows.IDataObject? previous = null;
+            var set = false;
+            try
+            {
+                previous = System.Windows.Clipboard.GetDataObject();
+                System.Windows.Clipboard.SetText(prompt);
+                set = true;
+                var handle = new IntPtr(window.Current.NativeWindowHandle);
+                var focused = AutomationElement.FocusedElement;
+                if (GetForegroundWindow() != handle || focused is null ||
+                    (!focused.Equals(control) && !IsWithin(focused, control)) ||
+                    !DraftMatches(ReadComposerForCheck(control, window, out _), ""))
+                {
+                    result = (false, "Composer focus or empty draft could not be verified; no paste was attempted.");
+                    return;
+                }
+                KeyEvent(0x11, 0, 0, UIntPtr.Zero);
+                KeyEvent(0x56, 0, 0, UIntPtr.Zero);
+                KeyEvent(0x56, 0, 2, UIntPtr.Zero);
+                KeyEvent(0x11, 0, 2, UIntPtr.Zero);
+                result = WaitForComposer(window, prompt, out var observed)
+                    ? (true, "Multiline draft pasted and verified.")
+                    : (false, "Multiline draft readback failed. " + DraftReadbackDetails(observed, prompt) + " Inspect before retrying.");
+            }
+            catch (Exception error) when (error is ExternalException or InvalidOperationException or System.Windows.Automation.ElementNotAvailableException)
+            {
+                result = (false, "Clipboard or composer unavailable; inspect before retrying.");
+            }
+            finally
+            {
+                try
+                {
+                    if (set && System.Windows.Clipboard.ContainsText() && System.Windows.Clipboard.GetText() == prompt)
+                    {
+                        if (previous is null) System.Windows.Clipboard.Clear();
+                        else System.Windows.Clipboard.SetDataObject(previous, true);
+                    }
+                }
+                catch (Exception error) when (error is ExternalException or InvalidOperationException) { }
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        return result;
     }
 
     private static bool WaitForComposer(AutomationElement window, string expected, out string? observed)

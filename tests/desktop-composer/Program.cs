@@ -173,6 +173,12 @@ internal static class Program
             var other = DesktopChatAdapter.ChangeDraft(composer, window, "Other draft", true);
             Require(!other.Supported && DesktopChatAdapter.ReadComposer(composer) == draft, "Clear changed a draft owned by another run.");
             Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, true), "Clear");
+            composer.SetFocus();
+            const string multiline = "First line\nSecond line";
+            Check(DesktopChatAdapter.PasteMultilineDraft(composer, window, multiline), "Paste multiline");
+            Require(DesktopChatAdapter.DraftMatches(DesktopChatAdapter.ReadComposer(composer), multiline),
+                "Multiline paste must preserve the full draft without submitting it.");
+            Check(DesktopChatAdapter.ChangeDraft(composer, window, multiline, true), "Clear multiline");
             Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, false), "Post again");
             Check(DesktopChatAdapter.SubmitDraft(composer, window, draft), "Send");
 
@@ -439,7 +445,7 @@ internal static class Program
         var submitted = new TextBox { IsReadOnly = true };
         AutomationProperties.SetAutomationId(submitted, "fixture-submitted");
         var group = new StackPanel();
-        var draft = new TextBox { Text = FixturePlaceholder };
+        var draft = new TextBox { Text = FixturePlaceholder, AcceptsReturn = true };
         var send = new Button { Content = "Send", Visibility = Visibility.Collapsed };
         // Keep Voice visible after typing to verify that the coexisting Send wins.
         var voice = new Button { Content = "Start voice mode" };
