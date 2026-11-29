@@ -1,8 +1,16 @@
 # AgentSync 2 — Implementation To‑Do List
 
-**Status:** Draft for review. This checklist is based on the pasted “Complete Workflow & Implementation Prompt.” Nothing in this list claims that the repository currently implements these items.
+**Status:** In progress. Four implementation branches are integrated on `agentsync2/integration-qa` for review. Nothing has been merged to `main` or released. Items remain open until their acceptance evidence is complete.
 
-**How we’ll use it:** You can edit this file first. After you approve the scope, we’ll take one unchecked item at a time, inspect the current repository before changing it, agree on any consequential open choice, implement that slice, and record its evidence here. A checked item means its acceptance check passed; it does not mean “code was written.”
+**How we’ll use it:** You can edit this file at any point. We’ll work through the remaining items in dependency order, inspect the repository before changing it, agree on consequential open choices, and record evidence here. A checked item means its acceptance check passed; it does not mean only that code was written. Partial implementation and unverified live behavior remain open.
+
+### Current implementation status — 2026-11-28
+
+- **Server:** durable SQLite orchestration, client credentials, scoped commands, task validation/cursor, prompt and response records, recovery fencing, bounded A0 summaries, operator-gated verification, and ARCHIVE-only cleanup are implemented on `agentsync2/server-orchestrator`. MCP identity is process-bound rather than bound to an A0 conversation; automatic recovery, execution blockers, and independent external-evidence verification remain limited.
+- **Extension:** TODO intake and worker A–E adapter with server leases, response persistence, and simulated uncertain-send recovery are implemented on `agentsync2/extension-workers`. Live Chrome/provider behavior and repository closeout/cleanup integration remain unverified or unsupported.
+- **Desktop:** planning and A0 guided conversation runner, dashboard, blocker decisions, prompt journal, and recovery are implemented on `agentsync2/desktop-orchestration`. It stops before trusted repository preflight; exact-title rename and cleanup remain operator-only or absent.
+- **QA:** schema, dispatcher, worker recovery, and Desktop fixture checks are on the integrated branch. The complete live multi-client workflow and real cleanup are still open.
+- **Evidence:** [integrated test results and limits](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 
 ## Phase 0 — Confirm scope and baseline
 
@@ -175,7 +183,7 @@
 - [ ] 12.3 Add simulated failure tests for each recovery group in Phase 9.
 - [ ] 12.4 Verify multi-client/multi-workflow scenarios, task ordering, worker dependencies, blockers, retries, restart recovery, and state isolation.
 - [ ] 12.5 Verify repository closeout, unauthorized-merge prevention, uncertain-operation reconciliation, cleanup, and unrelated-chat protection.
-- [ ] 12.6 Run builds and relevant suites for all components; record exact commands and outcomes.
+- [x] 12.6 Run builds and relevant suites for all components; record exact commands and outcomes in the [integrated test plan](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 - [ ] 12.7 Run live smoke checks where supported and clearly mark anything not live-verified.
 - [ ] 12.8 Update `docs/AGENTSYNC-2-WORKFLOW.md`, protocol/tool docs, setup/config docs, diagrams, limitations, and migration guidance.
 - [ ] 12.9 Produce an evidence-based completion report; do not claim features/tests/live checks that were not observed.
@@ -187,10 +195,10 @@
 - [ ] 13.1 Inspect all four agent branches/diffs, verify shared baseline and file ownership, and reconcile handoffs against this checklist.
 - [ ] 13.2 Review API/schema/migration/client compatibility together and resolve integration mismatches.
 - [ ] 13.3 Review authorization, ownership fencing, idempotency, state transitions, correlation, data preservation, and recovery behavior.
-- [ ] 13.4 Run relevant extension, Desktop, server, schema, and integration checks; record exact commands and outcomes.
+- [x] 13.4 Run relevant extension, Desktop, server, schema, and integration checks; record exact commands and outcomes in the [integrated test plan](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 - [ ] 13.5 Verify end-to-end and failure scenarios across multiple clients/workflows, task order/dependencies, blockers, restarts, uncertain submissions, repository closeout, and cleanup.
 - [ ] 13.6 Reconcile documentation, completion evidence, remote commits, and remaining blockers; report pass/fail/blocked status against definition of done.
-- [ ] 13.7 Keep merge/release separate until explicitly authorized under the confirmed policy.
+- [x] 13.7 Keep merge/release separate until explicitly authorized under the confirmed policy. No merge to `main` or release was performed.
 
 **Final gate:** Codex verifies evidence across all four workstreams after their handoffs. Agent completion alone does not close the project.
 ## Decisions to confirm
@@ -210,4 +218,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Next checklist item
 
-Phase 0 is complete. Continue one checklist item at a time, beginning with **Phase 1.3**: define workflow/entity identifiers, ownership rules, state machines, events, and transitions.
+Phase 0 is complete. The implementation branches provide partial Phase 1–12 coverage; use the status and evidence above before choosing the next open acceptance item. The overall definition of done remains open.

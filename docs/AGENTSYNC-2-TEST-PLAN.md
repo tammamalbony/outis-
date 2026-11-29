@@ -67,7 +67,7 @@ Run in a clean disposable checkout. Record repository/branch and exact SHA for e
 
 - Schema only (Python 3, isolated virtual environment): install `jsonschema==4.26.0` then `python -m unittest discover -s tests/agentsync2 -p 'test_protocol_schema.py' -v`. This is a separate explicit suite; existing pnpm test script does not discover it.
 - Legacy fixture generator: `python tests/agentsync2/legacy_fixture.py /path/to/new/disposable.sqlite3`. It refuses an existing target. Inspect the seed before running the mapped migration; then migrate twice and compare legacy input, chat, queue and readiness records plus canonical v2 state. Do not treat seed generation as migration verification.
-- Extension (Node >=22.13, pinned pnpm lock): `pnpm install --frozen-lockfile`; targeted `node --experimental-strip-types --test tests/protocol.test.mjs tests/team-lifecycle.test.mjs tests/injected-bridge-send.test.mjs tests/chat-monitor.test.mjs tests/conversation-tabs.test.mjs`; `pnpm test:integration`; `pnpm test:parser`; `pnpm typecheck`; `pnpm build`. Codex final may use `pnpm verify` (existing script records evidence, runs broader suites and manifest audit).
+- Extension (Node >=22.13, pinned pnpm lock): `pnpm install --frozen-lockfile`; targeted `node --experimental-transform-types --test tests/protocol.test.mjs tests/team-lifecycle.test.mjs tests/injected-bridge-send.test.mjs tests/chat-monitor.test.mjs tests/conversation-tabs.test.mjs`; `pnpm test:integration`; `pnpm test:parser`; `pnpm typecheck`; `pnpm build`. Codex final may use `pnpm verify` (existing script records evidence, runs broader suites and manifest audit).
 - Desktop on Windows with .NET 10 SDK: `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj`; `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` in a disposable interactive Windows session. Existing fixture validates UI primitives, not production multi-workflow orchestration.
 - Server: use Agent 1's published targeted suite and isolated storage startup command after mapping. Do not run the existing test_repository_run.py against an unapproved remote; it reads a configured external smoke repository and is not an isolated v2 migration test.
 - Cross-component: run only once each relevant component branch is ready; use disposable integration checkout created by Codex, not a merge to main. Record versions and API compatibility. If no production adapter or required environment is available, mark BLOCKED.
@@ -78,11 +78,45 @@ With dedicated profiles, disposable TODO/repo and explicit cleanup policy, pair 
 
 ## Phase E — evidence and status
 
-At branch creation, main SHA above verified through GitHub connector. Direct git ls-remote failed DNS in execution environment. Remote branch writes through GitHub API are used in lieu of local worktree/push. No component suite, live check, migration or integration pass established. See final Agent 4 handoff for exact commits and any independently executed fixture/schema checks. Checklist 12.1–12.9 remains open; partial artifacts do not satisfy gates. Shared documentation update suggestions: clarify canonical raw vs prepared intake and replace first-task-only/single-pair statements after A1; reconcile old workflow diagram with planning step, production lifecycle vs temporary test, NOT_REQUIRED and cleanup policy after A2/A3. Codex owns 13.1–13.7; no merge/release authorized.
+## Current integrated evidence — 2026-11-28
+
+Codex integrated the four component branches on the separate `agentsync2/integration-qa` branch, based on main `a6f5e7bd41d01d8ad18e6a8e823b07dfc3550ea0`. No changes were merged to `main` or released. Component branch heads verified against origin:
+
+| Component | Branch | Commit |
+|---|---|---|
+| Server | `agentsync2/server-orchestrator` | `933d251f11d5cf4858aff63d5e4db3d2074a6872` |
+| Extension | `agentsync2/extension-workers` | `1e4de41f48f2e80c5a0394fce3f5d7ddd5f51dce` |
+| Desktop | `agentsync2/desktop-orchestration` | `87210bcff566bdac9494534f38e8ab8ca3042ffa` |
+| QA | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` before the final integration evidence update |
+
+The following checks passed on the integrated tree unless otherwise noted:
+
+| Command | Result | Classification |
+|---|---|---|
+| `python -m unittest discover -s tests/agentsync2 -p test_protocol_schema.py -v` | 9/9 | Contract schema |
+| `python -m unittest discover -s tests/agentsync2 -p test_server_foundation.py -v` | 9/9 | Direct production dispatcher with disposable SQLite |
+| `python -m unittest discover -s local-mcp-test-plugin/server -p test_orchestrator.py -v` | 8/8 | Server state/migration/recovery |
+| `node --experimental-transform-types --test tests/agentsync2/worker-recovery.test.mjs` | 8/8 | Simulated browser/server fault injection |
+| `pnpm typecheck` | passed | Extension static check |
+| `pnpm test` | 84/84 | Existing extension suite |
+| `pnpm build` | passed; large-chunk advisory (>500 kB) | Production extension build |
+| `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj` | passed; 0 warnings/errors | Windows Desktop build |
+| `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` | passed | Desktop UIA fixture and production-runner transitions |
+| `git diff --check` | passed | Integrated source whitespace check |
+
+Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispatch/rejection, and MCP hidden-by-default/explicit-boundary smoke checks. These were local smoke checks, not a live ChatGPT or full HTTP-to-Chrome end-to-end workflow.
+
+## Current limits and open acceptance gates
+
+- No live Chrome/ChatGPT, provider recovery, real archive, or external repository closeout was executed. The full multi-client, multi-workflow A–E scenario remains unverified.
+- Desktop implements planning A/B/C, blocker decisions, and A0 A/B; it pauses at repository preflight because no trusted verifier is integrated. Exact chat renaming remains an operator action. Desktop worker rounds and cleanup controls are absent; extension owns worker execution.
+- Extension worker lifecycle and simulated uncertain-send recovery are implemented, but the observed test journal is simulated/in-memory. Live provider identities, response capture, and real cross-process crash recovery remain unverified. Extension closeout/cleanup remains unsupported.
+- Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Execution-stage blocker handling and independent truth verification for external evidence are incomplete.
+- Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are available for review on separate branches and the integration branch; no merge to `main` is authorized by this work.
 
 ### Subsequent interface review and targeted additions
 
-Agent 1 published docs/AGENTSYNC-2-MCP-API-MAPPING.md after initial inventory. Read the mapping and orchestrator.py; Agent 2's v2-worker-port.ts and v2-worker-executor.ts; Agent 3's AGENTSYNC-2-API-NEEDS.md. The mapping is explicitly proposed and implementation availability is incremental. Direct calls against orchestrator.dispatch(path, operation, body, token) use actual production dispatcher, not HTTP; issue_enrollment and revoke_client are local operator-only helpers. Current mapped foundation allows register/heartbeat/upload/workflows/status/commands/ack/reserve/record/message/control with constrained supported operations. Tests intentionally do not claim full production coverage of lease transfer, active-task cursor progression, MCP authenticated binding, round/finish/closeout/cleanup, or summary.
+Agent 1's mapping is implemented for the supported operations and documents operator gates and unsupported cases. Final review compared it with `orchestrator.py`, Agent 2's `v2-worker-port.ts`/`v2-worker-executor.ts`, and Agent 3's API needs and runner. QA calls `orchestrator.dispatch(path, operation, body, token)` directly for deterministic disposable-store tests; separate HTTP and MCP smoke checks were also reported by Agent 1. `issue_enrollment`, `revoke_client`, preflight/task verification, and cleanup authorization are trusted local operator helpers, not client-authorized routes. Cross-component tests validate the supported subset and do not claim live MCP conversation binding, actual provider UI, or external repository truth.
 
 | New test artifact | Cases authored | Run prerequisite |
 |---|---|---|
@@ -95,10 +129,10 @@ Commands on pinned disposable checkouts, not on production profiles:
 ```sh
 python -m unittest discover -s tests/agentsync2 -p 'test_protocol_schema.py' -v
 python -m unittest discover -s tests/agentsync2 -p 'test_server_foundation.py' -v
-node --experimental-strip-types --test tests/agentsync2/worker-recovery.test.mjs
+node --experimental-transform-types --test tests/agentsync2/worker-recovery.test.mjs
 ```
-Run server and worker tests only after their respective handoff. No integration-ready branch or test runner execution was established in Agent 4's connector-only session. Direct Git clone/fetch is blocked by DNS. Explicitly run these new suites; baseline package.json does not include them. Missing dependencies/production imports must fail visibly rather than be treated as skipped success.
+These suites were run after the component branches were committed and integrated. The baseline extension `pnpm test` does not include the three `tests/agentsync2` suites, so run them explicitly. Missing dependencies/production imports must fail visibly rather than be treated as skipped success.
 
-Additional test seam requests: Agent 1 must confirm structured error code stability, lease expiry controls, bounded summary/evidence read and full state machine gates; Agent 2 must confirm executor observation fixture semantics, durable storage rather than in-memory journal, stage-A binding/creation interruption and exact command fence before any side effect; Agent 3 must provide injectable production planning/A0 browser/UIA and journal seams. The current worker test fake simulates calls/observations, not actual persistence of raw evidence on the server. Cross-process crash, real transport failures, late response/cursor, repository closeout, Desktop, cleanup, and full end-to-end remain PENDING. Do not promote these cases to PASS from this branch alone.
+Remaining test gaps: production A0/Desktop workflow with trusted preflight, real provider UI identities, actual closeout/repository mutations, cleanup against controlled real chats, cross-process crash recovery, and HTTP/MCP-to-Chrome end-to-end. The worker test uses simulated browser/server ports and an in-memory journal that survives executor recreation only; it does not prove crash durability or provider behavior. Do not promote these cases to PASS from this branch alone.
 
-Known contract integration concern: Agent 1 mapping reserves IDs and requires scoped actor identity and server-owned transitions; Agent 2's worker port and Agent 3's Desktop API needs require command-level grants including owner epoch and observed conversation reference. These must be reconciled on the component branches before end-to-end runs. No shared contract files modified.
+Interface concern reviewed: server-reserved IDs, scoped actor identity, owner epochs, lease grants, and observed conversation references are wired through the extension adapter and Desktop API. The code-level checks pass on the integrated branch; real HTTP/MCP conversations and UI actions remain unverified. No shared protocol schemas were modified during component integration.
