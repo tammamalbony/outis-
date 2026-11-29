@@ -467,7 +467,7 @@ def store_record(db, client, w, body):
     else:
         corr = body.get("correlation")
         c, a = owned_conversation(db, client, w, corr)
-        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
              "correlation", "Unexpected correlation")
         if kind == "PROMPT":
             need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
@@ -475,17 +475,53 @@ def store_record(db, client, w, body):
             need("promptId" not in corr and "providerMessageId" not in body, "correlation", "Prompt ID is allocated by server")
             stage = body.get("stage")
             expected_stage = {"INITIALIZING": "A_INITIALIZE", "INITIALIZED": "B_INSTRUCTIONS", "READY": "C_WORK"}.get(a["state"])
-            need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
-            need((a["slot"] == "PLANNING" and w["state"] == "PREPARING_TASK_LIST") or
-                 (a["slot"] == "A0" and w["state"] != "PREPARING_TASK_LIST"), "agentId", "Agent not active")
-            task_id = None
+            task_id, execution = None, None
             if w["state"] == "EXECUTING_TASKS":
-                active = db.execute("SELECT id FROM v2_tasks WHERE workflow_id=? AND position=? AND state='ACTIVE'",
-                                    (w["id"], w["cursor"])).fetchone()
+                active = active_task_row(db, w)
                 need(active and corr.get("taskId") == active["id"], "correlation.taskId", "Active task required")
                 task_id = active["id"]
+                round_row = latest_round(db, task_id)
+                if a["slot"] == "A0":
+                    need(a["state"] == "READY", "agentId", "Supervisor not ready")
+                    if round_row:
+                        execution = execution_for(db, w, a, corr)
+                        need(round_row["state"] == "REVIEW" and stage in ("D_FOLLOW_UP", "E_FINISH"),
+                             "stage", "Supervisor can review only after worker outcomes")
+                        if stage == "E_FINISH":
+                            worker_finishes(db, task_id)
+                        expected_stage = stage
+                    else:
+                        need("roundId" not in corr and "executionId" not in corr,
+                             "correlation", "Initial supervisor work precedes round allocation")
+                        expected_stage = "C_WORK"
+                elif a["slot"] in WORKER_SLOTS:
+                    execution = execution_for(db, w, a, corr)
+                    need(dependencies_satisfied(db, execution), "executionId", "Worker dependencies unresolved", "CONFLICT", 409)
+                    if execution["result_body"]:
+                        need(result_outcome(execution) == "WORK_COMPLETE" and not execution["finish_body"],
+                             "executionId", "No successful unfinished work")
+                        expected_stage = "E_FINISH"
+                    elif a["state"] == "READY":
+                        prior = db.execute("SELECT 1 FROM v2_executions WHERE task_id=? AND agent_id=? AND round_id<>?",
+                                           (task_id, a["id"], execution["round_id"])).fetchone()
+                        expected_stage = "D_FOLLOW_UP" if prior else "C_WORK"
+                else:
+                    raise Rejected("FORBIDDEN", "agentId", "Planning agent cannot execute tasks", 403)
             else:
-                need("taskId" not in corr, "correlation.taskId", "Task not released")
+                need(not set(corr) & {"taskId", "roundId", "executionId"}, "correlation", "Task not released")
+                need((a["slot"] == "PLANNING" and w["state"] == "PREPARING_TASK_LIST") or
+                     (a["slot"] == "A0" and w["state"] in ("INITIALIZING_A0", "REPOSITORY_PREFLIGHT")),
+                     "agentId", "Agent not active")
+            need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
+            if execution:
+                need(not db.execute("""SELECT 1 FROM v2_prompts p JOIN v2_prompt_links l ON l.prompt_id=p.id
+                    WHERE l.execution_id=? AND p.stage=? AND p.state='RESPONSE_CAPTURED'""",
+                                    (execution["id"], stage)).fetchone(), "stage",
+                     "Captured stage requires a structured result or next round, not resend", "CONFLICT", 409)
+            elif task_id:
+                need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND task_id=? AND stage=? AND state='RESPONSE_CAPTURED'",
+                                    (c["id"], task_id, stage)).fetchone(), "stage",
+                     "Initial task response already captured", "CONFLICT", 409)
             need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
                                 (c["id"],)).fetchone(), "prompt", "Unresolved prompt", "CONFLICT", 409)
             if stage in ("A_INITIALIZE", "B_INSTRUCTIONS"):
@@ -496,6 +532,8 @@ def store_record(db, client, w, body):
             need(stage == "A_INITIALIZE" or c["provider_ref"], "conversationId", "Verified conversation required")
             db.execute("INSERT INTO v2_prompts VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)",
                        (ref, w["id"], c["id"], task_id, stage, content, fingerprint))
+            if execution:
+                db.execute("INSERT INTO v2_prompt_links VALUES(?,?,?)", (ref, execution["round_id"], execution["id"]))
             w = bump(db, w, client, "PROMPT_PREPARED", {"promptId": ref, "conversationId": c["id"], "stage": stage})
         elif kind == "RESPONSE":
             need("stage" not in body, "stage", "Response stage is inherited")
@@ -584,10 +622,10 @@ def apply_message(db, client, body):
     m = body["message"]
     validate_message(m)
     need(m.get("idempotencyKey") == body["idempotencyKey"], "idempotencyKey", "Envelope key must match")
-    w = member(db, client, m["workflowId"], desktop=True)
+    w = member(db, client, m["workflowId"])
     expected(w, body)
-    need(m["actor"] == {"kind": "DESKTOP", "clientId": client["id"]},
-         "actor", "Trusted Desktop transport identity required", "FORBIDDEN", 403)
+    need(m["actor"] == {"kind": client["kind"], "clientId": client["id"]},
+         "actor", "Trusted registered transport identity required", "FORBIDDEN", 403)
     mid, p, kind = m["messageId"], m["payload"], m["type"]
     reserved = db.execute("SELECT * FROM v2_reservations WHERE id=?", (mid,)).fetchone()
     need(reserved and reserved["client_id"] == client["id"] and reserved["workflow_id"] == w["id"]
@@ -597,7 +635,7 @@ def apply_message(db, client, body):
     corr = m.get("correlation", {})
     if kind in ("PROMPT_SUBMISSION", "AGENT_RESPONSE", "INITIALIZATION_ACK", "INSTRUCTIONS_ACK", "REPOSITORY_READY"):
         c, a = owned_conversation(db, client, w, corr)
-        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+        need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
              "correlation", "Unexpected correlation")
         prompt = prompt_for(db, w, c, corr)
         if kind == "PROMPT_SUBMISSION":
@@ -615,6 +653,9 @@ def apply_message(db, client, body):
             target = transitions.get((old, observed))
             need(target, "payload.submissionState", "Invalid submission transition; reconciliation required", "CONFLICT", 409)
             if observed == "INTENDED":
+                if corr.get("executionId"):
+                    x = execution_for(db, w, a, corr)
+                    need(dependencies_satisfied(db, x), "executionId", "Dependencies unresolved", "CONFLICT", 409)
                 need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
                      "workflowId", "Dispatch paused or stopped", "CONFLICT", 409)
             db.execute("UPDATE v2_prompts SET state=? WHERE id=?", (target, prompt["id"]))
@@ -671,7 +712,7 @@ def apply_message(db, client, body):
                 result = {"verificationPending": True}
     elif kind == "RECOVERY_REPORT":
         c, a = owned_conversation(db, client, w, corr)
-        need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+        need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
              "correlation", "Unexpected correlation")
         prompt = prompt_for(db, w, c, corr)
         need(p["scope"] == "PROMPT" and prompt["state"] == "RECONCILING" and c["provider_ref"],
@@ -689,6 +730,12 @@ def apply_message(db, client, body):
         w = bump(db, w, client, "PROMPT_RECOVERY_REPORTED",
                  {"promptId": prompt["id"], "outcome": p["outcome"], "evidenceRefs": p["evidenceRefs"]})
         result = {"promptState": target, "retryAllowed": False}
+    elif kind in ("EXECUTION_PLAN", "FOLLOW_UP_PLAN"):
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
+             "correlation", "Unexpected correlation")
+        prompt = prompt_for(db, w, c, corr)
+        w, result = start_round(db, client, w, a, corr, prompt, kind, p, mid)
     elif kind == "TASK_LIST_SUBMITTED":
         c, a = owned_conversation(db, client, w, corr)
         need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId"}, "correlation", "Planning prompt correlation required")
@@ -737,7 +784,7 @@ def apply_message(db, client, body):
                    {"blockerMessageId": mid}, w["state"])
         result = {"blockerMessageId": mid}
     elif kind == "USER_DECISION":
-        need(not corr, "correlation", "Decision is workflow scoped")
+        need(not corr and client["id"] == w["desktop"], "correlation", "Decision is assigned Desktop scoped", "FORBIDDEN", 403)
         need(w["state"] == "WAITING_FOR_USER", "type", "No active planning blocker", "CONFLICT", 409)
         blocker = db.execute("SELECT * FROM v2_blockers WHERE id=? AND workflow_id=? AND decision IS NULL",
                              (p["blockerMessageId"], w["id"])).fetchone()
@@ -815,16 +862,32 @@ def run(db, client, operation, body):
         history = body.get("includeAcknowledged", False)
         need(type(history) is bool, "includeAcknowledged", "Expected boolean")
         need(type(count) is int and 1 <= count <= 10, "limit", "Expected 1–10")
-        eligible = """((c.kind IN ('PREPARE_TASK_LIST','PLANNING_DECISION') AND w.state='PREPARING_TASK_LIST')
-                       OR (c.kind='INITIALIZE_A0' AND w.state='INITIALIZING_A0'))"""
-        rows = db.execute("SELECT c.*, " + eligible + """ AS eligible FROM v2_commands c
-            JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR (c.acked=0 AND """
-                          + eligible + ")) ORDER BY c.rowid DESC LIMIT ?", (client["id"], int(history), count)).fetchall()
-        return {"commands": [{"commandId": c["id"], "workflowId": c["workflow_id"],
-                              "kind": c["kind"], "payload": json.loads(c["body"]),
-                              "acknowledged": bool(c["acked"]),
-                              "dispatchAllowed": not history and bool(c["eligible"]) and not c["acked"]}
-                             for c in reversed(rows)]}
+        rows = db.execute("""SELECT c.*,w.state AS workflow_state FROM v2_commands c
+            JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR c.acked=0)
+            ORDER BY c.rowid DESC""", (client["id"], int(history)))
+        commands = []
+        for c in rows:
+            state, kind = c["workflow_state"], c["kind"]
+            payload = json.loads(c["body"])
+            eligible = ((kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
+                        (kind == "INITIALIZE_A0" and state == "INITIALIZING_A0"))
+            if kind == "WORKER_ASSIGNMENT" and state == "EXECUTING_TASKS":
+                x = db.execute("""SELECT x.* FROM v2_executions x JOIN v2_command_execution l ON l.execution_id=x.id
+                                  JOIN v2_rounds r ON r.id=x.round_id WHERE l.command_id=? AND r.state='RUNNING'""",
+                               (c["id"],)).fetchone()
+                eligible = bool(x and not x["result_body"] and dependencies_satisfied(db, x))
+            if not history and not eligible:
+                continue
+            # Current epoch replaces stale queued epoch for read-only reconciliation.
+            conv = db.execute("SELECT epoch,expires FROM v2_conversations WHERE id=? AND client_id=?",
+                              (payload.get("conversationId"), client["id"])).fetchone()
+            lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
+            commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
+                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not history and eligible and not c["acked"] and lease_valid,
+                             "currentOwnershipEpoch": conv["epoch"] if conv else None})
+            if len(commands) == count:
+                break
+        return {"commands": list(reversed(commands))}
     if operation == "ack":
         fields(body, ("commandId", "idempotencyKey"))
         row = db.execute("SELECT 1 FROM v2_commands WHERE id=? AND client_id=?",
@@ -863,11 +926,17 @@ def run(db, client, operation, body):
             return {**snapshot(w), "task": None, "reason": "WORKFLOW_NOT_EXECUTING"}
         return {**snapshot(w), "task": task_view}
     if operation == "reserve":
-        fields(body, ("workflowId", "kind", "idempotencyKey", "expectedVersion"))
-        w = member(db, client, body["workflowId"], desktop=True)
+        fields(body, ("workflowId", "kind", "idempotencyKey", "expectedVersion"), ("taskId",))
+        w = member(db, client, body["workflowId"])
         expected(w, body)
-        need(body["kind"] == "MESSAGE", "kind", "Only MESSAGE reservation implemented")
         ref = uid()
+        if body["kind"] == "ROUND":
+            task = active_task_row(db, w)
+            need(client["id"] == w["desktop"] and w["state"] == "EXECUTING_TASKS" and task and body.get("taskId") == task["id"],
+                 "taskId", "Active supervisor task required for round reservation", "FORBIDDEN", 403)
+            db.execute("INSERT INTO v2_round_reservations VALUES(?,?)", (ref, task["id"]))
+        else:
+            need(body["kind"] == "MESSAGE" and "taskId" not in body, "kind", "Unsupported reservation kind")
         db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (ref, w["id"], client["id"], body["kind"]))
         return {"id": ref, "version": w["version"]}
     if operation in ("record", "conversation", "lease"):
