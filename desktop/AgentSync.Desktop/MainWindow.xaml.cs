@@ -22,6 +22,7 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => ApplyDarkCaption();
         Closed += (_, _) => chatAutoRun?.Cancel();
         InitializeLiveStatus();
+        InitializeWorkflowDashboard();
         AddNavigation(("Dashboard", "\uE80F"), ("Chat search", "\uE721"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
             ("Server", "\uE968"), ("Settings", "\uE713"));
         RunButtons.Children.Add(Action("New Chat", OpenNewChat));
@@ -70,6 +71,7 @@ public partial class MainWindow : Window
         if (name != "Dashboard") Page.Children.Add(Text(name, 22, Ink, true));
         switch (name)
         {
+            case "Dashboard": ShowWorkflowDashboard(); break;
             case "ChatGPT test": ShowChatGptTest(); break;
             case "Chat queue": ShowChatQueue(); break;
             case "Chat search": NavigationPage(); break;

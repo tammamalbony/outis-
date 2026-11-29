@@ -1,0 +1,300 @@
+using System.IO;
+using System.Text.Json;
+
+namespace AgentSync.Desktop;
+
+// Wire binding to Agent 1's preparation implementation at 98150f862c59052236520c8a3d071ae38a3b6ed2.
+// This adapter does not grant ownership or authorize external UI operations.
+internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentId, string ConversationId,
+    long OwnershipEpoch, string Slot)
+{
+    internal object Correlation(string? promptId = null, string? taskId = null)
+    {
+        if (OwnershipEpoch < 1 || Slot is not ("PLANNING" or "A0") ||
+            new[] { WorkflowId, AgentId, ConversationId }.Any(string.IsNullOrWhiteSpace))
+            throw new InvalidOperationException("Invalid Desktop conversation assignment.");
+        var value = new Dictionary<string, object>
+        {
+            ["agentId"] = AgentId, ["conversationId"] = ConversationId, ["ownershipEpoch"] = OwnershipEpoch
+        };
+        if (promptId is not null) value["promptId"] = promptId;
+        if (taskId is not null) value["taskId"] = taskId;
+        return value;
+    }
+
+    internal static OwnedDesktopConversation FromCommand(JsonElement command)
+    {
+        var slot = WorkflowV2Client.RequiredString(command, "kind") switch
+        {
+            "PREPARE_TASK_LIST" => "PLANNING",
+            "INITIALIZE_A0" => "A0",
+            _ => throw new IOException("Unsupported Desktop preparation command.")
+        };
+        if (!command.TryGetProperty("dispatchAllowed", out var dispatch) || dispatch.ValueKind != JsonValueKind.True)
+            throw new IOException("Server did not allow new dispatch.");
+        var workflow = WorkflowV2Client.RequiredString(command, "workflowId");
+        var payload = command.GetProperty("payload");
+        if (WorkflowV2Client.RequiredString(payload, "workflowId") != workflow ||
+            !payload.GetProperty("ownershipEpoch").TryGetInt64(out var epoch) || epoch < 1)
+            throw new IOException("Invalid Desktop command ownership.");
+        return new(workflow, WorkflowV2Client.RequiredString(payload, "agentId"),
+            WorkflowV2Client.RequiredString(payload, "conversationId"), epoch, slot);
+    }
+}
+
+internal sealed record DesktopRecordReceipt(string Reference, string Fingerprint, long Version);
+
+// Immutable, encrypted mutation requests/results. A replay is an HTTP idempotency replay,
+// never permission to repeat an external send, create, repository operation or cleanup.
+internal sealed class WorkflowMutationJournal
+{
+    private readonly WorkflowV2Client client;
+    private readonly string directory;
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private sealed record Receipt(string Operation, string IntentFingerprint, JsonElement Request, JsonElement? Result);
+
+    internal WorkflowMutationJournal(WorkflowV2Client client)
+    {
+        if (!client.Registered) throw new InvalidOperationException("Register Desktop before opening its protocol journal.");
+        this.client = client;
+        directory = Path.Combine(client.JournalDirectory, "protocol-" + DesktopPromptJournal.Fingerprint(client.ClientId!));
+        Directory.CreateDirectory(directory);
+    }
+
+    internal async Task<JsonElement> InvokeAsync(string scope, string operation, object intent,
+        Func<string, object> requestFactory, CancellationToken ct)
+    {
+        var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope);
+        var fingerprint = DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(intent));
+        var path = Path.Combine(directory, key + ".dpapi");
+        await gate.WaitAsync(ct);
+        try
+        {
+            Receipt receipt;
+            if (File.Exists(path))
+            {
+                receipt = JsonSerializer.Deserialize<Receipt>(DesktopSecretFile.Read(path))
+                    ?? throw new IOException("Unreadable protocol request journal.");
+                if (receipt.Operation != operation || receipt.IntentFingerprint != fingerprint)
+                    throw new IOException("Protocol mutation intent changed; reconcile before proceeding.");
+                if (receipt.Result is { } known) return known;
+            }
+            else
+            {
+                receipt = new(operation, fingerprint, JsonSerializer.SerializeToElement(requestFactory(key)), null);
+                DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt), replace: false);
+            }
+            // The exact stored JSON, including expectedVersion, IDs, time and request key,
+            // is reused if the network or process lost the earlier acknowledgment.
+            var result = await client.CallAsync(operation, receipt.Request, ct);
+            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt with { Result = result }));
+            return result;
+        }
+        finally { gate.Release(); }
+    }
+}
+
+internal sealed class WorkflowV2Protocol
+{
+    private readonly WorkflowV2Client client;
+    private readonly WorkflowMutationJournal journal;
+
+    internal WorkflowV2Protocol(WorkflowV2Client client)
+    {
+        this.client = client;
+        journal = new(client);
+    }
+
+    internal static long Version(JsonElement reply)
+    {
+        if (!reply.TryGetProperty("version", out var field) || !field.TryGetInt64(out var version) || version < 0)
+            throw new IOException("Missing server workflow version.");
+        return version;
+    }
+
+    private static DesktopRecordReceipt RecordReceipt(JsonElement result, string body)
+    {
+        var fingerprint = WorkflowV2Client.RequiredString(result, "fingerprint");
+        if (fingerprint != DesktopPromptJournal.Fingerprint(body))
+            throw new IOException("Server record fingerprint does not match exact content.");
+        return new(WorkflowV2Client.RequiredString(result, "ref"), fingerprint, Version(result));
+    }
+
+    internal async Task<DesktopRecordReceipt> RecordEvidenceAsync(string scope, string workflowId, string content,
+        long expectedVersion, CancellationToken ct)
+    {
+        var result = await journal.InvokeAsync(scope + ":evidence", "record", new { workflowId, content },
+            key => new { workflowId, kind = "EVIDENCE", content, expectedVersion, idempotencyKey = key }, ct);
+        return RecordReceipt(result, content);
+    }
+
+    internal async Task<DesktopRecordReceipt> RecordPromptAsync(string scope, OwnedDesktopConversation owned,
+        DesktopPromptStage stage, string content, string? taskId, long expectedVersion, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(content) || !Enum.IsDefined(stage))
+            throw new ArgumentException("Invalid prompt.");
+        var correlation = owned.Correlation(taskId: taskId);
+        var result = await journal.InvokeAsync(scope + ":prompt", "record",
+            new { owned.WorkflowId, correlation, stage, content },
+            key => new { workflowId = owned.WorkflowId, kind = "PROMPT", content, correlation,
+                stage = stage.ToString(), expectedVersion, idempotencyKey = key }, ct);
+        return RecordReceipt(result, content);
+    }
+
+    internal async Task<JsonElement> MessageAsync(string scope, string workflowId, string type,
+        object payload, object? correlation, long expectedVersion, CancellationToken ct)
+    {
+        if (type is not ("PROMPT_SUBMISSION" or "AGENT_RESPONSE" or "INITIALIZATION_ACK" or "INSTRUCTIONS_ACK" or
+            "TASK_LIST_SUBMITTED" or "BLOCKER" or "USER_DECISION" or "REPOSITORY_READY" or "RECOVERY_REPORT"))
+            throw new InvalidOperationException("Message not supported by the Desktop preparation adapter.");
+        var reserved = await journal.InvokeAsync(scope + ":reserve", "reserve", new { workflowId, type, payload, correlation },
+            key => new { workflowId, kind = "MESSAGE", expectedVersion, idempotencyKey = key }, ct);
+        var messageId = WorkflowV2Client.RequiredString(reserved, "id");
+        return await journal.InvokeAsync(scope + ":message", "message", new { workflowId, type, payload, correlation, messageId },
+            key =>
+            {
+                var message = new Dictionary<string, object>
+                {
+                    ["schemaVersion"] = "2.0", ["messageId"] = messageId, ["type"] = type,
+                    ["workflowId"] = workflowId, ["actor"] = new { kind = "DESKTOP", clientId = client.ClientId },
+                    ["sentAt"] = DateTimeOffset.UtcNow.ToString("O"), ["idempotencyKey"] = key, ["payload"] = payload
+                };
+                if (correlation is not null) message["correlation"] = correlation;
+                return new { expectedVersion = Version(reserved), idempotencyKey = key, message };
+            }, ct);
+    }
+
+    internal Task<JsonElement> RecordSubmissionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        string submissionState, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (submissionState is not ("INTENDED" or "CONFIRMED" or "UNCERTAIN" or "REJECTED"))
+            throw new InvalidOperationException("Invalid submission state.");
+        if (submissionState == "INTENDED" && checkpoint.Phase != DesktopPromptPhase.SendIntended ||
+            submissionState == "CONFIRMED" && checkpoint.Phase != DesktopPromptPhase.Submitted)
+            throw new InvalidOperationException("Submission state does not match durable local intent/evidence.");
+        var command = checkpoint.Command;
+        return MessageAsync(command.PromptId + ":submission:" + submissionState, command.WorkflowId, "PROMPT_SUBMISSION",
+            new { promptId = command.PromptId, agentId = command.AgentId, conversationId = command.ConversationId,
+                stage = command.Stage.ToString(), promptFingerprint = command.Fingerprint, submissionState },
+            owned.Correlation(command.PromptId, command.TaskId), expectedVersion, ct);
+    }
+
+    internal async Task<JsonElement> RegisterVerifiedConversationAsync(DesktopPromptCheckpoint checkpoint,
+        OwnedDesktopConversation owned, ProductionChatObservation observation, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (!observation.Readable || !observation.ExactUniqueTitle || !observation.Idle || observation.Generating ||
+            observation.Draft != "" || !DesktopPromptRecovery.Same(observation.LastPrompt, checkpoint.Command.Body) ||
+            !DesktopPromptRecovery.Same(observation.LastResponse, checkpoint.Response))
+            throw new IOException("Exact verified idle chat and captured turn required.");
+        var verifiedProviderReference = "desktop-title:" + checkpoint.Command.ExactTitle;
+        var evidenceBody = JsonSerializer.Serialize(new { verifiedProviderReference,
+            promptFingerprint = checkpoint.Command.Fingerprint, responseFingerprint = checkpoint.ResponseFingerprint });
+        var evidence = await RecordEvidenceAsync(checkpoint.Command.PromptId + ":identity", owned.WorkflowId,
+            evidenceBody, expectedVersion, ct);
+        return await journal.InvokeAsync(checkpoint.Command.PromptId + ":conversation", "conversation",
+            new { owned, verifiedProviderReference, evidenceRef = evidence.Reference },
+            key => new { workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+                ownershipEpoch = owned.OwnershipEpoch, verifiedProviderReference, evidenceRef = evidence.Reference,
+                expectedVersion = evidence.Version, idempotencyKey = key }, ct);
+    }
+
+    internal async Task<JsonElement> PersistCapturedResponseAsync(DesktopPromptCheckpoint checkpoint,
+        OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (checkpoint.Phase != DesktopPromptPhase.ResponseCaptured || checkpoint.Response is not { } response ||
+            checkpoint.CapturedAt is not { } capturedAt || checkpoint.ResponseFingerprint != DesktopPromptJournal.Fingerprint(response))
+            throw new IOException("Complete durable local response required.");
+        var command = checkpoint.Command;
+        var correlation = owned.Correlation(command.PromptId, command.TaskId);
+        var result = await journal.InvokeAsync(command.PromptId + ":response-record", "record",
+            new { correlation, response }, key => new { workflowId = owned.WorkflowId, kind = "RESPONSE",
+                content = response, correlation, expectedVersion, idempotencyKey = key }, ct);
+        var receipt = RecordReceipt(result, response);
+        return await MessageAsync(command.PromptId + ":response", owned.WorkflowId, "AGENT_RESPONSE",
+            new { promptId = command.PromptId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+                responseRef = receipt.Reference, responseFingerprint = receipt.Fingerprint,
+                complete = true, capturedAt = capturedAt.ToString("O") }, correlation, receipt.Version, ct);
+    }
+
+    internal Task<JsonElement> AcknowledgeInitializationAsync(DesktopPromptCheckpoint checkpoint,
+        OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        RequireAcknowledgment(checkpoint, DesktopPromptStage.A_INITIALIZE);
+        return MessageAsync(checkpoint.Command.PromptId + ":initialized", owned.WorkflowId, "INITIALIZATION_ACK",
+            new { agentId = owned.AgentId, conversationId = owned.ConversationId,
+                acknowledgedIdentity = true, waitConfirmed = true },
+            owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
+    }
+
+    internal Task<JsonElement> AcknowledgeInstructionsAsync(DesktopPromptCheckpoint checkpoint,
+        OwnedDesktopConversation owned, string instructionVersion, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        RequireAcknowledgment(checkpoint, DesktopPromptStage.B_INSTRUCTIONS);
+        if (string.IsNullOrWhiteSpace(instructionVersion) || instructionVersion.Length > 100)
+            throw new ArgumentException("Invalid instruction version.");
+        return MessageAsync(checkpoint.Command.PromptId + ":instructed", owned.WorkflowId, "INSTRUCTIONS_ACK",
+            new { agentId = owned.AgentId, conversationId = owned.ConversationId, instructionVersion, ready = true },
+            owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
+    }
+
+    internal Task<JsonElement>? SubmitPlanningPacketAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        PlanningInput input, long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (owned.Slot != "PLANNING" || checkpoint.Command.Stage != DesktopPromptStage.C_WORK ||
+            checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
+            input.WorkflowId != owned.WorkflowId || checkpoint.Response is null)
+            throw new IOException("Verified captured planning response and durable reference required.");
+        var packet = WorkflowPlanning.Parse(checkpoint.Response, input);
+        return packet is null ? null : MessageAsync(checkpoint.Command.PromptId + ":planning-packet", owned.WorkflowId,
+            packet.Type, packet.Payload, owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
+    }
+
+    internal Task<JsonElement> AcknowledgeCommandAsync(string commandId, string workflowId, CancellationToken ct)
+        => journal.InvokeAsync(commandId + ":delivery-ack", "ack", new { commandId, workflowId },
+            key => new { commandId, idempotencyKey = key }, ct);
+
+    // Lease reconciliation is not equivalent to retry permission. Callers must provide evidence
+    // for an expired lease and must reconcile uncertain prompt state before any external action.
+    internal Task<JsonElement> LeaseAsync(string scope, OwnedDesktopConversation owned, string action,
+        string? evidenceRef, long expectedVersion, CancellationToken ct)
+    {
+        if (action is not ("RENEW" or "RECONCILE") ||
+            action == "RECONCILE" && string.IsNullOrWhiteSpace(evidenceRef) ||
+            action == "RENEW" && evidenceRef is not null)
+            throw new ArgumentException("Invalid lease operation.");
+        return journal.InvokeAsync(scope + ":lease", "lease", new { owned, action, evidenceRef }, key =>
+        {
+            var request = new Dictionary<string, object>
+            {
+                ["workflowId"] = owned.WorkflowId, ["agentId"] = owned.AgentId, ["conversationId"] = owned.ConversationId,
+                ["ownershipEpoch"] = owned.OwnershipEpoch, ["action"] = action,
+                ["expectedVersion"] = expectedVersion, ["idempotencyKey"] = key
+            };
+            if (evidenceRef is not null) request["evidenceRef"] = evidenceRef;
+            return request;
+        }, ct);
+    }
+
+    private void Match(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
+    {
+        var command = checkpoint.Command;
+        if (command.ClientId != client.ClientId || command.WorkflowId != owned.WorkflowId ||
+            command.AgentId != owned.AgentId || command.ConversationId != owned.ConversationId ||
+            command.OwnershipEpoch != owned.OwnershipEpoch || command.Role != owned.Slot)
+            throw new IOException("Desktop checkpoint ownership or epoch mismatch.");
+    }
+
+    private static void RequireAcknowledgment(DesktopPromptCheckpoint checkpoint, DesktopPromptStage stage)
+    {
+        if (checkpoint.Command.Stage != stage || checkpoint.Phase != DesktopPromptPhase.Reported ||
+            string.IsNullOrWhiteSpace(checkpoint.ResponseRef) || checkpoint.Command.ExpectedAcknowledgment is not { } expected ||
+            !DesktopPromptRecovery.Same(checkpoint.Response, expected))
+            throw new IOException("Exact acknowledged response not durably reported.");
+    }
+}

@@ -125,7 +125,7 @@ internal static partial class DesktopChat
 
     public static string Search(string query) => Search(query, verifyAbsence: false);
 
-    internal static string Search(string query, bool verifyAbsence)
+    internal static string Search(string query, bool verifyAbsence, bool requireUnique = false)
     {
         if (query.Any(char.IsControl))
             return "Enter the search criteria on one line.";
@@ -197,7 +197,7 @@ internal static partial class DesktopChat
             {
                 value.SetValue(query);
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence);
+                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence, requireUnique);
             }
             catch (InvalidOperationException) { }
             SetForegroundWindow(handle);
@@ -218,7 +218,7 @@ internal static partial class DesktopChat
             for (var i = 0; i < 10; i++)
             {
                 if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence);
+                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence, requireUnique);
                 Thread.Sleep(100);
             }
             return "Check the search field in ChatGPT Desktop.";
@@ -230,7 +230,7 @@ internal static partial class DesktopChat
         }
     }
 
-    private static string OpenExactSearchResult(AutomationElement window, AutomationElement field, IntPtr handle, string query, bool verifyAbsence)
+    private static string OpenExactSearchResult(AutomationElement window, AutomationElement field, IntPtr handle, string query, bool verifyAbsence, bool requireUnique)
     {
         var scope = TreeWalker.ControlViewWalker.GetParent(field);
         var results = new List<AutomationElement>();
@@ -299,6 +299,8 @@ internal static partial class DesktopChat
                 : "No selectable chat rows were exposed by Windows search.";
         }
         if (verifyAbsence) return "The test title still appears in search. Check whether the chat was deleted.";
+        if (requireUnique && results.Count != 1)
+            return "Multiple exact chat title matches. Production recovery requires one verified conversation.";
 
         var ranked = results.OrderBy(row => row.Current.BoundingRectangle.Top)
             .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();
