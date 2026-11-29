@@ -1,0 +1,156 @@
+// Simulated external UI failures against Agent 2's real WorkerExecutor.
+ // Not a Chrome/provider live smoke, and not an HTTP/server authorization test.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { WorkerExecutor, fingerprint } from '../../src/v2-worker-executor.ts';
+
+const url = 'https://chatgpt.com/c/fixture-worker';
+const client = {clientId:'client-1', installationId:'profile-1'};
+const lease = '2099-01-01T00:00:00Z';
+const at = (seconds) => new Date(Date.UTC(2026,10,28,20,0,seconds)).toISOString();
+
+async function fixture() {
+  const command = {
+    workflowId:'workflow-1',taskId:'task-1',roundId:'round-1',agentId:'agent-1',
+    executionId:'exec-1',promptId:'prompt-1',conversationId:'chat-1',ownershipEpoch:1,
+    commandId:'command-1',ownerClientId:client.clientId,stateVersion:3,
+    leaseExpiresAt:lease,agentSlot:'A1',stage:'C_WORK',prompt:'Synthetic task',
+    promptFingerprint:await fingerprint('Synthetic task'),conversationUrl:url,
+  };
+  const data = new Map(), calls = [], recovery = [];
+  let page = {tabId:1,url,state:'IDLE',draft:false,latestUser:'prior prompt',
+    latestUserId:'u0',reply:'prior response',replyId:'r0',replyAfterUser:true,
+    complete:true,observedAt:at(0)};
+  let grant = {commandId:command.commandId,ownerClientId:client.clientId,
+    ownershipEpoch:1,stateVersion:3,leaseExpiresAt:lease,maySubmit:true,mayObserve:true,
+    conversationUrl:url};
+  let submitError = false, storeError = false, ackError = false;
+  const journal = {
+    async get(id){return structuredClone(data.get(id));},
+    async put(j){data.set(j.command.promptId,structuredClone(j));},
+    async list(){return structuredClone([...data.values()]);},
+  };
+  const browser = {
+    async prepare(){calls.push('prepare');return {tabId:1,url};},
+    async observe(){calls.push('observe');return structuredClone(page);},
+    async submit(){
+      calls.push('send');
+      if(submitError)throw new Error('simulated lost Send acknowledgment');
+    },
+  };
+  const server = {
+    async authorize(){return structuredClone(grant);},
+    async recordSubmission(_client,_cmd,evidence){calls.push(evidence.state);},
+    async reportRecovery(_client,_cmd,evidence){recovery.push(evidence);},
+    async storeResponse(_client,_cmd,capture,key){
+      calls.push('store:'+key);
+      if(storeError){storeError=false;throw new Error('simulated lost store acknowledgment');}
+      return {responseRef:'response-1',fingerprint:capture.fingerprint};
+    },
+    async acceptResponse(){calls.push('accept');},
+    async ackCommand(){calls.push('ack');if(ackError){ackError=false;throw new Error('lost command ACK');}},
+  };
+  let executor = new WorkerExecutor(server,browser,journal,1000);
+  return {command,calls,recovery,journal,
+    step:()=>executor.step(client,command),
+    restart:()=>{executor=new WorkerExecutor(server,browser,journal,1000);},
+    setPage:x=>{page={...page,...x};},
+    setGrant:x=>{grant={...grant,...x};},
+    failSend:()=>{submitError=true;}, failStore:()=>{storeError=true;},failAck:()=>{ackError=true;},
+    count:name=>calls.filter(x=>x===name).length,
+    phase:async()=> (await journal.get(command.promptId))?.phase,
+    response:(seconds=3)=>{page={...page,latestUser:command.prompt,latestUserId:'u1',
+      state:'IDLE',reply:'complete reply',replyId:'r1',replyAfterUser:true,complete:true,observedAt:at(seconds)};},
+  };
+}
+
+test('R01/R02: uncertain Send, Stop-only provisional evidence and restart never resend',async()=>{
+  const f=await fixture();f.failSend();
+  await f.step();
+  assert.equal(await f.phase(),'ATTEMPTED');
+  assert.ok(f.calls.indexOf('INTENDED')<f.calls.indexOf('send'));
+  f.restart();
+  f.setPage({state:'GENERATING',observedAt:at(1)});
+  await f.step();
+  assert.equal(f.count('CONFIRMED'),0);
+  f.response(3);await f.step();
+  f.response(5);await f.step();
+  assert.equal(f.count('send'),1);
+  assert.equal(f.count('CONFIRMED'),1);
+  assert.equal(f.count('ack'),1);
+  assert.equal(await f.phase(),'ACKED');
+  await f.step();assert.equal(f.count('send'),1);
+  assert.ok(f.recovery.every(x=>x.retryAllowed===false));
+});
+
+test('R03: incomplete/unstable replies cannot trigger store or accept',async()=>{
+  const f=await fixture();await f.step();
+  f.response(2);f.setPage({complete:false});await f.step();
+  f.response(3);await f.step();
+  f.setPage({reply:'changed reply',observedAt:at(5)});await f.step();
+  assert.equal(f.count('accept'),0);
+  f.setPage({observedAt:at(7)});await f.step();
+  assert.equal(f.count('accept'),1);
+  assert.equal(await f.phase(),'ACKED');
+  assert.equal((await f.journal.get(f.command.promptId)).capture.body,'changed reply');
+});
+
+test('R03/R04: unexpected conversation after send is rejected without another send',async()=>{
+  const f=await fixture();await f.step();f.response();
+  f.setPage({url:'https://chatgpt.com/c/unrelated'});
+  await assert.rejects(f.step(),/conversation/i);
+  assert.equal(f.count('send'),1);
+  assert.equal(f.count('accept'),0);
+});
+
+test('R05: unsent draft is preserved by never invoking submit',async()=>{
+  const f=await fixture();f.setPage({draft:true});
+  await f.step();
+  assert.equal(f.count('send'),0);
+  assert.equal(await f.phase(),'INTENDED');
+  assert.ok(f.recovery.length);
+  assert.equal(f.recovery[0].retryAllowed,false);
+});
+
+test('R06/R07: response-store or ACK interruption retries same key, never Send',async()=>{
+  const f=await fixture();await f.step();f.response(2);await f.step();
+  f.failStore();f.response(4);
+  await assert.rejects(f.step(),/store acknowledgment/);
+  assert.equal(await f.phase(),'CAPTURED');
+  assert.equal(f.count('accept'),0);
+  f.restart();f.failAck();
+  await assert.rejects(f.step(),/command ACK/);
+  assert.equal(await f.phase(),'ACCEPTED');
+  assert.equal(f.count('accept'),1);
+  f.restart();await f.step();
+  assert.equal(f.count('send'),1);
+  assert.equal(f.count('store:prompt-1:response'),2);
+  assert.equal(f.count('ack'),2);
+  assert.equal(await f.phase(),'ACKED');
+  assert.ok(f.calls.indexOf('store:prompt-1:response')<f.calls.indexOf('accept'));
+});
+
+test('R08: blocked provider observation never produces success',async()=>{
+  const f=await fixture();await f.step();f.response();
+  f.setPage({state:'BLOCKED'});await f.step();
+  assert.equal(f.count('send'),1);
+  assert.equal(f.count('accept'),0);
+  assert.ok(f.recovery.some(x=>/legitimate access/.test(x.evidence)&&!x.retryAllowed));
+});
+
+test('R11: stale owner/epoch rejected before browser operation',async()=>{
+  for(const change of [{ownershipEpoch:2},{ownerClientId:'foreign'},{leaseExpiresAt:at(0)}]){
+    const f=await fixture();f.setGrant(change);
+    await assert.rejects(f.step(),/fence/i);
+    assert.equal(f.count('prepare'),0);assert.equal(f.count('send'),0);
+  }
+});
+
+test('10.7: pause blocks new send but permits monitoring in-flight response',async()=>{
+  const f=await fixture();f.setGrant({maySubmit:false});
+  await assert.rejects(f.step(),/fence/i);assert.equal(f.count('send'),0);
+  f.setGrant({maySubmit:true});await f.step();
+  f.setGrant({maySubmit:false,mayObserve:true});
+  f.response(3);await f.step();f.response(5);await f.step();
+  assert.equal(f.count('send'),1);assert.equal(f.count('ack'),1);
+});
