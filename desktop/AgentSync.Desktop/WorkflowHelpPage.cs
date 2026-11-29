@@ -8,6 +8,41 @@ public partial class MainWindow
 {
     private void ShowWorkflowHelp()
     {
+        Page.Children.Add(Text("AgentSync 2 · Architecture and workflow", 25, Ink, true));
+        var tabs = new WrapPanel { Margin = new Thickness(0, 8, 0, 12) };
+        var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var sections = new (string Label, string Icon, Action<Panel> Render)[]
+        {
+            ("Architecture", "\uE943", ShowWorkflowArchitecture),
+            ("Lifecycle", "\uE8AB", ShowWorkflowLifecycle),
+            ("Handoffs", "\uE8A7", ShowWorkflowHandoffs),
+            ("Recovery", "\uE777", ShowWorkflowRecovery)
+        };
+        var buttons = new List<Button>();
+        void Select(int index)
+        {
+            var target = new StackPanel();
+            sections[index].Render(target);
+            content.Content = target;
+            for (var i = 0; i < buttons.Count; i++)
+                buttons[i].BorderBrush = i == index ? DashboardAccent : DashboardBorder;
+            PageScroll.ScrollToTop();
+        }
+        for (var i = 0; i < sections.Length; i++)
+        {
+            var index = i;
+            var section = sections[index];
+            var button = DashboardAction(section.Label, section.Icon, () => Select(index));
+            buttons.Add(button);
+            tabs.Children.Add(button);
+        }
+        Page.Children.Add(tabs);
+        Page.Children.Add(content);
+        Select(0);
+    }
+
+    private void ShowWorkflowLifecycle(Panel target)
+    {
         var flow = new StackPanel { MaxWidth = 650 };
         var chrome = ColorBrush("#60DCC5");
         var desktop = ColorBrush("#BBA6FF");
@@ -53,7 +88,12 @@ public partial class MainWindow
         outcomes.Children.Add(more);
         outcomes.Children.Add(done);
         flow.Children.Add(outcomes);
-        DashboardSection(Page, "\uE8AB", "Workflow lifecycle", flow);
+        DashboardSection(target, "\uE8AB", "Workflow lifecycle", flow);
+    }
+
+    private void ShowWorkflowRecovery(Panel target)
+    {
+        var review = ColorBrush("#F8CE80");
 
         var interruptions = new StackPanel { MaxWidth = 650 };
         foreach (var (icon, state, reason, transition) in new[]
@@ -72,13 +112,13 @@ public partial class MainWindow
             node.Margin = new Thickness(0, 0, 0, 8);
             interruptions.Children.Add(node);
         }
-        DashboardSection(Page, "\uE946", "When a workflow stops progressing", interruptions);
+        DashboardSection(target, "\uE946", "When a workflow stops progressing", interruptions);
 
         var tips = Stack(
             WorkflowHelpTip("Track progress", "Open Dashboard to see the workflow, task list, percentage, agent states, and cleanup status."),
             WorkflowHelpTip("Pause or recover", "Use Pause all to stop new dispatch. Running replies can finish. Use recovery controls to inspect an uncertain send or open a draft with saved context."),
             WorkflowHelpTip("Check a stalled handoff", "Check the server and Chrome pairing, ChatGPT site access, and the registered chat title. If Desktop asks for an exact title, use the title shown in the status message."));
-        DashboardSection(Page, "\uE897", "Tracking and recovery", tips, DashboardAction("Open Dashboard", "\uE80F", () => Show("Dashboard")));
+        DashboardSection(target, "\uE897", "Tracking and recovery", tips, DashboardAction("Open Dashboard", "\uE80F", () => Show("Dashboard")));
     }
 
     private static Border WorkflowHelpNode(string icon, Brush tone, string owner, string title, string details)

@@ -69,7 +69,7 @@ public partial class MainWindow : Window
             button.Background = label == name ? ColorBrush("#242424") : Brushes.Transparent;
             if (button.Content is TextBlock icon) icon.Foreground = label == name ? Accent : Muted;
         }
-        if (name != "Dashboard") Page.Children.Add(Text(name, 22, Ink, true));
+        if (name is not ("Dashboard" or "Help")) Page.Children.Add(Text(name, 22, Ink, true));
         switch (name)
         {
             case "Dashboard": ShowWorkflowDashboard(); break;
