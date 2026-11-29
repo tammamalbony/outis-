@@ -140,6 +140,14 @@ internal sealed class ProductionConversationRunner
         PlanningInput? planning = kind == "PREPARE_TASK_LIST" ? PlanningInput.FromCommand(command) : null;
         var instructions = planning is null ? A0Instructions(owned, title) : PlanningInstructions(planning, owned, title);
         var identity = IdentityPrompt(owned, title);
+        var status = await StatusAsync(workflowId);
+        var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
+            WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
+        var recordedIdentity = conversation.GetProperty("prompts").EnumerateArray().FirstOrDefault(item =>
+            ReadRecoveryText(item, "stage") == "A_INITIALIZE");
+        if (recordedIdentity.ValueKind == JsonValueKind.Object)
+            identity.Body = await ReadWholeRecordAsync(workflowId, "PROMPT",
+                WorkflowV2Client.RequiredString(recordedIdentity, "promptId"));
         var identityCheckpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.A_INITIALIZE,
             identity.Body, identity.Expected, null, null, createChat: true);
         await protocol.AcknowledgeInitializationAsync(identityCheckpoint, owned, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
@@ -1460,7 +1468,11 @@ internal sealed class ProductionConversationRunner
     private static (string Body, string Expected) IdentityPrompt(OwnedDesktopConversation owned, string title)
     {
         var expected = $"AGENTSYNC2-INITIALIZED/{owned.WorkflowId}/{owned.AgentId}";
-        return ($"You are a dedicated AgentSync 2 {owned.Slot} conversation. This chat is owned by workflow {owned.WorkflowId}, agent {owned.AgentId}, conversation {owned.ConversationId}. Do not claim any external action or repository access. The Desktop operator will rename this chat exactly to {title}. Reply with exactly this line and nothing else: {expected}", expected);
+        return ($"Exact conversation title: {title}\n" +
+            $"Set this conversation's title to exactly \"{title}\" using the chat's rename capability if available. " +
+            "If the app generates the title automatically, use the exact requested title verbatim. " +
+            $"You are the dedicated AgentSync 2 {owned.Slot} conversation for workflow {owned.WorkflowId}, agent {owned.AgentId}, conversation {owned.ConversationId}. " +
+            $"Do not claim external actions or repository access. Reply with exactly this line and nothing else: {expected}", expected);
     }
 
     private static (string Body, string Expected) PlanningInstructions(PlanningInput input, OwnedDesktopConversation owned, string title)
