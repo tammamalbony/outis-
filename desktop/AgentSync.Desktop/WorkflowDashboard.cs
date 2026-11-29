@@ -124,20 +124,24 @@ public partial class MainWindow
             reconcileWorkflowControl.IsEnabled = enabled && !workflowBusy && pendingWorkflowControl;
     }
 
-    private async Task RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
+    private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
     {
-        if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
+        if (workflowBusy || workflowShutdown.IsCancellationRequested) return false;
         workflowBusy = true;
+        if (workflowSelector is not null) workflowSelector.IsEnabled = false;
         SetWorkflowActions(false);
-        try { await action(GetWorkflowClient()); }
+        try { await action(GetWorkflowClient()); return true; }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             // Known local messages are bounded, never display raw server responses or credential contents.
-            Feedback.Text = $"v2 operation unavailable ({error.GetType().Name}). Refresh and reconcile before retry.";
+            if (!workflowShutdown.IsCancellationRequested)
+                Feedback.Text = $"v2 operation unavailable ({error.GetType().Name}). Refresh and reconcile before retry.";
+            return false;
         }
         finally
         {
             workflowBusy = false;
+            if (workflowSelector is not null) workflowSelector.IsEnabled = true;
             SetWorkflowActions(false);
         }
     }
@@ -149,7 +153,8 @@ public partial class MainWindow
         selectedWorkflowVersion = null;
         selectedWorkflowState = null;
         pendingWorkflowControl = false;
-        await RunWorkflowActionAsync(async client =>
+        if (current == "Dashboard" && workflowState is not null) workflowState.Text = "Refreshing server state…";
+        var refreshed = await RunWorkflowActionAsync(async client =>
         {
             if (!client.Registered)
             {
@@ -206,7 +211,16 @@ public partial class MainWindow
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
         });
-        if (current == "Dashboard") SetWorkflowActions(selectedWorkflowVersion.HasValue);
+        if (current == "Dashboard")
+        {
+            if (!refreshed)
+            {
+                selectedWorkflowVersion = null;
+                selectedWorkflowState = null;
+                if (workflowState is not null) workflowState.Text = "Unavailable · snapshots may be stale";
+            }
+            SetWorkflowActions(refreshed && selectedWorkflowVersion.HasValue);
+        }
     }
 
     private async Task ControlSelectedWorkflowAsync(string action)
