@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 import uuid
 
@@ -14,10 +15,11 @@ class FoundationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "fixture.sqlite3")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute("CREATE TABLE workflow_batches (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
             db.execute("INSERT INTO workflow_batches VALUES ('old','original bytes')")
             db.execute("PRAGMA user_version=42")
+            db.commit()
         self.desktop = self.enroll("DESKTOP", "desktop")
         self.extension = self.enroll("EXTENSION", "ext-one")
         self.other = self.enroll("EXTENSION", "ext-two")
@@ -95,7 +97,7 @@ class FoundationTests(unittest.TestCase):
 
     def test_migration_and_independent_credentials(self):
         self.assertNotEqual(self.extension["token"], self.other["token"])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT body FROM workflow_batches WHERE id='old'").fetchone()[0], "original bytes")
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 42)
             self.assertNotIn(self.extension["token"], str(db.execute("SELECT * FROM v2_clients").fetchall()))
@@ -149,8 +151,9 @@ class FoundationTests(unittest.TestCase):
         self.message(wid, "PROMPT_SUBMISSION", {**p, "submissionState": "UNCERTAIN"}, pc)
         with self.assertRaises(v2.Rejected):
             self.prepare(wid, corr, "A_INITIALIZE")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+            db.commit()
         self.call(self.desktop, "heartbeat", {})
         with self.assertRaises(v2.Rejected) as caught:
             self.mutate(wid, "lease", **corr, action="RENEW")
@@ -192,6 +195,42 @@ class FoundationTests(unittest.TestCase):
                          "finishAckMessageIds": ["fake"], "evidenceRefs": ["fake"]})
         self.assertIn(caught.exception.status, (400, 403, 409))
         self.assertEqual(self.status(wid)["cursor"], 0)
+
+    def test_blocker_details_reach_status_workflows_and_commands(self):
+        wid = self.upload()["workflowId"]
+        pc = self.ready_planning(wid)
+        blocker = {"question": "Which supported target?", "why": "Two options are viable.",
+                   "options": [{"optionId": "option-a", "label": "Use A", "consequence": "One day of work."},
+                               {"optionId": "option-b", "label": "Use B", "consequence": "Requires a migration."}],
+                   "recommendedOptionId": "option-a", "blockedScope": ["task list"], "partialWork": "MUST_PAUSE"}
+        result = self.message(wid, "BLOCKER", blocker, pc)
+        status = self.status(wid)
+        workflow = next(item for item in self.call(self.desktop, "workflows", {})["workflows"] if item["workflowId"] == wid)
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"]
+                       if item["kind"] == "USER_DECISION_REQUIRED")
+        for view in (status["pendingBlocker"], workflow["pendingBlocker"], command["payload"]):
+            self.assertEqual(view["blockerMessageId"], result["blockerMessageId"])
+            self.assertEqual(view["recommendedOptionId"], "option-a")
+            self.assertEqual(view["options"][1]["consequence"], "Requires a migration.")
+
+    def test_operator_gated_archive_cleanup(self):
+        wid = self.upload()["workflowId"]
+        corr = self.planning(wid)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_workflows SET state='WAITING_FOR_APPROVAL',resume_state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.execute("INSERT INTO v2_repository_closeout VALUES(?,?,?)", (wid, "closeout-fixture", v2.encoded({"verified": "by test operator"})))
+            db.commit()
+        version = self.status(wid)["version"]
+        authorized = v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+        self.assertEqual(authorized["state"], "CLEANUP_PENDING")
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["kind"] == "CLEANUP_CONVERSATION")
+        self.assertEqual(command["payload"]["operation"], "ARCHIVE")
+        self.assertNotEqual(command["payload"]["operation"], "DELETE")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed planning chat archived")
+        result = self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": command["payload"]["cleanupOperationId"],
+            "conversationId": corr["conversationId"], "agentId": corr["agentId"],
+            "result": "ARCHIVED", "evidenceRef": evidence["ref"]}, corr)
+        self.assertEqual(result["state"], "COMPLETED")
 
     def initialize(self, wid, slot, actor, execution=None):
         agent = next(a for a in self.status(wid, actor)["agents"] if a["slot"] == slot)
@@ -260,6 +299,11 @@ class FoundationTests(unittest.TestCase):
             result = self.message(wid, "WORKER_RESULT", {"agentSlot": slot, "agentId": wc["agentId"],
                 "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture"],
                 "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+            self.assertTrue(result["finishCommandQueued"])
+            finish_command = next(c for c in self.call(self.extension, "commands", {})["commands"]
+                                  if c["kind"] == "WORKER_FINISH")
+            self.assertEqual(finish_command["payload"]["stage"], "E_FINISH")
+            self.assertEqual(finish_command["payload"]["executionId"], wc["executionId"])
             _, ack = self.finish(wid, wc, self.extension)
             finish_ids.append(ack)
         summary = self.call(self.desktop, "summary", {"workflowId": wid})

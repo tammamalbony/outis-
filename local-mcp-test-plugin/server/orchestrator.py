@@ -84,6 +84,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_prompt_links (prompt_id TEXT PRIMARY KEY, round_id TEXT NOT NULL, execution_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_acceptance (task_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, message_id TEXT NOT NULL, body TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS v2_repository_closeout (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_cleanup (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, agent_id TEXT NOT NULL, conversation_id TEXT NOT NULL, client_id TEXT NOT NULL, ownership_epoch INTEGER NOT NULL, operation TEXT NOT NULL, state TEXT NOT NULL, result_message_id TEXT, UNIQUE(workflow_id,conversation_id))",
     "CREATE INDEX IF NOT EXISTS v2_command_owner ON v2_commands(client_id,acked)",
     "CREATE INDEX IF NOT EXISTS v2_event_workflow ON v2_events(workflow_id,id)",
 )
@@ -186,6 +187,13 @@ def enqueue(db, client_id, workflow_id, kind, body):
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
     return command
+
+
+def prompt_protocol(workflow_id, slot, role):
+    return {"version": "AGENTSYNC_V2_PROMPT_V1", "conversationTitle": f"AgentSync {workflow_id} {slot}",
+            "agentSlot": slot, "role": role,
+            "stages": ["A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK", "D_FOLLOW_UP", "E_FINISH"],
+            "clientMustCaptureRawResponse": True, "clientMustNotInventAgentResults": True}
 
 
 def create_agent(db, workflow_id, client_id, slot):
@@ -378,7 +386,8 @@ def start_round(db, client, w, a, corr, prompt, kind, payload, mid):
         db.execute("INSERT INTO v2_executions(id,workflow_id,task_id,round_id,agent_id,slot,assignment) VALUES(?,?,?,?,?,?,?)",
                    (eid, w["id"], task["id"], rid, ids["agentId"], slot, encoded(assignment)))
         packet = {"workflowId": w["id"], "taskId": task["id"], "roundId": rid, "executionId": eid, **ids,
-                  "assignment": assignment, "repository": w["repository"], "baseBranch": w["base_branch"]}
+                  "assignment": assignment, "repository": w["repository"], "baseBranch": w["base_branch"],
+                  "promptProtocol": prompt_protocol(w["id"], slot, assignment["role"])}
         command = enqueue(db, w["uploader"], w["id"], "WORKER_ASSIGNMENT", packet)
         db.execute("INSERT INTO v2_command_execution VALUES(?,?)", (command, eid))
         allocated.append({"agentSlot": slot, "executionId": eid, **ids})
@@ -442,7 +451,15 @@ def execution_message(db, client, w, a, corr, prompt, kind, p, mid):
         blocked, review = settle_round(db, w, x["round_id"])
         w = bump(db, w, client, "WORKER_RESULT_RECORDED",
                  {"executionId": x["id"], "messageId": mid, "blockedExecutions": blocked, "roundReview": review})
-        return w, {"roundState": "REVIEW" if review else "RUNNING", "blockedExecutions": blocked}
+        finish_queued = p["outcome"] == "WORK_COMPLETE"
+        if finish_queued:
+            enqueue(db, client["id"], w["id"], "WORKER_FINISH",
+                    {"workflowId": w["id"], "taskId": x["task_id"], "roundId": x["round_id"],
+                     "executionId": x["id"], "agentId": a["id"], "conversationId": corr["conversationId"],
+                     "ownershipEpoch": corr["ownershipEpoch"], "stage": "E_FINISH",
+                     "promptProtocol": prompt_protocol(w["id"], a["slot"], "Confirm scoped work completion and report limitations/checks")})
+        return w, {"roundState": "REVIEW" if review else "RUNNING", "blockedExecutions": blocked,
+                   "finishCommandQueued": finish_queued}
     if kind == "FINISH_ACK":
         need(prompt["stage"] == "E_FINISH" and not x["finish_body"],
              "payload", "Captured finish response required")
@@ -601,6 +618,10 @@ def store_record(db, client, w, body):
                         need(result_outcome(execution) == "WORK_COMPLETE" and not execution["finish_body"],
                              "executionId", "No successful unfinished work")
                         expected_stage = "E_FINISH"
+                    elif a["state"] in ("INITIALIZING", "INITIALIZED"):
+                        # Newly assigned executions must pass the same verified A/B
+                        # conversation lifecycle as persistent workers before C/D.
+                        expected_stage = {"INITIALIZING": "A_INITIALIZE", "INITIALIZED": "B_INSTRUCTIONS"}[a["state"]]
                     elif a["state"] == "READY":
                         prior = db.execute("SELECT 1 FROM v2_executions WHERE task_id=? AND agent_id=? AND round_id<>?",
                                            (task_id, a["id"], execution["round_id"])).fetchone()
@@ -698,7 +719,8 @@ def upload(db, client, body):
     planning = create_agent(db, wid, desktop["id"], "PLANNING")
     enqueue(db, desktop["id"], wid, "PREPARE_TASK_LIST",
             {"workflowId": wid, "originalInputRef": ref, "todo": body["todo"], **planning,
-             "repository": repository, "baseBranch": branch, **context})
+             "repository": repository, "baseBranch": branch, **context,
+             "promptProtocol": prompt_protocol(wid, "PLANNING", "Create ordered task list; report blockers as structured options")})
     return {"workflowId": wid, "originalInputRef": ref, "version": 1}
 
 
@@ -833,6 +855,30 @@ def apply_message(db, client, body):
         w = update(db, w, client["id"], "WAITING_FOR_APPROVAL", "REPOSITORY_CLOSEOUT_REPORTED",
                    {"messageId": mid}, "REPOSITORY_CLOSEOUT")
         result = {"verificationPending": True, "cleanupAuthorized": False}
+    elif kind == "CLEANUP_RESULT":
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) == {"agentId", "conversationId", "ownershipEpoch"},
+             "correlation", "Cleanup result requires exact conversation ownership")
+        cleanup = db.execute("SELECT * FROM v2_cleanup WHERE id=? AND workflow_id=? AND conversation_id=?",
+                             (p["cleanupOperationId"], w["id"], c["id"])).fetchone()
+        need(w["state"] == "CLEANUP_PENDING" and cleanup and cleanup["client_id"] == client["id"] and
+             cleanup["agent_id"] == a["id"] and cleanup["ownership_epoch"] == c["epoch"] and
+             cleanup["state"] == "AUTHORIZED" and p["agentId"] == a["id"] and
+             p["conversationId"] == c["id"], "payload", "No matching server-authorized cleanup operation",
+             "FORBIDDEN", 403)
+        evidence(db, w, p["evidenceRef"], client)
+        need(p["result"] in ("ARCHIVED", "PRESENT", "FAILED", "UNCERTAIN"), "payload.result",
+             "This server authorizes archive only; deletion is not supported")
+        db.execute("UPDATE v2_cleanup SET state=?,result_message_id=? WHERE id=?",
+                   (p["result"], mid, cleanup["id"]))
+        w = bump(db, w, client, "CONVERSATION_CLEANUP_" + p["result"],
+                 {"cleanupOperationId": cleanup["id"], "conversationId": c["id"], "messageId": mid})
+        remaining = db.execute("SELECT count(*) FROM v2_cleanup WHERE workflow_id=? AND state<>'ARCHIVED'",
+                               (w["id"],)).fetchone()[0]
+        if remaining == 0:
+            w = update(db, w, client["id"], "COMPLETED", "WORKFLOW_COMPLETED",
+                       {"cleanupCount": db.execute("SELECT count(*) FROM v2_cleanup WHERE workflow_id=?", (w["id"],)).fetchone()[0]})
+        result = {"cleanupState": p["result"], "workflowState": w["state"], "remainingCleanup": remaining}
     elif kind == "RECOVERY_REPORT" and p["scope"] in ("CLIENT", "WORKFLOW"):
         need(not corr and p["evidenceRefs"] and not p["retryAllowed"] and p["outcome"] in ("BLOCKED", "UNCERTAIN", "FAILED"),
              "payload", "Scoped recovery report must include evidence and prohibit retry")
@@ -906,7 +952,9 @@ def apply_message(db, client, body):
         w = update(db, w, client["id"], "TASK_LIST_READY", "TASK_LIST_ACCEPTED", {"taskIds": ids})
         a0 = create_agent(db, w["id"], client["id"], "A0")
         w = update(db, w, client["id"], "INITIALIZING_A0", "A0_INITIALIZATION_QUEUED", a0)
-        enqueue(db, client["id"], w["id"], "INITIALIZE_A0", {"workflowId": w["id"], **a0})
+        enqueue(db, client["id"], w["id"], "INITIALIZE_A0", {"workflowId": w["id"], **a0,
+                "repository": w["repository"], "baseBranch": w["base_branch"],
+                "promptProtocol": prompt_protocol(w["id"], "A0", "Execute accepted tasks and supervise workers")})
         result = {"taskIds": ids, "taskCount": len(ids), "a0": a0}
     elif kind == "BLOCKER":
         c, a = owned_conversation(db, client, w, corr)
@@ -922,6 +970,8 @@ def apply_message(db, client, body):
         db.execute("INSERT INTO v2_blockers VALUES(?,?,?,NULL)", (mid, w["id"], encoded(p)))
         w = update(db, w, client["id"], "WAITING_FOR_USER", "BLOCKER_RAISED",
                    {"blockerMessageId": mid}, w["state"])
+        enqueue(db, w["desktop"], w["id"], "USER_DECISION_REQUIRED",
+                {"workflowId": w["id"], "blockerMessageId": mid, **p})
         result = {"blockerMessageId": mid}
     elif kind == "USER_DECISION":
         need(not corr and client["id"] == w["desktop"], "correlation", "Decision is assigned Desktop scoped", "FORBIDDEN", 403)
@@ -977,6 +1027,38 @@ def verify_preflight(path, workflow_id, message_id, expected_version):
         w = update(db, w, "LOCAL_OPERATOR", "REPOSITORY_PREFLIGHT", "REPOSITORY_PREFLIGHT_VERIFIED",
                    {"messageId": message_id})
         return snapshot(activate_cursor(db, w, "LOCAL_OPERATOR"))
+
+
+def authorize_cleanup(path, workflow_id, message_id, expected_version):
+    """Trusted local operator verifies closeout and authorizes ARCHIVE only."""
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
+        need(w, "workflowId", "Unknown workflow")
+        expected(w, {"expectedVersion": expected_version})
+        report = db.execute("SELECT * FROM v2_repository_closeout WHERE workflow_id=? AND message_id=?",
+                            (workflow_id, message_id)).fetchone()
+        need(w["state"] == "WAITING_FOR_APPROVAL" and w["resume_state"] == "REPOSITORY_CLOSEOUT"
+             and report, "messageId", "Matching pending closeout required", "CONFLICT", 409)
+        need(not db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND state<>'COMPLETED'",
+                            (workflow_id,)).fetchone(), "workflowId", "Tasks remain unresolved")
+        need(not db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+                            (workflow_id,)).fetchone(), "workflowId", "Unresolved prompt", "CONFLICT", 409)
+        conversations = db.execute("""SELECT c.*,a.id AS agent_id FROM v2_conversations c
+            JOIN v2_agents a ON a.id=c.agent_id WHERE c.workflow_id=? ORDER BY a.slot""", (workflow_id,)).fetchall()
+        need(conversations, "workflowId", "No registered conversations to clean up")
+        w = update(db, w, "LOCAL_OPERATOR", "CLEANUP_PENDING", "CLOSEOUT_VERIFIED_CLEANUP_AUTHORIZED",
+                   {"messageId": message_id, "operation": "ARCHIVE", "conversationCount": len(conversations)})
+        operation_ids = []
+        for c in conversations:
+            operation_id = uid()
+            operation_ids.append(operation_id)
+            db.execute("INSERT INTO v2_cleanup VALUES(?,?,?,?,?,?,'ARCHIVE','AUTHORIZED',NULL)",
+                       (operation_id, workflow_id, c["agent_id"], c["id"], c["client_id"], c["epoch"]))
+            enqueue(db, c["client_id"], workflow_id, "CLEANUP_CONVERSATION",
+                    {"workflowId": workflow_id, "cleanupOperationId": operation_id,
+                     "agentId": c["agent_id"], "conversationId": c["id"],
+                     "ownershipEpoch": c["epoch"], "operation": "ARCHIVE"})
+        return {**snapshot(w), "cleanupOperationIds": operation_ids, "operation": "ARCHIVE"}
 
 
 def verify_task(path, workflow_id, message_id, expected_version):
@@ -1101,7 +1183,15 @@ def run(db, client, operation, body):
         fields(body, ())
         rows = db.execute("SELECT * FROM v2_workflows WHERE uploader=? OR desktop=? ORDER BY rowid DESC LIMIT 100",
                           (client["id"], client["id"]))
-        return {"workflows": [snapshot(w) for w in rows]}
+        workflows = []
+        for w in rows:
+            item = snapshot(w)
+            blocker = db.execute("SELECT id,body FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1",
+                                 (w["id"],)).fetchone()
+            if blocker:
+                item["pendingBlocker"] = {"blockerMessageId": blocker["id"], **json.loads(blocker["body"])}
+            workflows.append(item)
+        return {"workflows": workflows}
     if operation == "commands":
         fields(body, (), ("limit", "includeAcknowledged"))
         count = body.get("limit", 10)
@@ -1116,12 +1206,23 @@ def run(db, client, operation, body):
             state, kind = c["workflow_state"], c["kind"]
             payload = json.loads(c["body"])
             eligible = ((kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
-                        (kind == "INITIALIZE_A0" and state == "INITIALIZING_A0"))
+                        (kind == "USER_DECISION_REQUIRED" and state == "WAITING_FOR_USER") or
+                        (kind == "INITIALIZE_A0" and state == "INITIALIZING_A0") or
+                        (kind == "CLEANUP_CONVERSATION" and state == "CLEANUP_PENDING"))
             if kind == "WORKER_ASSIGNMENT" and state == "EXECUTING_TASKS":
                 x = db.execute("""SELECT x.* FROM v2_executions x JOIN v2_command_execution l ON l.execution_id=x.id
                                   JOIN v2_rounds r ON r.id=x.round_id WHERE l.command_id=? AND r.state='RUNNING'""",
                                (c["id"],)).fetchone()
                 eligible = bool(x and not x["result_body"] and dependencies_satisfied(db, x))
+            if kind == "WORKER_FINISH" and state == "EXECUTING_TASKS":
+                x = db.execute("SELECT * FROM v2_executions WHERE id=? AND workflow_id=? AND agent_id=?",
+                               (payload.get("executionId"), c["workflow_id"], payload.get("agentId"))).fetchone()
+                conv = db.execute("SELECT id,epoch FROM v2_conversations WHERE agent_id=? AND client_id=?",
+                                  (x["agent_id"], client["id"])).fetchone() if x else None
+                eligible = bool(x and conv and x["slot"] in WORKER_SLOTS and x["result_body"] and
+                                result_outcome(x) == "WORK_COMPLETE" and not x["finish_body"] and
+                                payload.get("conversationId") == conv["id"] and
+                                payload.get("ownershipEpoch") == conv["epoch"])
             if not history and not eligible:
                 continue
             # Current epoch replaces stale queued epoch for read-only reconciliation.
@@ -1173,12 +1274,22 @@ def run(db, client, operation, body):
                     approval_kind = "PREFLIGHT"
                 elif w["resume_state"] == "REPOSITORY_CLOSEOUT":
                     pending = db.execute("SELECT message_id FROM v2_repository_closeout WHERE workflow_id=?", (w["id"],)).fetchone()
-                    approval_kind = "CLOSEOUT_UNSUPPORTED"
+                    approval_kind = "CLOSEOUT"
                 else:
                     pending = db.execute("SELECT message_id FROM v2_acceptance WHERE workflow_id=? AND verified=0", (w["id"],)).fetchone()
                     approval_kind = "TASK"
                 if pending:
                     result["pendingVerification"] = {"kind": approval_kind, "messageId": pending["message_id"]}
+            if w["state"] == "WAITING_FOR_USER" and client["id"] == w["desktop"]:
+                blocker = db.execute("SELECT id,body FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1",
+                                     (w["id"],)).fetchone()
+                if blocker:
+                    result["pendingBlocker"] = {"blockerMessageId": blocker["id"], **json.loads(blocker["body"])}
+            if w["state"] == "CLEANUP_PENDING":
+                result["cleanup"] = [{"cleanupOperationId": row["id"], "agentId": row["agent_id"],
+                    "conversationId": row["conversation_id"], "operation": row["operation"], "state": row["state"],
+                    "resultMessageId": row["result_message_id"]}
+                    for row in db.execute("SELECT * FROM v2_cleanup WHERE workflow_id=? ORDER BY rowid", (w["id"],))]
             owned = db.execute("SELECT * FROM v2_conversations WHERE workflow_id=? AND client_id=?",
                                (w["id"], client["id"]))
             result["ownedConversations"] = []
@@ -1310,6 +1421,10 @@ if __name__ == "__main__":
     verify.add_argument("workflow_id")
     verify.add_argument("message_id")
     verify.add_argument("expected_version", type=int)
+    cleanup = sub.add_parser("authorize-cleanup")
+    cleanup.add_argument("workflow_id")
+    cleanup.add_argument("message_id")
+    cleanup.add_argument("expected_version", type=int)
     args = parser.parse_args()
     if args.action == "enroll":
         print(issue_enrollment(args.db, args.kind))
@@ -1317,5 +1432,7 @@ if __name__ == "__main__":
         revoke_client(args.db, args.client_id)
     elif args.action == "verify-preflight":
         print(encoded(verify_preflight(args.db, args.workflow_id, args.message_id, args.expected_version)))
+    elif args.action == "authorize-cleanup":
+        print(encoded(authorize_cleanup(args.db, args.workflow_id, args.message_id, args.expected_version)))
     else:
         print(encoded(verify_task(args.db, args.workflow_id, args.message_id, args.expected_version)))
