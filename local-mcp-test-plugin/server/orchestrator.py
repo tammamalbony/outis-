@@ -77,6 +77,12 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_prompts (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT, stage TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response_ref TEXT)",
     "CREATE TABLE IF NOT EXISTS v2_responses (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, prompt_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, provider_message_id TEXT, UNIQUE(prompt_id,fingerprint))",
     "CREATE TABLE IF NOT EXISTS v2_repository_ready (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_round_reservations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_rounds (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL, state TEXT NOT NULL, plan_message_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(task_id,position))",
+    "CREATE TABLE IF NOT EXISTS v2_executions (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, round_id TEXT NOT NULL, agent_id TEXT NOT NULL, slot TEXT NOT NULL, assignment TEXT NOT NULL, result_message_id TEXT, result_body TEXT, finish_message_id TEXT, finish_body TEXT, UNIQUE(round_id,slot))",
+    "CREATE TABLE IF NOT EXISTS v2_command_execution (command_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE IF NOT EXISTS v2_prompt_links (prompt_id TEXT PRIMARY KEY, round_id TEXT NOT NULL, execution_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_acceptance (task_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, message_id TEXT NOT NULL, body TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS v2_command_owner ON v2_commands(client_id,acked)",
     "CREATE INDEX IF NOT EXISTS v2_event_workflow ON v2_events(workflow_id,id)",
 )
@@ -215,12 +221,183 @@ def evidence(db, w, ref, client=None):
     return row
 
 
+WORKER_SLOTS = {"A1", "A2", "A3", "A4", "A5"}
+ACTIVE_PROMPT_STATES = ("PREPARED", "SUBMISSION_PENDING", "SUBMITTED", "RECONCILING")
+
+
+def latest_round(db, task_id):
+    return db.execute("SELECT * FROM v2_rounds WHERE task_id=? ORDER BY position DESC LIMIT 1", (task_id,)).fetchone()
+
+
+def execution_for(db, w, a, corr, *, current=True):
+    rid = string(corr.get("roundId"), "correlation.roundId")
+    eid = string(corr.get("executionId"), "correlation.executionId")
+    tid = string(corr.get("taskId"), "correlation.taskId")
+    x = db.execute("SELECT * FROM v2_executions WHERE id=? AND workflow_id=? AND task_id=? AND round_id=? AND agent_id=?",
+                   (eid, w["id"], tid, rid, a["id"])).fetchone()
+    need(x, "correlation.executionId", "Execution correlation mismatch")
+    if current:
+        task = active_task_row(db, w)
+        round_row = latest_round(db, tid)
+        need(task and task["id"] == tid and round_row and round_row["id"] == rid,
+             "correlation.roundId", "Historical execution cannot change current round", "STALE_ROUND", 409)
+    return x
+
+
+def result_outcome(x):
+    return json.loads(x["result_body"])["outcome"] if x and x["result_body"] else None
+
+
+def dependencies_satisfied(db, x):
+    for slot in json.loads(x["assignment"]).get("dependencies", []):
+        dep = db.execute("SELECT * FROM v2_executions WHERE round_id=? AND slot=?", (x["round_id"], slot)).fetchone()
+        if result_outcome(dep) != "WORK_COMPLETE":
+            return False
+    return True
+
+
+def latest_workers(db, task_id):
+    # A later assignment supersedes an earlier result for that slot, not another slot.
+    rows = db.execute("""SELECT x.* FROM v2_executions x JOIN v2_rounds r ON r.id=x.round_id
+                         WHERE x.task_id=? AND x.slot<>'A0' ORDER BY r.position""", (task_id,))
+    return {x["slot"]: x for x in rows}
+
+
+def worker_finishes(db, task_id):
+    ids = []
+    for x in latest_workers(db, task_id).values():
+        need(result_outcome(x) == "WORK_COMPLETE" and x["finish_body"] and
+             json.loads(x["finish_body"])["scopeComplete"], "taskId",
+             "All participating workers must have successful outcomes and finish acknowledgments", "CONFLICT", 409)
+        ids.append(x["finish_message_id"])
+    return ids
+
+
+def safe_scope(path):
+    # Conservative exact paths or directory prefixes; no glob/path traversal.
+    need(isinstance(path, str) and path and not path.startswith("/") and
+         not any(ch in path for ch in "\\:*?[]") and all(part not in ("", ".", "..") for part in path.rstrip("/").split("/")),
+         "payload.assignments.allowedFiles", "Use explicit repository-relative paths")
+    return path.rstrip("/").casefold()
+
+
+def validate_plan(w, plan):
+    assignments = plan["assignments"]
+    by_slot = {a["agentSlot"]: a for a in assignments}
+    need(set(by_slot) == WORKER_SLOTS and len(by_slot) == len(assignments),
+         "payload.assignments", "Exactly five distinct worker slots required")
+    assigned = {slot for slot, a in by_slot.items() if a["status"] == "ASSIGNED"}
+    branches, scopes = set(), []
+    for slot, a in by_slot.items():
+        if slot not in assigned:
+            need(not set(a) - {"agentSlot", "status"}, "payload.assignments", "NOT_REQUIRED cannot carry work")
+            continue
+        need(a["role"].strip() and a["scope"].strip() and a["workPrompt"].strip() and
+             a["acceptanceCriteria"] and a["deliverables"], "payload.assignments", "Assigned work must be explicit")
+        deps = set(a.get("dependencies", []))
+        need(deps <= assigned - {slot}, "payload.assignments.dependencies", "Dependency must be a different assigned slot")
+        branch = a.get("branch", "")
+        files = a.get("allowedFiles", [])
+        if files:
+            need(branch and branch.casefold() != w["base_branch"].casefold(),
+                 "payload.assignments.branch", "File-writing worker requires isolated non-base branch")
+        if branch:
+            need(branch.casefold() != w["base_branch"].casefold() and branch.casefold() not in branches,
+                 "payload.assignments.branch", "Worker branches must be isolated")
+            branches.add(branch.casefold())
+        for file in files:
+            normalized = safe_scope(file)
+            for owner, other in scopes:
+                need(owner == slot or not (normalized == other or normalized.startswith(other + "/") or
+                                           other.startswith(normalized + "/")),
+                     "payload.assignments.allowedFiles", "Overlapping worker file scopes")
+            scopes.append((slot, normalized))
+    resolved = set()
+    while resolved != assigned:
+        ready = {slot for slot in assigned - resolved if set(by_slot[slot].get("dependencies", [])) <= resolved}
+        need(ready, "payload.assignments.dependencies", "Cyclic worker dependencies")
+        resolved.update(ready)
+    return by_slot
+
+
+def no_active_prompts(db, workflow_id):
+    return not db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+                          (workflow_id,)).fetchone()
+
+
+def start_round(db, client, w, a, corr, prompt, kind, payload, mid):
+    task = active_task_row(db, w)
+    need(w["state"] == "EXECUTING_TASKS" and task and a["slot"] == "A0" and prompt["state"] == "RESPONSE_CAPTURED",
+         "type", "Active supervisor task and captured response required", "CONFLICT", 409)
+    plan = payload if kind == "EXECUTION_PLAN" else payload["plan"]
+    prior = latest_round(db, task["id"])
+    need(plan["taskId"] == task["id"] and corr.get("taskId") == task["id"], "payload.taskId", "Active task mismatch")
+    if kind == "EXECUTION_PLAN":
+        need(not prior and prompt["stage"] == "C_WORK" and not corr.get("roundId") and not corr.get("executionId"),
+             "correlation", "Initial plan requires first task work response")
+        position = 1
+    else:
+        need(prior and prior["state"] == "REVIEW" and prompt["stage"] == "D_FOLLOW_UP" and
+             payload["taskId"] == task["id"] and payload["previousRoundId"] == prior["id"] and
+             payload["nextRoundId"] == plan["roundId"], "correlation", "Follow-up round mismatch")
+        previous = execution_for(db, w, a, corr)
+        need(previous["round_id"] == prior["id"], "correlation", "Previous supervisor execution required")
+        for x in latest_workers(db, task["id"]).values():
+            if result_outcome(x) == "WORK_COMPLETE":
+                need(x["finish_body"] and json.loads(x["finish_body"])["scopeComplete"],
+                     "roundId", "Complete workers must finish before next round", "CONFLICT", 409)
+        position = prior["position"] + 1
+    need(position <= limit("MAX_ROUNDS", 10), "roundId", "Round limit reached", "CAPACITY", 429)
+    need(no_active_prompts(db, w["id"]), "workflowId", "Unresolved prompt", "CONFLICT", 409)
+    reserved = db.execute("""SELECT r.* FROM v2_reservations r JOIN v2_round_reservations rr ON rr.id=r.id
+                             WHERE r.id=? AND r.workflow_id=? AND r.client_id=? AND r.kind='ROUND' AND rr.task_id=?""",
+                          (plan["roundId"], w["id"], client["id"], task["id"])).fetchone()
+    need(reserved and not db.execute("SELECT 1 FROM v2_rounds WHERE id=?", (plan["roundId"],)).fetchone(),
+         "payload.roundId", "Unconsumed server round reservation required")
+    slots = validate_plan(w, plan)
+    if prior:
+        db.execute("UPDATE v2_rounds SET state='RESOLVED' WHERE id=?", (prior["id"],))
+    rid = plan["roundId"]
+    db.execute("INSERT INTO v2_rounds VALUES(?,?,?,?,?,?,?)",
+               (rid, w["id"], task["id"], position, "RUNNING", mid, encoded(plan)))
+    a0_execution = uid()
+    db.execute("INSERT INTO v2_executions(id,workflow_id,task_id,round_id,agent_id,slot,assignment) VALUES(?,?,?,?,?,?,?)",
+               (a0_execution, w["id"], task["id"], rid, a["id"], "A0", "{}"))
+    allocated = []
+    for slot in sorted(slots):
+        assignment = slots[slot]
+        if assignment["status"] == "NOT_REQUIRED":
+            continue
+        worker = db.execute("SELECT * FROM v2_agents WHERE workflow_id=? AND slot=?", (w["id"], slot)).fetchone()
+        if worker:
+            conv = db.execute("SELECT * FROM v2_conversations WHERE agent_id=?", (worker["id"],)).fetchone()
+            ids = {"agentId": worker["id"], "conversationId": conv["id"], "ownershipEpoch": conv["epoch"]}
+        else:
+            ids = create_agent(db, w["id"], w["uploader"], slot)
+        eid = uid()
+        db.execute("INSERT INTO v2_executions(id,workflow_id,task_id,round_id,agent_id,slot,assignment) VALUES(?,?,?,?,?,?,?)",
+                   (eid, w["id"], task["id"], rid, ids["agentId"], slot, encoded(assignment)))
+        packet = {"workflowId": w["id"], "taskId": task["id"], "roundId": rid, "executionId": eid, **ids,
+                  "assignment": assignment, "repository": w["repository"], "baseBranch": w["base_branch"]}
+        command = enqueue(db, w["uploader"], w["id"], "WORKER_ASSIGNMENT", packet)
+        db.execute("INSERT INTO v2_command_execution VALUES(?,?)", (command, eid))
+        allocated.append({"agentSlot": slot, "executionId": eid, **ids})
+    db.execute("UPDATE v2_tasks SET state=? WHERE id=?", ("ACTIVE" if allocated else "REVIEW", task["id"]))
+    if not allocated:
+        db.execute("UPDATE v2_rounds SET state='REVIEW' WHERE id=?", (rid,))
+    w = bump(db, w, client, "ROUND_STARTED", {"roundId": rid, "taskId": task["id"]})
+    return w, {"roundId": rid, "supervisorExecutionId": a0_execution, "assignments": allocated}
+
+
 def prompt_for(db, w, c, corr):
     ref = string(corr.get("promptId"), "correlation.promptId")
     p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
                    (ref, w["id"], c["id"])).fetchone()
     need(p and corr.get("taskId") == p["task_id"], "correlation.promptId",
          "Prompt or task correlation mismatch")
+    link = db.execute("SELECT * FROM v2_prompt_links WHERE prompt_id=?", (p["id"],)).fetchone()
+    need((link and corr.get("roundId") == link["round_id"] and corr.get("executionId") == link["execution_id"]) or
+         (not link and "roundId" not in corr and "executionId" not in corr), "correlation", "Round/execution mismatch")
     return p
 
 
