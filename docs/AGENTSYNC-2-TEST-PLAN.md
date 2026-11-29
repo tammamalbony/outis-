@@ -184,3 +184,9 @@ On November 28, 2026, Windows Desktop built with zero warnings and errors and a 
 - Two `RETAIN` workflows on different repository identifiers reached `PREPARING_TASK_LIST`. The Desktop role received both dispatchable planning commands.
 - Each extension role received HTTP 403 when reading the workflow belonging to the other. A concurrent upload using an already active repository returned HTTP 429. The live test therefore needs two distinct disposable repositories.
 - Live execution stopped before opening a planning conversation. The fixed extension port (8765) is occupied by the existing local server and the running Desktop is the packaged build. Neither was changed. Dedicated extension profiles with provider access and disposable live repository targets were not available for this run. The two TODOs and seed repositories were prepared locally. Task ordering, workers, A0 review, and the blocker path remain unverified in live clients.
+
+#### Approved live fixture and isolated builds
+
+The operator approved [AgentSyncTest](https://github.com/tammamalbony/AgentSyncTest) for smoke and demo data. The remote default was verified as `main` at `62ed811ee8969b8e06cb461d7f9ae3a5a2247e4d`. A local two-task TODO uses a read-only README verification followed by an operator choice, with `RETAIN` cleanup and no merge. A detached test worktree built the Desktop and unpacked extension for `http://127.0.0.1:18765`. The generated manifest passed the audit with the isolated host permission, and the isolated HTTP enrollment/upload harness passed on that port using the approved repository identifier for its first workflow. The harness stopped its temporary server. The existing installation on port 8765 was left available.
+
+The next live check requires a dedicated signed-in Chrome profile. A second disposable repository is needed for simultaneous workflows. No provider conversation or repository mutation occurred in this follow-up.
