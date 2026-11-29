@@ -187,7 +187,7 @@
 
 ## Phase 11 — Cleanup and workflow completion
 
-**Audit evidence.** The server checks unresolved tasks/prompts and pending closeout and queues archive by exact owner and epoch. The authorization helper does not consult uploaded cleanup policy. Chrome has exact-URL archive checks and persists results. Desktop-owned cleanup, deletion and live archive verification remain open.
+**Audit evidence.** The server checks unresolved tasks/prompts and pending closeout and queues archive by exact owner and epoch. Verified closeout follows the recorded policy. RETAIN completes without cleanup, ARCHIVE_AFTER_CLOSEOUT requires explicit selection, and DELETE_AFTER_CLOSEOUT stays pending. Server tests cover these cases and reject previously queued archive commands when the policy disallows them. Chrome has exact-URL archive checks and persists results. Desktop-owned cleanup, deletion and live archive verification remain open.
 
 - [ ] 11.1 Require all tasks resolved, no active prompts, durable responses/reports, accepted closeout, and allowed policy before cleanup.
 - [ ] 11.2 Send cleanup only to clients owning registered planning/A0/worker conversations.
@@ -216,7 +216,7 @@
 
 ## Phase 13 — Final integration check by Codex
 
-**Audit evidence.** Compared all four workstream diffs and verified the pinned base and each tip in the integration head. Supported contracts and guards were reviewed. MCP conversation binding, cleanup policy enforcement and external evidence verification remain open, as do full live/failure scenarios.
+**Audit evidence.** Compared all four workstream diffs and verified the pinned base and each tip in the integration head. Supported contracts and guards were reviewed. MCP conversation binding and external evidence verification remain open, as do full live/failure scenarios.
 
 - [x] 13.1 Inspect all four agent branches/diffs, verify shared baseline and file ownership, and reconcile handoffs against this checklist.
 - [ ] 13.2 Review API/schema/migration/client compatibility together and resolve integration mismatches.
@@ -244,4 +244,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Completion report
 
-The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes enforcing cleanup policy, completing Desktop failure and repository closeout handling, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
+The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes completing Desktop failure and repository closeout handling, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.

@@ -64,7 +64,7 @@ export class ExtensionWorkflowClient {
   async upload(files:readonly {name:string;content:string}[],context:TodoContext){
     if(!files.length)throw new Error('Choose one or more TODO files.');
     if(!/^[\w.-]+\/[\w.-]+$/.test(context.repository)||!context.baseBranch.trim())throw new Error('Repository and base branch are required.');
-    if(!['NEVER','EXPLICIT_APPROVAL'].includes(context.mergePolicy)||!['RETAIN','DELETE_AFTER_CLOSEOUT'].includes(context.cleanupPolicy))
+    if(!['NEVER','EXPLICIT_APPROVAL'].includes(context.mergePolicy)||!['RETAIN','ARCHIVE_AFTER_CLOSEOUT','DELETE_AFTER_CLOSEOUT'].includes(context.cleanupPolicy))
       throw new Error('Explicit merge and cleanup policies are required.');
     const client=await this.register();
     const receipts=[];

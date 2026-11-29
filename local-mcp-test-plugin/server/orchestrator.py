@@ -719,6 +719,9 @@ def upload(db, client, body):
          "instructions", "Expected bounded string")
     # Policy is stored as untrusted context; it never authorizes external actions.
     need(isinstance(body["policy"], dict), "policy", "Expected policy object")
+    need(body["policy"].get("cleanupPolicy", "RETAIN") in
+         ("RETAIN", "ARCHIVE_AFTER_CLOSEOUT", "DELETE_AFTER_CLOSEOUT"),
+         "policy.cleanupPolicy", "Unknown cleanup policy")
     active = "state NOT IN ('COMPLETED','CANCELLED','FAILED')"
     need(db.execute("SELECT count(*) FROM v2_workflows WHERE " + active).fetchone()[0]
          < limit("MAX_WORKFLOWS", 4), "workflow", "Server capacity reached", "CAPACITY", 429)
@@ -1106,8 +1109,12 @@ def verify_preflight(path, workflow_id, message_id, expected_version):
         return snapshot(activate_cursor(db, w, "LOCAL_OPERATOR"))
 
 
+def cleanup_policy(workflow):
+    return json.loads(workflow["context"])["policy"].get("cleanupPolicy", "RETAIN")
+
+
 def authorize_cleanup(path, workflow_id, message_id, expected_version):
-    """Trusted local operator verifies closeout and authorizes ARCHIVE only."""
+    """Accept trusted closeout and apply the workflow's recorded cleanup policy."""
     with transaction(path) as db:
         w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
         need(w, "workflowId", "Unknown workflow")
@@ -1120,6 +1127,15 @@ def authorize_cleanup(path, workflow_id, message_id, expected_version):
                             (workflow_id,)).fetchone(), "workflowId", "Tasks remain unresolved")
         need(not db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
                             (workflow_id,)).fetchone(), "workflowId", "Unresolved prompt", "CONFLICT", 409)
+        policy = cleanup_policy(w)
+        if policy == "RETAIN":
+            w = update(db, w, "LOCAL_OPERATOR", "COMPLETED", "CLOSEOUT_VERIFIED_CONVERSATIONS_RETAINED",
+                       {"messageId": message_id, "cleanupPolicy": policy})
+            return {**snapshot(w), "cleanupOperationIds": [], "operation": "RETAIN"}
+        need(policy != "DELETE_AFTER_CLOSEOUT", "policy.cleanupPolicy",
+             "Deletion is unsupported; closeout remains pending", "NOT_IMPLEMENTED", 501)
+        need(policy == "ARCHIVE_AFTER_CLOSEOUT", "policy.cleanupPolicy",
+             "Stored policy does not authorize archive", "FORBIDDEN", 403)
         conversations = db.execute("""SELECT c.*,a.id AS agent_id FROM v2_conversations c
             JOIN v2_agents a ON a.id=c.agent_id WHERE c.workflow_id=? ORDER BY a.slot""", (workflow_id,)).fetchall()
         need(conversations, "workflowId", "No registered conversations to clean up")
@@ -1320,6 +1336,8 @@ def blocker_view(db, blocker):
 def begin_cleanup(db, client, w, body):
     fields(body, ("workflowId", "cleanupOperationId", "agentId", "conversationId", "ownershipEpoch",
                   "evidenceRef", "idempotencyKey", "expectedVersion"))
+    need(cleanup_policy(w) == "ARCHIVE_AFTER_CLOSEOUT", "policy.cleanupPolicy",
+         "Stored policy does not authorize archive", "FORBIDDEN", 403)
     c, a = owned_conversation(db, client, w, body)
     cleanup = db.execute("SELECT * FROM v2_cleanup WHERE id=? AND workflow_id=? AND conversation_id=?",
                          (body["cleanupOperationId"], w["id"], c["id"])).fetchone()
@@ -1362,7 +1380,7 @@ def run(db, client, operation, body):
         history = body.get("includeAcknowledged", False)
         need(type(history) is bool, "includeAcknowledged", "Expected boolean")
         need(type(count) is int and 1 <= count <= 10, "limit", "Expected 1–10")
-        rows = db.execute("""SELECT c.*,w.state AS workflow_state FROM v2_commands c
+        rows = db.execute("""SELECT c.*,w.state AS workflow_state,w.context FROM v2_commands c
             JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR c.acked=0)
             ORDER BY c.rowid DESC""", (client["id"], int(history)))
         commands = []
@@ -1406,7 +1424,8 @@ def run(db, client, operation, body):
             if kind == "CLEANUP_CONVERSATION" and state == "CLEANUP_PENDING":
                 cleanup = db.execute("SELECT * FROM v2_cleanup WHERE id=? AND workflow_id=? AND client_id=?",
                                       (payload.get("cleanupOperationId"), c["workflow_id"], client["id"])).fetchone()
-                eligible = bool(cleanup and cleanup["state"] == "AUTHORIZED" and
+                eligible = bool(cleanup_policy(c) == "ARCHIVE_AFTER_CLOSEOUT" and
+                                cleanup and cleanup["state"] == "AUTHORIZED" and
                                 cleanup["conversation_id"] == payload.get("conversationId") and
                                 cleanup["ownership_epoch"] == payload.get("ownershipEpoch"))
             if not history and not eligible:

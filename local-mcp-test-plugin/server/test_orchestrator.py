@@ -34,9 +34,10 @@ class FoundationTests(unittest.TestCase):
     def key(self):
         return str(uuid.uuid4())
 
-    def upload(self, actor=None, repository="owner/repo", key=None, content="TODO original"):
+    def upload(self, actor=None, repository="owner/repo", key=None, content="TODO original", cleanup_policy=None):
+        policy = {} if cleanup_policy is None else {"cleanupPolicy": cleanup_policy}
         body = {"idempotencyKey": key or self.key(), "todo": {"name": "TODO.md", "content": content},
-                "repository": repository, "baseBranch": "main", "instructions": "", "policy": {}}
+                "repository": repository, "baseBranch": "main", "instructions": "", "policy": policy}
         return self.call(actor or self.extension, "upload", body)
 
     def status(self, wid, actor=None):
@@ -333,14 +334,45 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(result["roundId"], round_id)
         self.assertEqual(self.status(wid)["roundId"], round_id)
 
-    def test_operator_gated_archive_cleanup(self):
-        wid = self.upload()["workflowId"]
-        corr = self.planning(wid)
+    def pending_closeout(self, wid):
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_workflows SET state='WAITING_FOR_APPROVAL',resume_state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
             db.execute("INSERT INTO v2_repository_closeout VALUES(?,?,?)", (wid, "closeout-fixture", v2.encoded({"verified": "by test operator"})))
             db.commit()
-        version = self.status(wid)["version"]
+        return self.status(wid)["version"]
+
+    def test_closeout_retains_conversations_by_default_and_when_explicit(self):
+        for index, policy in enumerate((None, "RETAIN")):
+            with self.subTest(policy=policy):
+                wid = self.upload(repository=f"owner/retain-{index}", cleanup_policy=policy)["workflowId"]
+                self.planning(wid)
+                version = self.pending_closeout(wid)
+                result = v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+                self.assertEqual(result["state"], "COMPLETED")
+                self.assertEqual(result["cleanupOperationIds"], [])
+                self.assertEqual(result["operation"], "RETAIN")
+                self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                                     for command in self.call(self.desktop, "commands", {})["commands"]))
+
+    def test_delete_policy_stays_pending_without_queuing_archive(self):
+        wid = self.upload(cleanup_policy="DELETE_AFTER_CLOSEOUT")["workflowId"]
+        self.planning(wid)
+        version = self.pending_closeout(wid)
+        with self.assertRaisesRegex(v2.Rejected, "Deletion is unsupported"):
+            v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+        self.assertEqual(self.status(wid)["version"], version)
+        self.assertEqual(self.status(wid)["state"], "WAITING_FOR_APPROVAL")
+        self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                             for command in self.call(self.desktop, "commands", {})["commands"]))
+
+    def test_unknown_cleanup_policy_is_rejected_on_upload(self):
+        with self.assertRaisesRegex(v2.Rejected, "Unknown cleanup policy"):
+            self.upload(cleanup_policy="ARCHIVE")
+
+    def test_operator_gated_archive_cleanup(self):
+        wid = self.upload(cleanup_policy="ARCHIVE_AFTER_CLOSEOUT")["workflowId"]
+        corr = self.planning(wid)
+        version = self.pending_closeout(wid)
         authorized = v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
         self.assertEqual(authorized["state"], "CLEANUP_PENDING")
         command = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["kind"] == "CLEANUP_CONVERSATION")
@@ -351,6 +383,19 @@ class FoundationTests(unittest.TestCase):
                        "agentId": corr["agentId"], "conversationId": corr["conversationId"],
                        "ownershipEpoch": corr["ownershipEpoch"], "evidenceRef": evidence["ref"],
                        "idempotencyKey": self.key(), "expectedVersion": self.status(wid)["version"]}
+        # Reproduce an archive queued by the older server for a retain workflow.
+        with closing(sqlite3.connect(self.path)) as db:
+            original_context = db.execute("SELECT context FROM v2_workflows WHERE id=?", (wid,)).fetchone()[0]
+            db.execute("UPDATE v2_workflows SET context=? WHERE id=?",
+                       (v2.encoded({"policy": {"cleanupPolicy": "RETAIN"}}), wid))
+            db.commit()
+        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
+        with self.assertRaisesRegex(v2.Rejected, "Stored policy does not authorize archive"):
+            self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertEqual(self.status(wid)["version"], intent_body["expectedVersion"])
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_workflows SET context=? WHERE id=?", (original_context, wid))
+            db.commit()
         intent = self.call(self.desktop, "cleanup_intent", intent_body)
         self.assertTrue(intent["dispatchAllowed"])
         replay = self.call(self.desktop, "cleanup_intent", intent_body)

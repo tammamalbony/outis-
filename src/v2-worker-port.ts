@@ -23,7 +23,7 @@ export interface TodoInput {
   preferences: string[];
   permissions: string[];
   mergePolicy: 'EXPLICIT_APPROVAL'|'NEVER';
-  cleanupPolicy: 'RETAIN'|'DELETE_AFTER_CLOSEOUT';
+  cleanupPolicy: 'RETAIN'|'ARCHIVE_AFTER_CLOSEOUT'|'DELETE_AFTER_CLOSEOUT';
 }
 export interface WorkflowView {
   workflowId: string;
