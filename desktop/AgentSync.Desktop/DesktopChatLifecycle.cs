@@ -14,9 +14,8 @@ internal sealed class DesktopChatLifecycle
 
     internal (string Detection, string Validation, string Confirmation) StepEvidence(int index) => index switch
     {
-        0 => ("Check the workspace and find its main New Chat control.",
-            "If Codex is active, switch to ChatGPT and verify the switch before opening a chat.",
-            "Windows accepts the request. Step 2 confirms the new view."),
+        0 => ("Find the main New Chat control in the active workspace.",
+            "Require one main New Chat action.", "Windows accepts the request. Step 2 confirms the new view."),
         1 => ("Read the chat toolbar, welcome screen, composer, Voice, and conversation markers.",
             "Require a new-chat view, no submitted messages or replies, and an empty composer. Placeholder text does not count.",
             "Report which new-chat evidence was found and whether the empty composer was verified."),
@@ -44,17 +43,8 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) Create()
     {
-        var switched = "";
-        if (DesktopChat.Observe().Workspace == "Codex")
-        {
-            switched = DesktopChat.SwitchWorkspace("ChatGPT");
-            if (DesktopChat.Observe().Workspace != "ChatGPT")
-                return (false, switched + " Select ChatGPT in the workspace menu and retry.");
-            switched += " ";
-        }
-
         var result = DesktopChat.OpenNewChat();
-        return (result.StartsWith("New Chat requested", StringComparison.Ordinal), switched + result);
+        return (result.StartsWith("New Chat requested", StringComparison.Ordinal), result);
     }
 
     internal (bool Ready, string Result) CheckNewChat() =>
