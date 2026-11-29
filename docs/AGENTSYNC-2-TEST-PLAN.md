@@ -84,9 +84,9 @@ Codex integrated the four component branches on the separate `agentsync2/integra
 
 | Component | Branch | Commit |
 |---|---|---|
-| Server | `agentsync2/server-orchestrator` | `933d251f11d5cf4858aff63d5e4db3d2074a6872` |
-| Extension | `agentsync2/extension-workers` | `1e4de41f48f2e80c5a0394fce3f5d7ddd5f51dce` |
-| Desktop | `agentsync2/desktop-orchestration` | `87210bcff566bdac9494534f38e8ab8ca3042ffa` |
+| Server | `agentsync2/server-orchestrator` | `c14ad694152a3e64ac00c3759ec150ef5f519717` |
+| Extension | `agentsync2/extension-workers` | `7abf648c1e8d288a391180680d2c92981730965d` |
+| Desktop | `agentsync2/desktop-orchestration` | `ac52f317e991894b061ec91a804886c782b96975` |
 | QA | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` before the final integration evidence update |
 
 The following checks passed on the integrated tree unless otherwise noted:
@@ -95,13 +95,13 @@ The following checks passed on the integrated tree unless otherwise noted:
 |---|---|---|
 | `python -m unittest discover -s tests/agentsync2 -p test_protocol_schema.py -v` | 9/9 | Contract schema |
 | `python -m unittest discover -s tests/agentsync2 -p test_server_foundation.py -v` | 9/9 | Direct production dispatcher with disposable SQLite |
-| `python -m unittest discover -s local-mcp-test-plugin/server -p test_orchestrator.py -v` | 8/8 | Server state/migration/recovery |
+| `python -m unittest discover -s local-mcp-test-plugin/server -p test_orchestrator.py -v` | 10/10 | Server state/migration/blocker continuation/cleanup/cross-round summary |
 | `node --experimental-transform-types --test tests/agentsync2/worker-recovery.test.mjs` | 8/8 | Simulated browser/server fault injection |
 | `pnpm typecheck` | passed | Extension static check |
 | `pnpm test` | 84/84 | Existing extension suite |
 | `pnpm build` | passed; large-chunk advisory (>500 kB) | Production extension build |
 | `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj` | passed; 0 warnings/errors | Windows Desktop build |
-| `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` | passed | Desktop UIA fixture and production-runner transitions |
+| `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` | passed | Desktop UIA fixture and production-runner transitions, including A0 plan, blocker continuation, D/E review and evidence gates |
 | `git diff --check` | passed | Integrated source whitespace check |
 
 Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispatch/rejection, and MCP hidden-by-default/explicit-boundary smoke checks. These were local smoke checks, not a live ChatGPT or full HTTP-to-Chrome end-to-end workflow.
@@ -109,8 +109,8 @@ Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispat
 ## Current limits and open acceptance gates
 
 - No live Chrome/ChatGPT, provider recovery, real archive, or external repository closeout was executed. The full multi-client, multi-workflow A–E scenario remains unverified.
-- Desktop implements planning A/B/C, blocker decisions, and A0 A/B; it pauses at repository preflight because no trusted verifier is integrated. Exact chat renaming remains an operator action. Desktop worker rounds and cleanup controls are absent; extension owns worker execution.
-- Extension worker lifecycle and simulated uncertain-send recovery are implemented, but the observed test journal is simulated/in-memory. Live provider identities, response capture, and real cross-process crash recovery remain unverified. Extension closeout/cleanup remains unsupported.
+- Desktop implements planning, active task plans, blocker decisions, D_FOLLOW_UP/FOLLOW_UP_PLAN, and E_FINISH/TASK_COMPLETE after validating worker results and latest finish IDs across rounds. It pauses before dispatch until the trusted local preflight gate runs; task cursor advancement remains behind trusted local `verify-task`. TASK_FAILED and Desktop-owned cleanup remain absent, and exact chat-title rename requires the operator.
+- Extension worker lifecycle, simulated uncertain-send recovery, worker blocker continuation, and owner/epoch-gated ARCHIVE cleanup are implemented. The observed worker journal is simulated/in-memory; live provider identity, response capture, archive UI, and real cross-process crash recovery remain unverified. Extension repository closeout remains unsupported.
 - Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Execution-stage blocker handling and independent truth verification for external evidence are incomplete.
 - Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are available for review on separate branches and the integration branch; no merge to `main` is authorized by this work.
 

@@ -7,8 +7,8 @@
 ### Current implementation status — 2026-11-28
 
 - **Server:** durable SQLite orchestration, client credentials, scoped commands, task validation/cursor, prompt and response records, recovery fencing, bounded A0 summaries, operator-gated verification, and ARCHIVE-only cleanup are implemented on `agentsync2/server-orchestrator`. MCP identity is process-bound rather than bound to an A0 conversation; automatic recovery, execution blockers, and independent external-evidence verification remain limited.
-- **Extension:** TODO intake and worker A–E adapter with server leases, response persistence, and simulated uncertain-send recovery are implemented on `agentsync2/extension-workers`. Live Chrome/provider behavior and repository closeout/cleanup integration remain unverified or unsupported.
-- **Desktop:** planning and A0 guided conversation runner, dashboard, blocker decisions, prompt journal, and recovery are implemented on `agentsync2/desktop-orchestration`. It stops before trusted repository preflight; exact-title rename and cleanup remain operator-only or absent.
+- **Extension:** TODO intake, worker A–E, server leases, response persistence, uncertain-send recovery, one-use worker blocker continuations, and owner/epoch-gated ARCHIVE cleanup are implemented on `agentsync2/extension-workers`. Live Chrome/provider and repository closeout behavior remain unverified or unsupported.
+- **Desktop:** planning and A0 guided conversation runner, blocker decisions, active-task plan, round review, D_FOLLOW_UP, and E_FINISH/TASK_COMPLETE reporting across rounds are implemented on `agentsync2/desktop-orchestration`. Trusted preflight and task verification remain local operator gates; TASK_FAILED, Desktop-owned cleanup, exact-title rename automation, and live provider behavior remain open.
 - **QA:** schema, dispatcher, worker recovery, and Desktop fixture checks are on the integrated branch. The complete live multi-client workflow and real cleanup are still open.
 - **Evidence:** [integrated test results and limits](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 
