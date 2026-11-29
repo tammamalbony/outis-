@@ -89,7 +89,7 @@ Codex integrated the four component branches on the separate `agentsync2/integra
 | Desktop | `agentsync2/desktop-orchestration` | `ac52f317e991894b061ec91a804886c782b96975` |
 | QA test authoring | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` (QA-only commit before Codex integration merges) |
 
-The combined implementation and final verification report are maintained on `agentsync2/integration-qa`; no merge to `main` was made.
+The initial verification report was recorded on `agentsync2/integration-qa` before the user authorized merging the branch into `main`.
 
 The following checks passed on the integrated tree unless otherwise noted:
 
@@ -114,7 +114,7 @@ Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispat
 - Desktop implements planning, active task plans, blocker decisions, D_FOLLOW_UP/FOLLOW_UP_PLAN, and E_FINISH/TASK_COMPLETE after validating worker results and latest finish IDs across rounds. It pauses before dispatch until the trusted local preflight gate runs; task cursor advancement remains behind trusted local `verify-task`. TASK_FAILED is supported from captured review responses. Desktop supports owner-scoped archive. Exact chat-title rename requires the operator.
 - Extension worker lifecycle, simulated uncertain-send recovery, worker blocker continuation, and owner/epoch-gated ARCHIVE cleanup are implemented. The production worker journal uses Chrome local storage. The recovery fixture substitutes an in-memory journal. Live provider identity, response capture, archive UI, and real cross-process crash recovery remain unverified. Extension repository closeout remains unsupported.
 - Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Selected execution-stage blocker continuations are covered. Independent verification of external evidence remains incomplete.
-- Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are available for review on separate branches and the integration branch; no merge to `main` is authorized by this work.
+- Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are included in the merged source. Release acceptance still requires the open live checks.
 
 ### Subsequent interface review and targeted additions
 

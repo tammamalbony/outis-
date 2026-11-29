@@ -224,7 +224,7 @@
 - [x] 13.4 Run relevant extension, Desktop, server, schema, and integration checks; record exact commands and outcomes in the [integrated test plan](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 - [ ] 13.5 Verify end-to-end and failure scenarios across multiple clients/workflows, task order/dependencies, blockers, restarts, uncertain submissions, repository closeout, and cleanup.
 - [x] 13.6 Reconcile documentation, completion evidence, remote commits, and remaining blockers; report pass/fail/blocked status against definition of done.
-- [x] 13.7 Keep merge/release separate until explicitly authorized under the confirmed policy. No merge to `main` or release was performed.
+- [x] 13.7 Keep merge/release separate until explicitly authorized under the confirmed policy. The user authorized the branch merge to `main`. Release acceptance remains open.
 
 **Final gate:** Codex verifies evidence across all four workstreams after their handoffs. Agent completion alone does not close the project.
 ## Decisions to confirm
