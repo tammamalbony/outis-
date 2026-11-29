@@ -44,8 +44,28 @@
     <DockPanel Margin="20,0,9,0">
         <Border DockPanel.Dock="Top" BorderBrush="#404040" BorderThickness="0,0,0,1" Padding="0,12,6,14">
             <DockPanel>
-                <Button x:Name="StatusToggle" DockPanel.Dock="Right" Content="Live status" Padding="12,5" Margin="10,0,0,0" />
-                <TextBlock DockPanel.Dock="Right" Text="v1.0" Foreground="#C6C6C6" VerticalAlignment="Center"/>
+                <Button x:Name="StatusToggle" DockPanel.Dock="Right" Width="34" Height="34" Padding="0" Margin="8,0,0,0" />
+                <Grid DockPanel.Dock="Right" Width="218" Height="34" Margin="12,0,0,0">
+                    <Border Background="#181818" BorderBrush="#484848" BorderThickness="1" CornerRadius="9">
+                        <DockPanel>
+                            <Button x:Name="QuickSearchButton" DockPanel.Dock="Right" Width="34" Padding="0"
+                                    BorderThickness="0" Background="Transparent" ToolTip="Search ChatGPT"/>
+                            <Grid Margin="10,0,0,0">
+                                <TextBox x:Name="QuickSearch" Background="Transparent" BorderThickness="0" FontSize="13"
+                                         MaxLength="500" VerticalContentAlignment="Center" AutomationProperties.Name="Search chats"/>
+                                <TextBlock x:Name="QuickSearchHint" Text="Search chats" FontSize="13" Foreground="#A9A9A9"
+                                           VerticalAlignment="Center" IsHitTestVisible="False"/>
+                            </Grid>
+                        </DockPanel>
+                    </Border>
+                    <Popup x:Name="QuickSearchPopup" Placement="Bottom" PlacementTarget="{Binding ElementName=QuickSearch}"
+                           StaysOpen="False" AllowsTransparency="True" VerticalOffset="5" HorizontalOffset="-10">
+                        <Border Width="218" Background="#141C27" BorderBrush="#2D3E52" BorderThickness="1" CornerRadius="9" Padding="5">
+                            <StackPanel x:Name="QuickSearchResults"/>
+                        </Border>
+                    </Popup>
+                </Grid>
+                <TextBlock DockPanel.Dock="Right" Text="v1.0" FontSize="12" Foreground="#C6C6C6" VerticalAlignment="Center"/>
                 <StackPanel Orientation="Horizontal">
                     <Image Source="Assets/agentsync-logo.png" Width="28" Height="28" VerticalAlignment="Center" Margin="0,0,9,0" RenderOptions.BitmapScalingMode="HighQuality"/>
                     <TextBlock Text="AgentSync Desktop" FontSize="19" FontWeight="SemiBold"/>
@@ -60,7 +80,6 @@
                 </ScrollViewer>
             </Border>
             <DockPanel Grid.Column="1" Margin="15,0,0,0">
-                <StackPanel x:Name="RunButtons" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,16"/>
                 <DockPanel DockPanel.Dock="Bottom" Margin="0,5,0,7">
                     <TextBlock x:Name="Feedback" Foreground="#C6C6C6" FontSize="11" AutomationProperties.LiveSetting="Polite"/>
                 </DockPanel>

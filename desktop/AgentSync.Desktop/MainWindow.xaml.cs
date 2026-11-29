@@ -22,10 +22,10 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => ApplyDarkCaption();
         Closed += (_, _) => chatAutoRun?.Cancel();
         InitializeLiveStatus();
+        InitializeQuickSearch();
         InitializeWorkflowDashboard();
-        AddNavigation(("Dashboard", "\uE80F"), ("Chat search", "\uE721"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
+        AddNavigation(("Dashboard", "\uE80F"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
             ("Server", "\uE968"), ("Settings", "\uE713"));
-        RunButtons.Children.Add(Action("New Chat", OpenNewChat));
         Show("Dashboard");
     }
 
@@ -61,7 +61,6 @@ public partial class MainWindow : Window
         current = name;
         workflowTestVisible = false;
         repositoryTestVisible = false;
-        RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
         updateTestStatus = null;
         updateTestOptions = null;
         Page.Children.Clear();
@@ -76,40 +75,10 @@ public partial class MainWindow : Window
             case "Dashboard": ShowWorkflowDashboard(); break;
             case "ChatGPT test": ShowChatGptTest(); break;
             case "Chat queue": ShowChatQueue(); break;
-            case "Chat search": NavigationPage(); break;
             case "Server": ServerPage(); break;
             case "Settings": Settings(); break;
         }
         if (scrollToTop) PageScroll.ScrollToTop();
-    }
-
-    private void NavigationPage()
-    {
-        var query = Input("", "Chat title or keyword");
-        var search = Action("Search ChatGPT", async () =>
-        {
-            var criteria = query.Text.Trim();
-            if (criteria.Length == 0)
-            {
-                Feedback.Text = "Enter or paste a chat title or keyword.";
-                query.Focus();
-                return;
-            }
-            if (openingChat) return;
-            openingChat = true;
-            Feedback.Text = "Opening ChatGPT Desktop Search…";
-            try { Feedback.Text = await Task.Run(() => DesktopChatAdapter.Search(criteria)); }
-            catch (System.ComponentModel.Win32Exception) { Feedback.Text = "Unable to inspect ChatGPT Desktop."; }
-            finally { openingChat = false; }
-        }, true);
-        query.MaxLength = 500;
-        query.KeyDown += (_, args) =>
-        {
-            if (args.Key != System.Windows.Input.Key.Enter) return;
-            args.Handled = true;
-            search.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        };
-        Section("Find an existing chat", Stack(Text("Enter or paste a chat title or keyword.", 14, Muted), query), search);
     }
 
     private void Settings()

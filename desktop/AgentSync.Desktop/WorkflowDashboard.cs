@@ -226,6 +226,7 @@ public partial class MainWindow
             if (!WorkflowDashboardVisible) return;
             if (!result.TryGetProperty("workflows", out var rows) || rows.ValueKind != JsonValueKind.Array)
                 throw new IOException("Workflow list contract unavailable.");
+            SetQuickSearchWorkflowTitles(rows.EnumerateArray());
             var choices = new List<WorkflowChoice>();
             foreach (var row in rows.EnumerateArray())
             {

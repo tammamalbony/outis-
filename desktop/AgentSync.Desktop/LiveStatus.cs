@@ -90,7 +90,11 @@ public partial class MainWindow
     private void SetStatusPanelVisible(bool visible)
     {
         LiveStatusPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        StatusToggle.Content = visible ? "Hide status" : "Show status";
+        var label = visible ? "Hide live status" : "Show live status";
+        StatusToggle.Content = DashboardIcon("\uE9D9", visible ? DashboardAccent : Muted, 17);
+        ((TextBlock)StatusToggle.Content).Margin = new Thickness(0);
+        StatusToggle.ToolTip = label;
+        System.Windows.Automation.AutomationProperties.SetName(StatusToggle, label);
         MinWidth = visible ? 900 : 670;
 
     }
