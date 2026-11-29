@@ -13,6 +13,8 @@ public partial class MainWindow
     private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
     private readonly CancellationTokenSource workflowShutdown = new();
     private bool workflowBusy;
+    private readonly HashSet<string> automaticPlanningAttempts = [];
+    private readonly HashSet<string> chatGptLaunchAttempts = [];
     private bool workflowTestVisible;
     private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible;
     private string? selectedWorkflowId;
@@ -38,7 +40,11 @@ public partial class MainWindow
         {
             await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshDesktopRepositoryTest());
         };
-        Loaded += (_, _) => workflowTimer.Start();
+        Loaded += async (_, _) =>
+        {
+            workflowTimer.Start();
+            await RefreshWorkflowsAsync(false);
+        };
         Closed += (_, _) =>
         {
             workflowTimer.Stop();
@@ -111,7 +117,7 @@ public partial class MainWindow
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
         workflowCommands.MaxHeight = 260;
-        runWorkflowCommand = Action("Run next supported command", async () => await RunSelectedProductionCommandAsync());
+        runWorkflowCommand = Action("Run queued action", async () => await RunSelectedProductionCommandAsync());
         Section(target, "Owned command queue", Stack(Text("Planning and A0 use a bounded production runner with exact-title checks and durable prompt journals. Worker assignments remain extension-owned; uncertain or unsupported operations pause without retry.", 12, Muted), workflowCommands, runWorkflowCommand));
         SetWorkflowActions(false);
         _ = RefreshWorkflowsAsync(true);
@@ -140,7 +146,7 @@ public partial class MainWindow
             runA0Closeout.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && selectedWorkflowState == "REPOSITORY_CLOSEOUT";
     }
 
-    private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
+    private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action, bool quiet = false)
     {
         if (workflowBusy || openingChat || workflowShutdown.IsCancellationRequested) return false;
         workflowBusy = true;
@@ -150,7 +156,7 @@ public partial class MainWindow
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             // Known local messages are bounded, never display raw server responses or credential contents.
-            if (!workflowShutdown.IsCancellationRequested)
+            if (!quiet && !workflowShutdown.IsCancellationRequested)
                 Feedback.Text = $"v2 operation unavailable ({error.GetType().Name}). Refresh and reconcile before retry.";
             return false;
         }
@@ -165,7 +171,6 @@ public partial class MainWindow
     private async Task RefreshWorkflowsAsync(bool visibleRefresh)
     {
         if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
-        if (!visibleRefresh && !WorkflowDashboardVisible && workflowClient?.Registered != true) return;
         selectedWorkflowVersion = null;
         selectedWorkflowState = null;
         pendingWorkflowControl = false;
@@ -174,6 +179,14 @@ public partial class MainWindow
         {
             await client.EnsureRegisteredAsync(workflowShutdown.Token);
             await client.HeartbeatAsync(workflowShutdown.Token);
+            var pending = await client.CommandsAsync(workflowShutdown.Token);
+            if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
+                throw new IOException("Command list contract unavailable.");
+            if (await TryStartCoordinatorAsync(client, commands))
+            {
+                pending = await client.CommandsAsync(workflowShutdown.Token);
+                commands = pending.GetProperty("commands");
+            }
             if (!WorkflowDashboardVisible) return;
             if (workflowState is not null) workflowState.Text = "Connected";
             var result = await client.WorkflowsAsync(workflowShutdown.Token);
@@ -215,16 +228,12 @@ public partial class MainWindow
                 workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
                 workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
-            var pending = await client.CommandsAsync(workflowShutdown.Token);
-            if (!WorkflowDashboardVisible) return;
-            if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
-                throw new IOException("Command list contract unavailable.");
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
             workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
                 command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId" or "acknowledged" or "dispatchAllowed" or "reclaimable")
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
-        });
+        }, quiet: !visibleRefresh && !WorkflowDashboardVisible);
         if (WorkflowDashboardVisible)
         {
             if (!refreshed)
@@ -315,36 +324,71 @@ public partial class MainWindow
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;
             }
-            var runner = new ProductionConversationRunner(client, async status =>
-            {
-                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
-                await Task.CompletedTask;
-            }, workflowShutdown.Token);
-            try
-            {
-                if (command.TryGetProperty("reclaimable", out var reclaimable) && reclaimable.ValueKind == JsonValueKind.True)
-                {
-                    var commandId = WorkflowV2Client.RequiredString(command, "commandId");
-                    var status = await client.StatusAsync(selected, workflowShutdown.Token);
-                    await client.CallAsync("claim_initialization", new
-                    {
-                        workflowId = selected, commandId, expectedVersion = status.GetProperty("version").GetInt64(),
-                        idempotencyKey = Guid.NewGuid().ToString()
-                    }, workflowShutdown.Token);
-                    var refreshed = await client.CommandsAsync(workflowShutdown.Token);
-                    command = refreshed.GetProperty("commands").EnumerateArray().FirstOrDefault(item =>
-                        WorkflowV2Client.RequiredString(item, "commandId") == commandId);
-                    if (command.ValueKind != JsonValueKind.Object)
-                        throw new IOException("The reclaimed command is no longer queued.");
-                }
-                await runner.RunCommandAsync(command);
-            }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                Feedback.Text = $"Workflow paused safely: {error.Message}";
-            }
+            await RunProductionCommandAsync(client, command);
         });
         await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
+    {
+        var command = commands.EnumerateArray().FirstOrDefault(item =>
+            ReadText(item, "kind") == "PREPARE_TASK_LIST" &&
+            ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
+            (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
+        if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)
+            return false;
+
+        var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+        if (!await Task.Run(DesktopChatAdapter.HasSingleWindow, workflowShutdown.Token))
+        {
+            if (!openingChat && chatGptLaunchAttempts.Add(commandId) && await Task.Run(DesktopChatAdapter.LaunchIfClosed))
+                Feedback.Text = "Opening ChatGPT Desktop to start the queued TODO.";
+            return false;
+        }
+        if (openingChat || workflowShutdown.IsCancellationRequested) return false;
+
+        automaticPlanningAttempts.Add(commandId);
+        await RunProductionCommandAsync(client, command);
+        return true;
+    }
+
+    private static bool IsTrue(JsonElement value, string property) =>
+        value.TryGetProperty(property, out var flag) && flag.ValueKind == JsonValueKind.True;
+
+    private async Task RunProductionCommandAsync(WorkflowV2Client client, JsonElement command)
+    {
+        openingChat = true;
+        try
+        {
+            if (IsTrue(command, "reclaimable"))
+            {
+                var workflowId = WorkflowV2Client.RequiredString(command, "workflowId");
+                var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+                var status = await client.StatusAsync(workflowId, workflowShutdown.Token);
+                await client.CallAsync("claim_initialization", new
+                {
+                    workflowId, commandId, expectedVersion = status.GetProperty("version").GetInt64(),
+                    idempotencyKey = Guid.NewGuid().ToString()
+                }, workflowShutdown.Token);
+                var refreshed = await client.CommandsAsync(workflowShutdown.Token);
+                command = refreshed.GetProperty("commands").EnumerateArray().FirstOrDefault(item =>
+                    WorkflowV2Client.RequiredString(item, "commandId") == commandId);
+                if (command.ValueKind != JsonValueKind.Object)
+                    throw new IOException("The reclaimed command is no longer queued.");
+            }
+            var runner = new ProductionConversationRunner(client, status =>
+            {
+                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
+                return Task.CompletedTask;
+            }, workflowShutdown.Token);
+            await runner.RunCommandAsync(command);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (!workflowShutdown.IsCancellationRequested)
+                Feedback.Text = $"Workflow paused: {error.Message}";
+        }
+        finally { openingChat = false; }
     }
 
     private async Task RunSelectedA0ActiveTaskAsync()

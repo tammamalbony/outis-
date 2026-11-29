@@ -23,6 +23,7 @@ internal static partial class DesktopChatAdapter
     }
 
     internal static bool HasWindow() => FindWindows().Count > 0;
+    internal static bool HasSingleWindow() => FindWindows().Count == 1;
 
     internal static bool LaunchIfClosed()
     {
