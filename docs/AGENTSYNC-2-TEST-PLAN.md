@@ -168,3 +168,7 @@ Disposable server tests cover explicit and default retention, explicit archive a
 ### Desktop task failure follow-up
 
 The Desktop fixture validates failure packet shape, task correlation and evidence references alongside the existing follow-up and completion routes. The disposable server fixture rejects premature and mismatched failure reports and confirms that a valid review failure leaves the cursor and next task unchanged. The operator verification gate for successful task completion remains in place.
+
+### Desktop repository closeout follow-up
+
+The Desktop fixture covers repository scope, full commit IDs, passing observations and rejection of claimed merges. A disposable server fixture captures the scoped A0 response and checks the transition to operator approval without queuing cleanup. The recorded A0 observations require independent repository verification. No live repository or ChatGPT closeout was run.

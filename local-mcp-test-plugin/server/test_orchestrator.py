@@ -477,6 +477,32 @@ class FoundationTests(unittest.TestCase):
         a0["taskId"] = task["taskId"]
         return wid, accepted, a0, task
 
+    def test_repository_closeout_report_waits_for_independent_operator(self):
+        wid, _, a0, _ = self.prepare_two_tasks()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
+            db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.commit()
+        a0.pop("taskId")
+        prompt = self.capture(wid, a0, "C_WORK")
+        record = self.mutate(wid, "record", kind="EVIDENCE", content="Captured A0 report; operator verification pending.")
+        report = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
+                  "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
+                  "checks": [{"name": "Build", "result": "PASS", "evidenceRef": record["ref"]}]}
+        with self.assertRaisesRegex(v2.Rejected, "Repository scope mismatch"):
+            self.message(wid, "REPOSITORY_CLOSEOUT", {**report, "repository": "owner/other"}, prompt)
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "REPOSITORY_CLOSEOUT", {**report, "merge": "MERGED"}, prompt)
+        result = self.message(wid, "REPOSITORY_CLOSEOUT", report, prompt)
+        self.assertEqual(result["state"], "WAITING_FOR_APPROVAL")
+        self.assertFalse(result["cleanupAuthorized"])
+        self.assertEqual(self.status(wid)["pendingVerification"],
+                         {"kind": "CLOSEOUT", "messageId": result["messageId"]})
+        self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                             for command in self.call(self.desktop, "commands", {})["commands"]))
+        self.assertEqual(v2.authorize_cleanup(self.path, wid, result["messageId"], result["version"])["state"],
+                         "COMPLETED")
+
     def test_task_failure_requires_review_and_does_not_advance_cursor(self):
         wid, accepted, a0, task = self.prepare_two_tasks()
         pc = self.capture(wid, a0, "C_WORK")

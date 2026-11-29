@@ -35,6 +35,7 @@ internal static class Program
         CheckA0PlanValidation();
         CheckA0ExecutionContinuation();
         CheckA0RoundReviewPackets();
+        CheckA0RepositoryCloseoutPacket();
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
@@ -337,6 +338,24 @@ internal static class Program
         RequireThrows(() => A0TaskFailurePacket.Parse(failure.Replace("Required check failed", "", StringComparison.Ordinal),
             "task-1", knownEvidence), "A failure must include a reason.");
         Console.WriteLine("PASS A0 round review: follow-up, completion, and task failure packet gates.");
+    }
+
+    private static void CheckA0RepositoryCloseoutPacket()
+    {
+        var raw = """
+            {"type":"REPOSITORY_CLOSEOUT","payload":{"repository":"owner/repo","baseBranch":"main","headBranch":"integration","headCommit":"0123456789012345678901234567890123456789","pullRequest":null,"merge":"NOT_AUTHORIZED","checks":[{"name":"Build","result":"PASS","observation":"Build command exited zero."}],"blockers":[]}}
+            """;
+        Require(A0RepositoryCloseoutPacket.Parse(raw, "owner/repo", "main").GetProperty("checks").GetArrayLength() == 1,
+            "A passing, scoped closeout report should parse.");
+        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw, "owner/other", "main"),
+            "Reject a closeout report for another repository.");
+        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("\"PASS\"", "\"NOT_RUN\"", StringComparison.Ordinal), "owner/repo", "main"),
+            "A check without passing observations cannot enter the gate.");
+        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("NOT_AUTHORIZED", "MERGED", StringComparison.Ordinal), "owner/repo", "main"),
+            "Reject a claimed merge.");
+        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("0123456789012345678901234567890123456789", "abc", StringComparison.Ordinal), "owner/repo", "main"),
+            "Closeout requires a full commit ID.");
+        Console.WriteLine("PASS A0 repository closeout: scoped report, observed checks, commit ID, and merge gate.");
     }
 
     private static void RequireThrows(Action action, string message)

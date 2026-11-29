@@ -139,7 +139,7 @@
 
 ## Phase 8 — Repository integration and closeout
 
-**Audit evidence.** Server can record a structured scoped closeout and wait for the operator. Desktop does not drive that path. Branch/scope validation exists, with production worktree integration, remote verification, merge authorization and uncertain remote-operation reconciliation still open.
+**Audit evidence.** Desktop collects a scoped A0 closeout in the existing conversation, stores the captured observations and submits a structured report to the server. Passing reports enter operator approval. Incomplete reports stay in repository closeout and can be retried from Desktop. Branch/scope validation exists, with production worktree integration, remote verification, merge authorization and uncertain remote-operation reconciliation still open.
 
 - [ ] 8.1 Define isolated worker branches/worktrees, file ownership, and A0-controlled integration.
 - [ ] 8.2 Collect changes and resolve conflicts without losing worker results.
@@ -244,4 +244,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Completion report
 
-The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes completing Desktop repository closeout handling, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
+The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes verifying repository integration and closeout against a live repository, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.

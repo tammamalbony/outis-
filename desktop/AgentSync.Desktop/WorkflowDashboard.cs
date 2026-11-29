@@ -25,6 +25,7 @@ public partial class MainWindow
     private Button? runWorkflowCommand;
     private Button? runA0ActiveTask;
     private Button? reviewA0Round;
+    private Button? runA0Closeout;
     private PasswordBox? workflowEnrollment;
     private readonly List<Button> workflowActions = new();
     private bool updatingWorkflowSelector;
@@ -103,6 +104,9 @@ public partial class MainWindow
         reviewA0Round = Action("Review round (A0)", async () => await ReviewSelectedA0RoundAsync());
         reviewA0Round.Margin = new Thickness(0, 4, 6, 0);
         buttons.Children.Add(reviewA0Round);
+        runA0Closeout = Action("Collect repository closeout (A0)", async () => await RunSelectedA0CloseoutAsync());
+        runA0Closeout.Margin = new Thickness(0, 4, 6, 0);
+        buttons.Children.Add(runA0Closeout);
         reconcileWorkflowControl = Action("Reconcile pending control", async () => await RetrySelectedControlAsync());
         buttons.Children.Add(reconcileWorkflowControl);
         workflowDetail = Input("", "Server workflow status", true);
@@ -138,6 +142,8 @@ public partial class MainWindow
             runA0ActiveTask.IsEnabled = enabled && !workflowBusy && selectedWorkflowState == "EXECUTING_TASKS";
         if (reviewA0Round is not null)
             reviewA0Round.IsEnabled = enabled && !workflowBusy && selectedWorkflowState == "EXECUTING_TASKS";
+        if (runA0Closeout is not null)
+            runA0Closeout.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && selectedWorkflowState == "REPOSITORY_CLOSEOUT";
     }
 
     private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
@@ -317,6 +323,26 @@ public partial class MainWindow
             catch (Exception error) when (error is not OutOfMemoryException)
             {
                 Feedback.Text = $"A0 paused safely: {error.Message}";
+            }
+        });
+        await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task RunSelectedA0CloseoutAsync()
+    {
+        if (workflowBusy || pendingWorkflowControl || selectedWorkflowId is not { } selected ||
+            selectedWorkflowState != "REPOSITORY_CLOSEOUT") return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            var runner = new ProductionConversationRunner(client, status =>
+            {
+                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
+                return Task.CompletedTask;
+            }, workflowShutdown.Token);
+            try { await runner.RunA0RepositoryCloseoutAsync(selected); }
+            catch (Exception error) when (error is IOException or JsonException)
+            {
+                Feedback.Text = $"A0 closeout paused: {error.Message}";
             }
         });
         await RefreshWorkflowsAsync(true);

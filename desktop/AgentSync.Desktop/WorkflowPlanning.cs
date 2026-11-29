@@ -388,6 +388,47 @@ internal static class A0FollowUpPlan
     }
 }
 
+internal static class A0RepositoryCloseoutPacket
+{
+    internal static JsonElement Parse(string raw, string repository, string baseBranch)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 64 * 1024) throw new IOException("A0 closeout response exceeds 64 KiB.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        if (WorkflowPlanning.TextForExecution(root.GetProperty("type"), 100) != "REPOSITORY_CLOSEOUT")
+            throw new IOException("A0 did not return a repository closeout packet.");
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload,
+            ["repository", "baseBranch", "headBranch", "headCommit", "pullRequest", "merge", "checks", "blockers"]);
+        string Text(string field, int max) => WorkflowPlanning.TextForExecution(payload.GetProperty(field), max);
+        if (Text("repository", 500) != repository || Text("baseBranch", 200) != baseBranch)
+            throw new IOException("A0 closeout refers to a different repository or base branch.");
+        Text("headBranch", 200);
+        if (!Regex.IsMatch(Text("headCommit", 100), "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"))
+            throw new IOException("A0 closeout requires a full Git commit ID.");
+        if (payload.GetProperty("pullRequest").ValueKind != JsonValueKind.Null)
+            Text("pullRequest", 500);
+        if (Text("merge", 20) is not ("NOT_AUTHORIZED" or "NOT_MERGED"))
+            throw new IOException("A0 closeout cannot proceed with a merged or blocked outcome.");
+        if (WorkflowPlanning.ValidateTextListForExecution(payload.GetProperty("blockers"), 0, 100, 20000, false).Count > 0)
+            throw new IOException("A0 reported unresolved closeout blockers. Review the captured response and resolve them before retrying.");
+        var checks = payload.GetProperty("checks");
+        if (checks.ValueKind != JsonValueKind.Array || checks.GetArrayLength() is < 1 or > 200)
+            throw new IOException("A0 closeout requires at least one observed check.");
+        foreach (var check in checks.EnumerateArray())
+        {
+            WorkflowPlanning.FieldsForExecution(check, ["name", "result", "observation"]);
+            WorkflowPlanning.TextForExecution(check.GetProperty("name"), 200);
+            WorkflowPlanning.TextForExecution(check.GetProperty("observation"), 20000);
+            if (WorkflowPlanning.TextForExecution(check.GetProperty("result"), 20) != "PASS")
+                throw new IOException("A0 reported a closeout check that did not pass. Review the captured response before retrying.");
+        }
+        return payload.Clone();
+    }
+}
+
 internal static class A0TaskFailurePacket
 {
     internal static JsonElement? Parse(string raw, string taskId, IReadOnlySet<string> availableEvidence)
