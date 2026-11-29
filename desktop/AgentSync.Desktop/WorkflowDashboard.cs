@@ -1,0 +1,206 @@
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+
+namespace AgentSync.Desktop;
+
+public partial class MainWindow
+{
+    private WorkflowV2Client? workflowClient;
+    private string? workflowClientOrigin;
+    private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
+    private readonly CancellationTokenSource workflowShutdown = new();
+    private bool workflowBusy;
+    private string? selectedWorkflowId;
+    private long? selectedWorkflowVersion;
+    private TextBlock? workflowState;
+    private ComboBox? workflowSelector;
+    private TextBox? workflowDetail;
+    private TextBox? workflowCommands;
+    private PasswordBox? workflowEnrollment;
+    private readonly List<Button> workflowActions = new();
+    private bool updatingWorkflowSelector;
+
+    private void InitializeWorkflowDashboard()
+    {
+        workflowTimer.Tick += async (_, _) => await RefreshWorkflowsAsync(false);
+        Loaded += (_, _) => workflowTimer.Start();
+        Closed += (_, _) =>
+        {
+            workflowTimer.Stop();
+            workflowShutdown.Cancel();
+            workflowClient?.Dispose();
+        };
+    }
+
+    private WorkflowV2Client GetWorkflowClient()
+    {
+        if (!Uri.TryCreate(serverEndpoint, UriKind.Absolute, out var uri))
+            throw new IOException("Invalid local server origin.");
+        if (workflowClient is not null && workflowClientOrigin == uri.AbsoluteUri) return workflowClient;
+        workflowClient?.Dispose();
+        workflowClient = null;
+        workflowClientOrigin = null;
+        selectedWorkflowId = null;
+        selectedWorkflowVersion = null;
+        workflowClient = new WorkflowV2Client(uri);
+        workflowClientOrigin = uri.AbsoluteUri;
+        return workflowClient;
+    }
+
+    private void ShowWorkflowDashboard()
+    {
+        workflowActions.Clear();
+        workflowState = Text("Loading v2 workflow state…", 14, Muted);
+        workflowEnrollment = new PasswordBox { MinHeight = 30, Padding = new Thickness(5) };
+        var enrollment = workflowEnrollment;
+        var register = Action("Register Desktop", async () =>
+        {
+            var code = enrollment.Password;
+            enrollment.Clear();
+            await RunWorkflowActionAsync(async client =>
+            {
+                await client.RegisterAsync(code, workflowShutdown.Token);
+                Feedback.Text = "Desktop registration saved for this Windows user.";
+            });
+            await RefreshWorkflowsAsync(true);
+        });
+        Section("AgentSync 2 · Desktop registration", Stack(workflowState,
+            Text("One-time server enrollment code (not a legacy extension pairing code).", 12, Muted),
+            workflowEnrollment), register, Action("Refresh", async () => await RefreshWorkflowsAsync(true)));
+
+        workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
+        workflowSelector.SelectionChanged += async (_, _) =>
+        {
+            if (updatingWorkflowSelector) return;
+            selectedWorkflowId = (workflowSelector.SelectedItem as WorkflowChoice)?.Id;
+            selectedWorkflowVersion = null;
+            SetWorkflowActions(false);
+            await RefreshWorkflowsAsync(true);
+        };
+        var buttons = new WrapPanel();
+        foreach (var (label, operation) in new[] { ("Pause", "PAUSE"), ("Resume", "RESUME"),
+            ("Stop", "STOP"), ("Recover", "RECOVER") })
+        {
+            var button = Action(label, async () => await ControlSelectedWorkflowAsync(operation));
+            button.Margin = new Thickness(0, 4, 6, 0);
+            workflowActions.Add(button);
+            buttons.Children.Add(button);
+        }
+        workflowDetail = Input("", "Server workflow status", true);
+        workflowDetail.IsReadOnly = true;
+        workflowDetail.MaxHeight = 400;
+        Section("Workflows", Stack(workflowSelector, buttons, workflowDetail),
+            Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
+        workflowCommands = Input("", "Pending command metadata", true);
+        workflowCommands.IsReadOnly = true;
+        workflowCommands.MaxHeight = 260;
+        Section("Owned command queue", Stack(Text("Read-only until the production command contract and UI execution adapter are verified. No delivery acknowledgment is sent here.", 12, Muted), workflowCommands));
+        SetWorkflowActions(false);
+        _ = RefreshWorkflowsAsync(true);
+    }
+
+    private sealed record WorkflowChoice(string Id, string Label);
+
+    private void SetWorkflowActions(bool enabled)
+    {
+        foreach (var button in workflowActions) button.IsEnabled = enabled && !workflowBusy;
+    }
+
+    private async Task RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
+    {
+        if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
+        workflowBusy = true;
+        SetWorkflowActions(false);
+        try { await action(GetWorkflowClient()); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // Known local messages are bounded, never display raw server responses or credential contents.
+            Feedback.Text = $"v2 operation unavailable ({error.GetType().Name}). Refresh and reconcile before retry.";
+        }
+        finally
+        {
+            workflowBusy = false;
+            SetWorkflowActions(false);
+        }
+    }
+
+    private async Task RefreshWorkflowsAsync(bool visibleRefresh)
+    {
+        if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
+        if (!visibleRefresh && current != "Dashboard" && workflowClient?.Registered != true) return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            if (!client.Registered)
+            {
+                if (current == "Dashboard" && workflowState is not null)
+                    workflowState.Text = "Not registered. Enter a trusted v2 enrollment code.";
+                return;
+            }
+            await client.HeartbeatAsync(workflowShutdown.Token);
+            if (current != "Dashboard") return;
+            if (workflowState is not null) workflowState.Text = "Registered · " + client.ClientId;
+            var result = await client.WorkflowsAsync(workflowShutdown.Token);
+            if (current != "Dashboard") return;
+            if (!result.TryGetProperty("workflows", out var rows) || rows.ValueKind != JsonValueKind.Array)
+                throw new IOException("Workflow list contract unavailable.");
+            var choices = new List<WorkflowChoice>();
+            foreach (var row in rows.EnumerateArray())
+            {
+                var id = WorkflowV2Client.RequiredString(row, "workflowId");
+                var state = row.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : "Unknown";
+                choices.Add(new(id, $"{id} · {state}"));
+            }
+            updatingWorkflowSelector = true;
+            try
+            {
+                workflowSelector!.ItemsSource = choices;
+                workflowSelector.SelectedItem = choices.FirstOrDefault(x => x.Id == selectedWorkflowId);
+                if (workflowSelector.SelectedItem is null) workflowSelector.SelectedIndex = choices.Count > 0 ? 0 : -1;
+                selectedWorkflowId = (workflowSelector.SelectedItem as WorkflowChoice)?.Id;
+            }
+            finally { updatingWorkflowSelector = false; }
+            selectedWorkflowVersion = null;
+            workflowDetail!.Text = "No workflow selected.";
+            if (selectedWorkflowId is { } idSelected)
+            {
+                var status = await client.StatusAsync(idSelected, workflowShutdown.Token);
+                if (current != "Dashboard" || selectedWorkflowId != idSelected) return;
+                var snapshot = status.TryGetProperty("workflow", out var item) ? item : status;
+                if (WorkflowV2Client.RequiredString(snapshot, "workflowId") != idSelected)
+                    throw new IOException("Workflow status correlation mismatch.");
+                if ((snapshot.TryGetProperty("version", out var v) || snapshot.TryGetProperty("stateVersion", out v)) &&
+                    v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var version) && version >= 0)
+                    selectedWorkflowVersion = version;
+                workflowDetail.Text = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
+            }
+            var pending = await client.CommandsAsync(workflowShutdown.Token);
+            if (current != "Dashboard") return;
+            if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
+                throw new IOException("Command list contract unavailable.");
+            // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
+            workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
+                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "type" or "state" or "agentId" or "conversationId")
+                    .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
+                new JsonSerializerOptions { WriteIndented = true });
+        });
+        if (current == "Dashboard") SetWorkflowActions(selectedWorkflowVersion.HasValue);
+    }
+
+    private async Task ControlSelectedWorkflowAsync(string action)
+    {
+        if (workflowBusy || selectedWorkflowId is not { } id || selectedWorkflowVersion is not { } version) return;
+        if (action == "STOP" && MessageBox.Show(this, "Stop only this workflow? In-flight and uncertain work remain recorded.",
+            "Stop workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        selectedWorkflowVersion = null;
+        var requestId = Guid.NewGuid().ToString("N");
+        await RunWorkflowActionAsync(async client =>
+        {
+            await client.ControlAsync(id, action, version, requestId, workflowShutdown.Token);
+            Feedback.Text = $"{action} accepted by server. Refreshing state.";
+        });
+        await RefreshWorkflowsAsync(true);
+    }
+}
