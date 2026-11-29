@@ -200,7 +200,7 @@
 
 ## Phase 12 — Verification, documentation, and release readiness
 
-**Audit evidence.** Schema, dispatcher, migration, worker simulation and Desktop fixture checks cover a reproducible subset. Full integration, fault injection, live smoke, repository closeout/cleanup and release-ready operational documentation remain open. The extension suite and build passed, but the aggregate verification command failed on mandatory manifest permissions and loopback host access.
+**Audit evidence.** Schema, dispatcher, migration, worker simulation and Desktop fixture checks cover a reproducible subset. Full integration, fault injection, live smoke, repository closeout/cleanup and release-ready operational documentation remain open. The manifest audit blocker was resolved. A clean run of `pnpm verify` passed on `e818fc6`, including the production build and permission audit.
 
 - [x] 12.1 Add unit tests for schemas, transitions, idempotency, permissions, scheduling, summaries, and migrations.
 - [ ] 12.2 Add integration tests across server, Desktop, plugin, and extension.

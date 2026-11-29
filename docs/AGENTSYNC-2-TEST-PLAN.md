@@ -153,4 +153,10 @@ On November 28, 2026, the audit used clean integration checkout `5908ba9eeee4107
 | `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` | Passed on the fixture |
 | `pnpm verify` | **Failed** at the manifest audit. Its 84 standalone, 6 parser and 11 database tests, TypeScript check and production build all passed. |
 
-The built manifest declares mandatory `storage`, `alarms` and `http://127.0.0.1:8765/*` in addition to the permissions allowed by the current audit. Release verification remains open pending reconciliation of the permission contract with the actual runtime needs. No live service, chat or external repository operations were exercised in this rerun.
+The built manifest declares mandatory `storage`, `alarms` and `http://127.0.0.1:8765/*` in addition to the permissions allowed by the current audit. That mismatch was resolved in the follow-up below. No live service, chat or external repository operations were exercised in this rerun.
+
+### Manifest audit follow-up
+
+The audit now requires `storage` for settings, credentials and recovery journals, `alarms` for the background heartbeat, and the declared Local MCP host pattern `http://127.0.0.1:8765/*`. The production manifest is unchanged. The audit rejects extra mandatory permissions and host patterns, and still requires ChatGPT and GitHub host access to be optional.
+
+On November 28, 2026, a clean-tree `pnpm verify` run passed on `e818fc6`. The report recorded all six steps as passed, including the generated manifest audit, with `commitEvidence: true`.
