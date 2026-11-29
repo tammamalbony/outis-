@@ -244,4 +244,6 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Completion report
 
+Use the [remaining-work TODO](AGENTSYNC-2-REMAINING-WORK.md) to track the open acceptance items in execution order.
+
 The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes verifying repository integration and closeout against a live repository, and proving the end-to-end workflow with dedicated live clients. Deletion still requires implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
