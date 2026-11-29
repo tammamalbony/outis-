@@ -5,6 +5,25 @@ namespace AgentSync.Desktop;
 
 internal static partial class DesktopChat
 {
+    internal static bool IsChatWorkspace(DesktopChat.DesktopSignals snapshot) =>
+        snapshot.Window == "Detected" &&
+        (snapshot.Workspace == "ChatGPT" || snapshot.Workspace == "Unknown" && snapshot.Mode is ("Chat" or "Work"));
+
+    internal static (bool Ready, string Result) CheckNewView()
+    {
+        var snapshot = DesktopChat.Observe();
+        var check = DesktopChatLifecycle.CheckNewChat(snapshot.Conversation, DesktopChat.ReadComposerStatus());
+        return EvaluateNewView(snapshot, check);
+    }
+
+    internal static (bool Ready, string Result) EvaluateNewView(
+        DesktopChat.DesktopSignals snapshot, (bool Ready, string Result) detailedCheck)
+    {
+        var stop = snapshot.Controls.GetValueOrDefault("Stop") ?? "Unknown";
+        var ready = detailedCheck.Ready && IsChatWorkspace(snapshot) && stop == "Not detected";
+        return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.");
+    }
+
     internal sealed record ConversationSnapshot(string? Title, bool IsNew, string? LastMessage, string? LastResponse,
         bool HasTurnMarkers, string NewChatEvidence);
 

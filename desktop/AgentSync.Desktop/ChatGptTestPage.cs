@@ -628,8 +628,8 @@ public partial class MainWindow
             buttons.Children.Add(Action("Check current empty chat", async () =>
                 await RunChatTestAction(buttons, status, () =>
                 {
-                    var check = ProductionConversation.CheckNewView();
-                    return (check.Ready ? "Ready. " : "Paused. ") + check.Detail;
+                    var check = DesktopChat.CheckNewView();
+                    return (check.Ready ? "Ready. " : "Paused. ") + check.Result;
                 })));
         }
         else buttons.Children.Add(skip);

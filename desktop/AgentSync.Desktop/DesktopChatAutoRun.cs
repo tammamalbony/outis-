@@ -13,7 +13,7 @@ internal static class DesktopChatAutoRun
 
     internal static async Task<(bool Ready, string Result)?> Check(
         Func<(bool Ready, string Result)> check, TimeSpan budget, TimeSpan interval,
-        Action<string> waiting, CancellationToken cancellation)
+        Action<string>? waiting, CancellationToken cancellation)
     {
         var started = Stopwatch.StartNew();
         (bool Ready, string Result)? last = null;
@@ -24,7 +24,7 @@ internal static class DesktopChatAutoRun
             if (result.Ready || started.Elapsed >= budget || cancellation.IsCancellationRequested)
                 return result;
 
-            waiting(result.Result);
+            waiting?.Invoke(result.Result);
             var remaining = budget - started.Elapsed;
             if (remaining <= TimeSpan.Zero) break;
             try { await Task.Delay(remaining < interval ? remaining : interval, cancellation); }

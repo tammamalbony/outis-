@@ -203,17 +203,13 @@ internal sealed class ProductionConversationRunner
         if (!AllowsArchiveAttempt(receipt, operationId, conversationId, epoch))
             throw new IOException("No fresh one-use archive authorization. Reconcile the operation with the provider.");
 
-        var archived = await Task.Run(async () =>
-        {
-            var request = DesktopChat.RunCurrentChatCommand(target, archive: true, guardedArchive: true);
-            if (!request.StartsWith("Archive requested", StringComparison.Ordinal)) return false;
-            for (var attempt = 0; attempt < 20; attempt++)
-            {
-                if (DesktopChat.CheckArchiveNotice(title)) return true;
-                await Task.Delay(200, cancellationToken);
-            }
-            return false;
-        }, cancellationToken);
+        var request = await Task.Run(
+            () => DesktopChat.RunCurrentChatCommand(target, archive: true, guardedArchive: true), cancellationToken);
+        var archived = request.StartsWith("Archive requested", StringComparison.Ordinal) &&
+            await DesktopChatAutoRun.Check(
+                () => (DesktopChat.CheckArchiveNotice(title), "Waiting for ChatGPT to confirm the archive."),
+                TimeSpan.FromSeconds(4), TimeSpan.FromMilliseconds(200), null, cancellationToken) is { Ready: true };
+        cancellationToken.ThrowIfCancellationRequested();
         var outcome = archived ? "ARCHIVED" : "UNCERTAIN";
         var evidence = await protocol.RecordEvidenceAsync(operationId + ":archive-outcome", workflowId,
             archived ? "The verified Desktop chat left the active view and ChatGPT showed an archive notice."
@@ -1081,13 +1077,11 @@ internal sealed class ProductionConversationRunner
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
             await report("Detecting an empty new composer using the Detailed test checks.");
-            var check = await Task.Run(ProductionConversation.CheckNewView, cancellationToken);
-            for (var attempt = 1; attempt < 20 && !check.Ready; attempt++)
-            {
-                await Task.Delay(250, cancellationToken);
-                check = await Task.Run(ProductionConversation.CheckNewView, cancellationToken);
-            }
-            if (!check.Ready) throw new IOException("Could not verify the new ChatGPT composer. " + check.Detail);
+            var check = await DesktopChatAutoRun.Check(DesktopChat.CheckNewView,
+                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (check is not { Ready: true })
+                throw new IOException("Could not verify the new ChatGPT composer. " + check?.Result);
             await report("Empty new composer verified. Checking the initialization draft.");
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
         }
@@ -1135,7 +1129,11 @@ internal sealed class ProductionConversationRunner
                     CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
                 throw new IOException("Send outcome is uncertain. Do not retry; inspect the exact prompt and reconcile.");
             }
-            if (!ReadSubmission(body))
+            var submission = await DesktopChatAutoRun.Check(
+                () => (ReadSubmission(body), "Waiting for ChatGPT to show the exact submitted turn and an empty composer."),
+                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (submission is not { Ready: true })
             {
                 await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
                     CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -1241,7 +1239,7 @@ internal sealed class ProductionConversationRunner
         var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
         var idle = stop == "Not detected";
-        return new(ProductionConversation.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
+        return new(DesktopChat.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
             stop == "Visible", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }

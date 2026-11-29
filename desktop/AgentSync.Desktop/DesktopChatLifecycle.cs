@@ -48,7 +48,7 @@ internal sealed class DesktopChatLifecycle
     }
 
     internal (bool Ready, string Result) CheckNewChat() =>
-        CheckNewChat(DesktopChat.ReadCurrentConversation(), DesktopChat.ReadComposerStatus());
+        DesktopChat.CheckNewView();
 
     internal static bool IsFreshConversation(DesktopChat.ConversationSnapshot? chat) =>
         chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null };
