@@ -83,6 +83,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_command_execution (command_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL UNIQUE)",
     "CREATE TABLE IF NOT EXISTS v2_prompt_links (prompt_id TEXT PRIMARY KEY, round_id TEXT NOT NULL, execution_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_acceptance (task_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, message_id TEXT NOT NULL, body TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS v2_repository_closeout (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS v2_command_owner ON v2_commands(client_id,acked)",
     "CREATE INDEX IF NOT EXISTS v2_event_workflow ON v2_events(workflow_id,id)",
 )
@@ -427,7 +428,7 @@ def execution_message(db, client, w, a, corr, prompt, kind, p, mid):
     x = execution_for(db, w, a, corr)
     round_row = latest_round(db, task["id"])
     if kind in ("WORKER_RESULT", "FINISH_ACK"):
-        need(p["agentId"] == a["id"] and p["executionId"] == x["id"], "payload", "Execution mismatch")
+        need(p.get("agentId") == a["id"] and p.get("executionId") == x["id"], "payload", "Execution mismatch")
         check_refs(db, w, client, p.get("checks", []))
     if kind == "WORKER_RESULT":
         need(a["slot"] in WORKER_SLOTS and p["agentSlot"] == x["slot"] and not x["result_body"] and
@@ -527,8 +528,8 @@ def lease_operation(db, client, w, body):
     c, _ = owned_conversation(db, client, w, body, fresh=False)
     epoch = c["epoch"]
     # Cancelled workflows may still need to capture already-submitted work.
-    need(w["state"] not in ("COMPLETED", "FAILED") and
-         (w["state"] != "CANCELLED" or db.execute(
+    need(w["state"] != "COMPLETED" and
+         (w["state"] not in ("CANCELLED", "FAILED") or db.execute(
              "SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
              (c["id"],)).fetchone()), "workflowId", "No recoverable work", "CONFLICT", 409)
     if body["action"] == "RENEW":
@@ -569,7 +570,7 @@ def store_record(db, client, w, body):
         need(not set(corr) - {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
              "correlation", "Unexpected correlation")
         if kind == "PROMPT":
-            need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
+            need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS", "REPOSITORY_CLOSEOUT"),
                  "workflowId", "New prompt dispatch blocked", "CONFLICT", 409)
             need("promptId" not in corr and "providerMessageId" not in body, "correlation", "Prompt ID is allocated by server")
             stage = body.get("stage")
@@ -609,7 +610,7 @@ def store_record(db, client, w, body):
             else:
                 need(not set(corr) & {"taskId", "roundId", "executionId"}, "correlation", "Task not released")
                 need((a["slot"] == "PLANNING" and w["state"] == "PREPARING_TASK_LIST") or
-                     (a["slot"] == "A0" and w["state"] in ("INITIALIZING_A0", "REPOSITORY_PREFLIGHT")),
+                     (a["slot"] == "A0" and w["state"] in ("INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "REPOSITORY_CLOSEOUT")),
                      "agentId", "Agent not active")
             need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
             if execution:
@@ -642,6 +643,10 @@ def store_record(db, client, w, body):
             provider = body.get("providerMessageId")
             if provider is not None:
                 string(provider, "providerMessageId", 500)
+                need(not db.execute("""SELECT 1 FROM v2_responses r JOIN v2_prompts old ON old.id=r.prompt_id
+                    WHERE old.conversation_id=? AND r.provider_message_id=? AND old.id<>?""",
+                                    (c["id"], provider, p["id"])).fetchone(),
+                     "providerMessageId", "Provider message already associated with another prompt", "CONFLICT", 409)
             prior = db.execute("SELECT * FROM v2_responses WHERE prompt_id=? AND fingerprint=?",
                                (p["id"], fingerprint)).fetchone()
             if prior:
@@ -755,7 +760,7 @@ def apply_message(db, client, body):
                 if corr.get("executionId"):
                     x = execution_for(db, w, a, corr)
                     need(dependencies_satisfied(db, x), "executionId", "Dependencies unresolved", "CONFLICT", 409)
-                need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"),
+                need(w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS", "REPOSITORY_CLOSEOUT"),
                      "workflowId", "Dispatch paused or stopped", "CONFLICT", 409)
             db.execute("UPDATE v2_prompts SET state=? WHERE id=?", (target, prompt["id"]))
             w = bump(db, w, client, "PROMPT_SUBMISSION_" + observed, {"promptId": prompt["id"]})
@@ -809,6 +814,36 @@ def apply_message(db, client, body):
                 w = update(db, w, client["id"], "WAITING_FOR_APPROVAL", "REPOSITORY_PREFLIGHT_REPORTED",
                            {"messageId": mid}, "REPOSITORY_PREFLIGHT")
                 result = {"verificationPending": True}
+    elif kind == "REPOSITORY_CLOSEOUT":
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId"}, "correlation", "Closeout correlation required")
+        prompt = prompt_for(db, w, c, corr)
+        need(w["state"] == "REPOSITORY_CLOSEOUT" and a["slot"] == "A0" and c["provider_ref"] and
+             prompt["stage"] == "C_WORK" and prompt["state"] == "RESPONSE_CAPTURED" and no_active_prompts(db, w["id"]),
+             "type", "Verified closeout conversation and captured report required", "CONFLICT", 409)
+        need(p["repository"] == w["repository"] and p["baseBranch"] == w["base_branch"], "payload", "Repository scope mismatch")
+        need(not db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND state<>'COMPLETED'", (w["id"],)).fetchone(),
+             "workflowId", "Tasks remain unresolved")
+        need(p["merge"] in ("NOT_AUTHORIZED", "NOT_MERGED"), "payload.merge",
+             "Merge approval is not implemented; merged or blocked outcomes cannot be accepted", "CONFLICT", 409)
+        need(not p["blockers"] and all(check["result"] == "PASS" for check in p["checks"]),
+             "payload.checks", "Unresolved closeout checks or blockers")
+        check_refs(db, w, client, p["checks"])
+        db.execute("INSERT INTO v2_repository_closeout VALUES(?,?,?)", (w["id"], mid, encoded(p)))
+        w = update(db, w, client["id"], "WAITING_FOR_APPROVAL", "REPOSITORY_CLOSEOUT_REPORTED",
+                   {"messageId": mid}, "REPOSITORY_CLOSEOUT")
+        result = {"verificationPending": True, "cleanupAuthorized": False}
+    elif kind == "RECOVERY_REPORT" and p["scope"] in ("CLIENT", "WORKFLOW"):
+        need(not corr and p["evidenceRefs"] and not p["retryAllowed"] and p["outcome"] in ("BLOCKED", "UNCERTAIN", "FAILED"),
+             "payload", "Scoped recovery report must include evidence and prohibit retry")
+        for ref in p["evidenceRefs"]:
+            evidence(db, w, ref, client)
+        if w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS", "REPOSITORY_CLOSEOUT"):
+            w = update(db, w, client["id"], "RECOVERING", "WORKFLOW_RECOVERY_REPORTED",
+                       {"messageId": mid, "evidenceRefs": p["evidenceRefs"]}, w["state"])
+        else:
+            w = bump(db, w, client, "WORKFLOW_RECOVERY_REPORTED", {"messageId": mid, "evidenceRefs": p["evidenceRefs"]})
+        result = {"retryAllowed": False}
     elif kind == "RECOVERY_REPORT":
         c, a = owned_conversation(db, client, w, corr)
         need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
@@ -1136,11 +1171,27 @@ def run(db, client, operation, body):
                 if w["resume_state"] == "REPOSITORY_PREFLIGHT":
                     pending = db.execute("SELECT message_id FROM v2_repository_ready WHERE workflow_id=?", (w["id"],)).fetchone()
                     approval_kind = "PREFLIGHT"
+                elif w["resume_state"] == "REPOSITORY_CLOSEOUT":
+                    pending = db.execute("SELECT message_id FROM v2_repository_closeout WHERE workflow_id=?", (w["id"],)).fetchone()
+                    approval_kind = "CLOSEOUT_UNSUPPORTED"
                 else:
                     pending = db.execute("SELECT message_id FROM v2_acceptance WHERE workflow_id=? AND verified=0", (w["id"],)).fetchone()
                     approval_kind = "TASK"
                 if pending:
                     result["pendingVerification"] = {"kind": approval_kind, "messageId": pending["message_id"]}
+            owned = db.execute("SELECT * FROM v2_conversations WHERE workflow_id=? AND client_id=?",
+                               (w["id"], client["id"]))
+            result["ownedConversations"] = []
+            for c in owned:
+                prompts = db.execute("""SELECT p.*,l.round_id,l.execution_id FROM v2_prompts p
+                    LEFT JOIN v2_prompt_links l ON l.prompt_id=p.id WHERE p.conversation_id=?
+                    ORDER BY p.rowid DESC LIMIT 5""", (c["id"],))
+                result["ownedConversations"].append({"conversationId": c["id"], "agentId": c["agent_id"],
+                    "providerReference": c["provider_ref"], "ownershipEpoch": c["epoch"],
+                    "leaseExpired": c["expires"] < time.time(),
+                    "prompts": [{"promptId": p["id"], "stage": p["stage"], "state": p["state"], "taskId": p["task_id"],
+                                 "roundId": p["round_id"], "executionId": p["execution_id"], "fingerprint": p["fingerprint"],
+                                 "responseRef": p["response_ref"]} for p in prompts]})
             return result
         task = active_task_row(db, w)
         task_view = {"taskId": task["id"], "position": task["position"], "state": task["state"],
@@ -1193,10 +1244,14 @@ def run(db, client, operation, body):
             w = update(db, w, client["id"], "PAUSED", "WORKFLOW_PAUSED", {}, w["state"])
         elif action == "RESUME" and w["state"] == "PAUSED":
             w = update(db, w, client["id"], w["resume_state"], "WORKFLOW_RESUMED", {})
-        elif action == "RECOVER" and w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"):
+        elif action == "RECOVER" and w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS", "REPOSITORY_CLOSEOUT"):
             w = update(db, w, client["id"], "RECOVERING", "WORKFLOW_RECOVERY_STARTED", {}, w["state"])
         elif action == "RESUME" and w["state"] == "RECOVERING":
             need(no_active_prompts(db, w["id"]), "workflowId", "Unresolved prompt requires reconciliation", "CONFLICT", 409)
+            for owner in (w["desktop"], w["uploader"]):
+                connection = db.execute("SELECT seen,revoked FROM v2_clients WHERE id=?", (owner,)).fetchone()
+                need(connection and not connection["revoked"] and connection["seen"] >= time.time() - limit("STALE_SECONDS", 60),
+                     "workflowId", "Assigned client still unavailable", "CONFLICT", 409)
             w = update(db, w, client["id"], w["resume_state"], "WORKFLOW_RECOVERY_RESUMED", {})
         elif action == "STOP" and w["state"] not in ("COMPLETED", "FAILED", "CANCELLED"):
             w = update(db, w, client["id"], "CANCELLED", "WORKFLOW_CANCELLED", {})
