@@ -194,3 +194,7 @@ The next live check requires a dedicated signed-in Chrome profile. A second disp
 #### First live TODO intake
 
 The operator loaded the isolated extension in Chrome's test profile, registered the staged Desktop app on port 18765, and uploaded the AgentSyncTest TODO from the Chrome side panel. The isolated server showed one registered client of each role with recent heartbeats. The workflow entered `PREPARING_TASK_LIST` with `RETAIN` and `NEVER` merge policy. A `PREPARE_TASK_LIST` command was present and unacknowledged. Provider conversation creation and the planning response were still pending at this checkpoint.
+
+#### First live planning stop point
+
+After **Run next supported command** was clicked, the server still showed `PREPARING_TASK_LIST` at version 1. The planning command was unacknowledged, its owner lease had expired, and the server held neither a prompt record nor a provider conversation reference. Both clients had recent heartbeats. The first live stop point is dispatch of the initial planning command after lease expiry. R01 remains open. Fix or exercise an owner-scoped recovery path for an expired, unused lease before rerunning this case. Keep the existing workflow as evidence.
