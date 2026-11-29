@@ -96,7 +96,7 @@ public partial class MainWindow : Window
             if (openingChat) return;
             openingChat = true;
             Feedback.Text = "Opening ChatGPT Desktop Search…";
-            try { Feedback.Text = await Task.Run(() => DesktopChat.Search(criteria)); }
+            try { Feedback.Text = await Task.Run(() => DesktopChatAdapter.Search(criteria)); }
             catch (System.ComponentModel.Win32Exception) { Feedback.Text = "Unable to inspect ChatGPT Desktop."; }
             finally { openingChat = false; }
         }, true);
@@ -135,7 +135,7 @@ public partial class MainWindow : Window
         Feedback.Text = "Looking for New Chat in ChatGPT Desktop…";
         try
         {
-            Feedback.Text = await Task.Run(DesktopChat.OpenNewChat);
+            Feedback.Text = await Task.Run(DesktopChatAdapter.OpenNewChat);
         }
         catch (System.ComponentModel.Win32Exception)
         {

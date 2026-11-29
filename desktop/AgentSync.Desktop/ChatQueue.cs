@@ -69,7 +69,7 @@ public partial class MainWindow
         {
             if (openingChat) return;
             openingChat = true;
-            try { Feedback.Text = await Task.Run(() => DesktopChat.Search(name)); }
+            try { Feedback.Text = await Task.Run(() => DesktopChatAdapter.Search(name)); }
             catch (System.ComponentModel.Win32Exception error) { Feedback.Text = error.Message; }
             finally { openingChat = false; }
         }));

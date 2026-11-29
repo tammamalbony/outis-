@@ -219,7 +219,7 @@ public partial class MainWindow
                 mcpStatus = "MCP tool call failed";
                 AddServerStep("3 · Call bundled MCP plugin", "Failed", DescribeError(error));
             }
-            var window = await Task.Run(DesktopChat.Observe);
+            var window = await Task.Run(DesktopChatAdapter.Observe);
             AddServerStep("Desktop · Detect ChatGPT window", window.Window == "Detected" ? "Passed" : "Failed",
                 window.Window == "Detected" ? $"Desktop detected ChatGPT. Workspace: {window.Workspace}." :
                     $"ChatGPT window: {window.Window}. Open one ChatGPT Desktop window.");

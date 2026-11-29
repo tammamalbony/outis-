@@ -3,7 +3,7 @@ using System.Windows.Automation;
 
 namespace AgentSync.Desktop;
 
-internal static partial class DesktopChat
+internal static partial class DesktopChatAdapter
 {
     internal static readonly (string Label, ControlType Type, string[] Names)[] TestControls =
     [
@@ -349,10 +349,13 @@ internal static partial class DesktopChat
             return (true, appendOnly ? "Empty: only placeholder text or Voice was detected." : "Empty: no draft text.");
         });
 
+    private static string NormalizeDraftText(string text) =>
+        string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
     internal static bool DraftMatches(string? actual, string expected)
     {
         if (actual is null) return false;
-        static string Canonical(string text) => DesktopChatLifecycle.Normalize(
+        static string Canonical(string text) => NormalizeDraftText(
             text.Replace("\u200B", "").Replace("\uFEFF", ""));
         return string.Equals(Canonical(actual), Canonical(expected), StringComparison.Ordinal);
     }
@@ -365,10 +368,10 @@ internal static partial class DesktopChat
         return $"Expected {expected.Length} characters; read {actual.Length}. Test reply code present: {(includesMarker ? "yes" : "no")}.";
     }
 
-    internal static (bool Supported, string Detail) TestDraft(string prompt, bool clear) =>
-        UseTestControl("Composer", (control, window) => ChangeTestDraft(control, window, prompt, clear));
+    internal static (bool Supported, string Detail) EditDraft(string prompt, bool clear) =>
+        UseTestControl("Composer", (control, window) => ChangeDraft(control, window, prompt, clear));
 
-    internal static (bool Supported, string Detail) ChangeTestDraft(
+    internal static (bool Supported, string Detail) ChangeDraft(
         AutomationElement control, AutomationElement window, string prompt, bool clear)
     {
         var expected = clear ? prompt : "";
@@ -444,10 +447,10 @@ internal static partial class DesktopChat
         return false;
     }
 
-    internal static (bool Supported, string Detail) SendTestDraft(string prompt) =>
-        UseTestControl("Composer", (control, window) => SubmitTestDraft(control, window, prompt));
+    internal static (bool Supported, string Detail) SendDraft(string prompt) =>
+        UseTestControl("Composer", (control, window) => SubmitDraft(control, window, prompt));
 
-    internal static (bool Supported, string Detail) SubmitTestDraft(
+    internal static (bool Supported, string Detail) SubmitDraft(
         AutomationElement composer, AutomationElement window, string prompt)
     {
         if (!DraftMatches(ReadComposer(composer), prompt))

@@ -7,7 +7,7 @@ namespace AgentSync.Desktop;
 
 public partial class MainWindow
 {
-    private UIElement BuildChatOptions(out Action<DesktopChat.DesktopSignals> update)
+    private UIElement BuildChatOptions(out Action<DesktopChatAdapter.DesktopSignals> update)
     {
         var panel = new StackPanel { Margin = new Thickness(0, 6, 0, 8) };
         var state = Text("Checking ChatGPT…", 12, Muted);
@@ -32,7 +32,7 @@ public partial class MainWindow
         var workspaceApply = Action("Switch workspace", async () =>
         {
             if (workspace.SelectedItem is string target)
-                await Apply(() => DesktopChat.SwitchWorkspace(target));
+                await Apply(() => DesktopChatAdapter.SwitchWorkspace(target));
         });
         workspaceApply.IsEnabled = false;
         var activeWorkspace = "Unknown";
@@ -42,7 +42,7 @@ public partial class MainWindow
         var modeApply = Action("Apply mode", async () =>
         {
             if (mode.SelectedItem is string target)
-                await Apply(() => DesktopChat.InvokeTestControl(target + " mode").Detail);
+                await Apply(() => DesktopChatAdapter.InvokeTestControl(target + " mode").Detail);
         });
         modeApply.IsEnabled = false;
         mode.SelectionChanged += (_, _) => modeApply.IsEnabled = mode.SelectedIndex >= 0;
@@ -50,7 +50,7 @@ public partial class MainWindow
         var effortGroup = Stack(effortLabel, effort, Action("Apply effort", async () =>
         {
             var level = (int)effort.Value;
-            await Apply(() => DesktopChat.TestEffort(level).Detail);
+            await Apply(() => DesktopChatAdapter.TestEffort(level).Detail);
         }));
         modeGroup.Visibility = effortGroup.Visibility = Visibility.Collapsed;
 
@@ -65,7 +65,7 @@ public partial class MainWindow
                 query.Focus();
                 return;
             }
-            await Apply(() => DesktopChat.Search(value));
+            await Apply(() => DesktopChatAdapter.Search(value));
         }
         query.KeyDown += async (_, args) =>
         {

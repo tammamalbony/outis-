@@ -4,7 +4,7 @@ using System.Windows.Automation;
 
 namespace AgentSync.Desktop;
 
-internal static partial class DesktopChat
+internal static partial class DesktopChatAdapter
 {
     private static List<IntPtr> FindWindows()
     {

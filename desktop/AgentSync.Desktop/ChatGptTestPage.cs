@@ -7,10 +7,10 @@ namespace AgentSync.Desktop;
 public partial class MainWindow
 {
     private bool chatTestBusy;
-    private DesktopChat.DesktopSignals? lastTestSnapshot;
+    private DesktopChatAdapter.DesktopSignals? lastTestSnapshot;
     private DateTimeOffset? lastTestObservation;
     private CancellationTokenSource? chatAutoRun;
-    private Action<DesktopChat.DesktopSignals>? updateTestOptions;
+    private Action<DesktopChatAdapter.DesktopSignals>? updateTestOptions;
     private sealed record ChatTestStep(string Label, Func<(bool Ready, string Result)>? Run);
 
     private void ShowChatGptTest()
@@ -43,7 +43,7 @@ public partial class MainWindow
     private UIElement BuildChatTestLiveStatus()
     {
         var tiles = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-        var signals = new (string Label, string Icon, Func<DesktopChat.DesktopSignals, string> Read)[]
+        var signals = new (string Label, string Icon, Func<DesktopChatAdapter.DesktopSignals, string> Read)[]
         {
             ("Conversation", "\uE8BD", snapshot => snapshot.Conversation is { IsNew: true }
                 ? "New chat" : snapshot.Conversation?.Title ?? "Not detected"),
@@ -58,7 +58,7 @@ public partial class MainWindow
             ("Stop", "\uE73B", snapshot => snapshot.Controls.GetValueOrDefault("Stop", "Unavailable")),
             ("Attachments", "\uE723", snapshot => snapshot.Controls.GetValueOrDefault("Attachments", "Unavailable")),
         };
-        var updates = new List<Action<DesktopChat.DesktopSignals>>();
+        var updates = new List<Action<DesktopChatAdapter.DesktopSignals>>();
         foreach (var (label, glyph, read) in signals)
         {
             var icon = Glyph(glyph, 16);
@@ -110,8 +110,8 @@ public partial class MainWindow
         {
             await RunChatTestAction(scanActions, diagnosticStatus, async () =>
             {
-                var results = await Task.Run(() => DesktopChat.TestControls.Select(control =>
-                    (control.Label, Check: DesktopChat.InspectTestControl(control.Label))).ToArray());
+                var results = await Task.Run(() => DesktopChatAdapter.TestControls.Select(control =>
+                    (control.Label, Check: DesktopChatAdapter.InspectTestControl(control.Label))).ToArray());
                 diagnostics.Children.Clear();
                 foreach (var (label, check) in results)
                 {
@@ -157,20 +157,20 @@ public partial class MainWindow
             group.Children.Add(button);
         }
 
-        Add(actions, "\uE710", "New chat", DesktopChat.OpenNewChat);
-        Add(actions, "\uE712", "Chat menu", DesktopChat.OpenCurrentChatMenu);
+        Add(actions, "\uE710", "New chat", DesktopChatAdapter.OpenNewChat);
+        Add(actions, "\uE712", "Chat menu", DesktopChatAdapter.OpenCurrentChatMenu);
         foreach (var (command, glyph, archive) in new[] { ("Archive", "\uE7B8", true), ("Delete", "\uE74D", false) })
         {
             var label = $"{command} chat";
             var button = Action(label, async () => await RunChatTestAction(panel, results, async () =>
             {
-                var chat = await Task.Run(DesktopChat.ReadCurrentConversation);
+                var chat = await Task.Run(DesktopChatAdapter.ReadCurrentConversation);
                 if (chat is null || chat.IsNew || string.IsNullOrWhiteSpace(chat.Title))
                     return "Open a saved chat with a detectable title first.";
                 if (MessageBox.Show(this, $"{command} “{chat.Title}” in ChatGPT?", label,
                     MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
                     return $"{command} canceled.";
-                return await Task.Run(() => DesktopChat.RunCurrentChatCommand(chat, archive));
+                return await Task.Run(() => DesktopChatAdapter.RunCurrentChatCommand(chat, archive));
             }));
             button.Content = ChatTestCaption(glyph, label, 13);
             System.Windows.Automation.AutomationProperties.SetName(button, label);
@@ -178,15 +178,15 @@ public partial class MainWindow
             actions.Children.Add(button);
         }
 
-        Add(actions, "\uE73B", "Stop", () => DesktopChat.InvokeTestControl("Stop").Detail);
-        Add(draftActions, "\uE70F", "Post draft", () => DesktopChat.TestDraft(prompt, false).Detail);
-        Add(draftActions, "\uE74D", "Clear draft", () => DesktopChat.TestDraft(prompt, true).Detail);
-        Add(draftActions, "\uE724", "Send test", () => DesktopChat.SendTestDraft(prompt).Detail);
+        Add(actions, "\uE73B", "Stop", () => DesktopChatAdapter.InvokeTestControl("Stop").Detail);
+        Add(draftActions, "\uE70F", "Post draft", () => DesktopChatAdapter.EditDraft(prompt, false).Detail);
+        Add(draftActions, "\uE74D", "Clear draft", () => DesktopChatAdapter.EditDraft(prompt, true).Detail);
+        Add(draftActions, "\uE724", "Send test", () => DesktopChatAdapter.SendDraft(prompt).Detail);
         var composerReadback = Input("", "Composer readback");
         composerReadback.IsReadOnly = true;
         var readComposer = Action("Read composer", async () => await RunChatTestAction(panel, results, async () =>
         {
-            var read = await Task.Run(DesktopChat.ReadCurrentComposer);
+            var read = await Task.Run(DesktopChatAdapter.ReadCurrentComposer);
             composerReadback.Text = read.Supported ? read.Detail : "";
             return !read.Supported ? read.Detail : read.Detail.Length == 0 ? "Composer is empty." : "Composer text read.";
         }));
@@ -201,7 +201,7 @@ public partial class MainWindow
             openingChat = true;
             try
             {
-                var conversation = await Task.Run(DesktopChat.ReadCurrentConversation);
+                var conversation = await Task.Run(DesktopChatAdapter.ReadCurrentConversation);
                 var text = response ? conversation?.LastResponse : conversation?.LastMessage;
                 var name = response ? "response" : "submitted message";
                 if (string.IsNullOrWhiteSpace(text)) results.Text = $"No {name} could be read from this chat.";
@@ -273,8 +273,8 @@ public partial class MainWindow
             new("Search and reopen the exact chat", () => run.Search()),
             new("Confirm title and both messages after reopening", () => run.CheckReopened()),
             new("Delete or archive the test chat in ChatGPT", null),
-        } : DesktopChat.TestControls.Select(item =>
-            new ChatTestStep(item.Label, () => DesktopChat.InspectTestControl(item.Label))).ToArray();
+        } : DesktopChatAdapter.TestControls.Select(item =>
+            new ChatTestStep(item.Label, () => DesktopChatAdapter.InspectTestControl(item.Label))).ToArray();
 
         var outcomes = new (string Label, string? Detail)[steps.Length];
         var next = new Button { MinHeight = 29, Background = ColorBrush("#193754") };
@@ -474,7 +474,7 @@ public partial class MainWindow
                 6 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
-            var observed = await DesktopChatAutoRun.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),
+            var observed = await DesktopChatService.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),
                 detail => autoStatus.Text = $"Waiting on step {stepIndex + 1} · {detail}", cancellationToken);
             if (observed is not { } result) return false;
             RecordAttempt($"{stepIndex + 1}. {step.Label} · {result.Result} ({started.ElapsedMilliseconds} ms)");
@@ -539,7 +539,7 @@ public partial class MainWindow
             {
                 await RunChatTestAction(buttons, status, async () =>
                 {
-                    await DesktopChatAutoRun.Advance(
+                    await DesktopChatService.Advance(
                         () => index < steps.Length,
                         token =>
                         {
@@ -628,7 +628,7 @@ public partial class MainWindow
             buttons.Children.Add(Action("Check current empty chat", async () =>
                 await RunChatTestAction(buttons, status, () =>
                 {
-                    var check = DesktopChat.CheckNewView();
+                    var check = DesktopChatService.CheckNewView();
                     return (check.Ready ? "Ready. " : "Paused. ") + check.Result;
                 })));
         }

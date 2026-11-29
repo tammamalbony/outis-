@@ -17,19 +17,19 @@ internal static class Program
             return 0;
         }
 
-        Require(DesktopChat.NewChatEvidence(null, false, false, false, true) is not null,
+        Require(DesktopChatAdapter.NewChatEvidence(null, false, false, false, true) is not null,
             "A fresh composer must be detected without a welcome phrase or chat toolbar.");
-        Require(DesktopChat.NewChatEvidence(null, false, true, false, true) is null,
+        Require(DesktopChatAdapter.NewChatEvidence(null, false, true, false, true) is null,
             "A conversation with a message marker cannot be treated as new.");
-        Require(DesktopChat.NewChatEvidence("Existing chat", true, false, false, true) is null,
+        Require(DesktopChatAdapter.NewChatEvidence("Existing chat", true, false, false, true) is null,
             "An existing title must block new-chat detection even when no messages are exposed.");
-        Require(DesktopChat.NewChatEvidence(null, false, false, false, false) is null,
+        Require(DesktopChatAdapter.NewChatEvidence(null, false, false, false, false) is null,
             "Missing UI evidence cannot be treated as a fresh composer.");
-        Require(DesktopChat.NewChatEvidence(null, true, false, false, true) is not null,
+        Require(DesktopChatAdapter.NewChatEvidence(null, true, false, false, true) is not null,
             "An empty toolbar without saved-chat actions must not block a new chat.");
-        Require(DesktopChat.NewChatEvidence("New task", true, false, false, true) is not null,
+        Require(DesktopChatAdapter.NewChatEvidence("New task", true, false, false, true) is not null,
             "The Codex new-task heading must be accepted.");
-        Require(DesktopChat.NewChatEvidence("New task", true, false, false, true, true) is null,
+        Require(DesktopChatAdapter.NewChatEvidence("New task", true, false, false, true, true) is null,
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
         CheckA0PlanValidation();
@@ -37,40 +37,40 @@ internal static class Program
         CheckA0RoundReviewPackets();
         CheckA0RepositoryCloseoutPacket();
         CheckDesktopArchiveGuards();
-        var blank = new DesktopChat.ConversationSnapshot(null, true, null, null, false, "Blank toolbar");
-        var detailed = DesktopChatLifecycle.CheckNewChat(blank, (true, "Empty: no draft text."));
+        var blank = new DesktopChatAdapter.ConversationSnapshot(null, true, null, null, false, "Blank toolbar");
+        var detailed = DesktopChatService.CheckBlankComposer(blank, (true, "Empty: no draft text."));
         Require(detailed.Ready && detailed.Result.Contains("Blank toolbar", StringComparison.Ordinal),
             "The shared Detailed test check should report why it accepted the blank view.");
-        Require(!DesktopChatLifecycle.CheckNewChat(blank, (false, "Draft text present")).Ready,
+        Require(!DesktopChatService.CheckBlankComposer(blank, (false, "Draft text present")).Ready,
             "The shared check must reject a nonempty composer.");
-        var hiddenSwitcher = new DesktopChat.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
-        Require(DesktopChat.EvaluateNewView(hiddenSwitcher, detailed).Ready,
+        var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        Require(DesktopChatService.EvaluateNewView(hiddenSwitcher, detailed).Ready,
             "An explicitly selected Chat mode should identify ChatGPT when its workspace switcher is hidden.");
-        Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,
+        Require(!DesktopChatService.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,
             "An unidentified workspace and mode must block workflow initialization.");
-        Require(DesktopChat.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed,
+        Require(DesktopChatService.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed,
             requireKnownWorkspace: false).Ready, "Detailed Test should accept a verified blank composer without the workspace and mode labels.");
-        Require(DesktopChat.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed,
+        Require(DesktopChatService.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed,
             requireKnownWorkspace: false).Ready, "Detailed Test should accept a verified blank composer in Codex.");
-        Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed).Ready,
+        Require(!DesktopChatService.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed).Ready,
             "A known Codex workspace must block workflow initialization.");
-        Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, detailed).Ready,
+        Require(!DesktopChatService.EvaluateNewView(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, detailed).Ready,
             "A visible Stop control must block workflow initialization.");
         Console.WriteLine("PASS Shared Detailed test blank composer and production workspace/idle checks.");
-        Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
+        Require(DesktopChatAdapter.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
-        Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
+        Require(!DesktopChatAdapter.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
             "Draft text that differs from the composer hint must remain visible.");
         Console.WriteLine("PASS New chat detection: recognizes a blank view without requiring a welcome phrase.");
-        Require(DesktopChat.DraftMatches("AgentSync\r\ncomposer test\u200B", "AgentSync composer test"),
+        Require(DesktopChatAdapter.DraftMatches("AgentSync\r\ncomposer test\u200B", "AgentSync composer test"),
             "A wrapped draft with editor padding should pass readback verification.");
-        Require(!DesktopChat.DraftMatches("Other text AgentSync composer test", "AgentSync composer test"),
+        Require(!DesktopChatAdapter.DraftMatches("Other text AgentSync composer test", "AgentSync composer test"),
             "A matching suffix must not be accepted as the complete test draft.");
-        Require(DesktopChat.IsTurnTimestamp("Saturday, November 28, 2026 at 5:38:36 PM EST"),
+        Require(DesktopChatAdapter.IsTurnTimestamp("Saturday, November 28, 2026 at 5:38:36 PM EST"),
             "The Windows timestamp description must be recognized.");
-        Require(!DesktopChat.IsTurnTimestamp("Send the four tasks"),
+        Require(!DesktopChatAdapter.IsTurnTimestamp("Send the four tasks"),
             "Normal message text must not be interpreted as a timestamp.");
-        var turns = DesktopChat.ParseTurns([
+        var turns = DesktopChatAdapter.ParseTurns([
             ("user", ""), ("text", "Old message"), ("end", ""),
             ("assistant", ""), ("text", "Old response"), ("end", ""),
             ("user", ""), ("text", "Test prompt"), ("end", ""), ("text", "5:37 PM"),
@@ -78,36 +78,36 @@ internal static class Program
         ]);
         Require(turns is { Message: "Test prompt", Response: "AGENTSYNC-TEST", HasTurnMarkers: true },
             "Conversation UI labels after a turn must not become part of the message.");
-        var pending = DesktopChat.ParseTurns([("user", ""), ("text", "Test prompt"), ("end", ""), ("assistant", "")]);
+        var pending = DesktopChatAdapter.ParseTurns([("user", ""), ("text", "Test prompt"), ("end", ""), ("assistant", "")]);
         Require(pending.Response is null, "A pending response cannot match the test reply.");
         Console.WriteLine("PASS Transcript parsing: respects message boundaries and excludes surrounding controls.");
         const string expectedTitle = "AgentSync test 123";
-        Require(DesktopChat.HasExactSearchTitle("Preview and shortcut", expectedTitle, expectedTitle),
+        Require(DesktopChatAdapter.HasExactSearchTitle("Preview and shortcut", expectedTitle, expectedTitle),
             "A nested exact title should match even when Windows adds a preview to the row.");
-        Require(!DesktopChat.HasExactSearchTitle(expectedTitle + "4", expectedTitle + "4", expectedTitle),
+        Require(!DesktopChatAdapter.HasExactSearchTitle(expectedTitle + "4", expectedTitle + "4", expectedTitle),
             "A title prefix must never match a different chat.");
         const string observedRow = "AgentSync test 123 Alt+1 …xactly: AgentSync test 123. Reply with only this code.";
-        Require(DesktopChat.HasExactSearchTitle(observedRow, null, expectedTitle, inChatsGroup: true),
+        Require(DesktopChatAdapter.HasExactSearchTitle(observedRow, null, expectedTitle, inChatsGroup: true),
             "Match the observed Windows combined title, shortcut, and excerpt label.");
-        Require(!DesktopChat.HasExactSearchTitle(observedRow, null, expectedTitle),
+        Require(!DesktopChatAdapter.HasExactSearchTitle(observedRow, null, expectedTitle),
             "Only apply the combined label format inside Chats.");
-        Require(!DesktopChat.HasExactSearchTitle("Other title Alt+1 AgentSync test 123", null, expectedTitle, inChatsGroup: true),
+        Require(!DesktopChatAdapter.HasExactSearchTitle("Other title Alt+1 AgentSync test 123", null, expectedTitle, inChatsGroup: true),
             "An exact title inside the message preview cannot match another chat.");
-        Require(!DesktopChat.HasExactSearchTitle("AgentSync test 1234 Alt+1 Other preview", null, expectedTitle, inChatsGroup: true),
+        Require(!DesktopChatAdapter.HasExactSearchTitle("AgentSync test 1234 Alt+1 Other preview", null, expectedTitle, inChatsGroup: true),
             "The combined label cannot match a title prefix.");
-        Require(DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(110, 80, 400, 55)),
+        Require(DesktopChatAdapter.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(110, 80, 400, 55)),
             "An option below the search field should be in the result area.");
-        Require(!DesktopChat.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(1, 80, 80, 55)),
+        Require(!DesktopChatAdapter.IsInsideSearchResults(new Rect(100, 30, 450, 40), new Rect(1, 80, 80, 55)),
             "A chat in the sidebar must not be treated as a search result.");
         Console.WriteLine("PASS Search result matching: nested exact titles, prefix rejection, and result area.");
         CheckAutoRun().GetAwaiter().GetResult();
 
         const string placeholder = "Work with Codex\r\n\u200B";
-        Require(DesktopChat.NormalizeComposerText(placeholder, out var recognized) == "" &&
+        Require(DesktopChatAdapter.NormalizeComposerText(placeholder, out var recognized) == "" &&
             recognized, "A confirmed composer placeholder must read as empty.");
-        Require(DesktopChat.NormalizeComposerText("Work with Codex tomorrow", out recognized) == "Work with Codex tomorrow" &&
+        Require(DesktopChatAdapter.NormalizeComposerText("Work with Codex tomorrow", out recognized) == "Work with Codex tomorrow" &&
             !recognized, "A draft that contains a placeholder phrase must be preserved.");
-        Require(DesktopChat.NormalizeComposerText(" \r\n\u200B", out _) == "",
+        Require(DesktopChatAdapter.NormalizeComposerText(" \r\n\u200B", out _) == "",
             "Invisible editor markers must read as empty.");
         Console.WriteLine("PASS Empty composer: recognized placeholder and invisible markers.");
         using var fixture = Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
@@ -126,44 +126,44 @@ internal static class Program
             if (handle == IntPtr.Zero) throw new InvalidOperationException("Fixture window not found.");
 
             var window = AutomationElement.FromHandle(handle);
-            var fields = DesktopChat.FindComposerControls(window);
+            var fields = DesktopChatAdapter.FindComposerControls(window);
             for (var attempt = 0; attempt < 15 && fields.Count == 0; attempt++)
             {
                 Thread.Sleep(100);
-                fields = DesktopChat.FindComposerControls(window);
+                fields = DesktopChatAdapter.FindComposerControls(window);
             }
             Require(fields.Count == 1, $"Expected one composer, found {fields.Count}.");
             var composer = fields.Single();
             const string draft = "AgentSync composer test";
-            Require(DesktopChat.ReadComposer(composer) == FixturePlaceholder, "Expected the exposed fixture placeholder.");
-            Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice alongside the ambiguous text.");
-            Require(DesktopChat.ReadComposerForCheck(composer, window, out var appendOnly) == FixturePlaceholder && !appendOnly,
+            Require(DesktopChatAdapter.ReadComposer(composer) == FixturePlaceholder, "Expected the exposed fixture placeholder.");
+            Require(DesktopChatAdapter.HasComposerVoice(composer, window), "Expected Voice alongside the ambiguous text.");
+            Require(DesktopChatAdapter.ReadComposerForCheck(composer, window, out var appendOnly) == FixturePlaceholder && !appendOnly,
                 "Voice must not override unfamiliar text actually present in the editable document.");
-            Require(DesktopChat.IsEmptyEditableComposer("\r\n\u200B") &&
-                !DesktopChat.IsEmptyEditableComposer(FixturePlaceholder),
+            Require(DesktopChatAdapter.IsEmptyEditableComposer("\r\n\u200B") &&
+                !DesktopChatAdapter.IsEmptyEditableComposer(FixturePlaceholder),
                 "An independent editable-text read must distinguish padding from real content.");
             ((ValuePattern)composer.GetCurrentPattern(ValuePattern.Pattern)).SetValue("");
-            Require(DesktopChat.ReadComposer(composer) == "", "Expected empty initial draft.");
-            Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice for an empty composer.");
+            Require(DesktopChatAdapter.ReadComposer(composer) == "", "Expected empty initial draft.");
+            Require(DesktopChatAdapter.HasComposerVoice(composer, window), "Expected Voice for an empty composer.");
 
-            Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Post");
-            Require(DesktopChat.ReadComposer(composer) == draft, "Readback differs from posted text.");
-            Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Retry Post without duplicating");
-            Require(DesktopChat.ReadComposer(composer) == draft, "Retry appended duplicate text.");
-            Require(!DesktopChat.HasComposerVoice(composer, window), "Voice must not count when Send is visible.");
-            Require(DesktopChat.ReadComposerForCheck(composer, window, out _) == draft,
+            Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, false), "Post");
+            Require(DesktopChatAdapter.ReadComposer(composer) == draft, "Readback differs from posted text.");
+            Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, false), "Retry Post without duplicating");
+            Require(DesktopChatAdapter.ReadComposer(composer) == draft, "Retry appended duplicate text.");
+            Require(!DesktopChatAdapter.HasComposerVoice(composer, window), "Voice must not count when Send is visible.");
+            Require(DesktopChatAdapter.ReadComposerForCheck(composer, window, out _) == draft,
                 "A visible Send button must keep the real draft readable.");
             Console.WriteLine("PASS Read composer: exact posted text returned.");
-            var other = DesktopChat.ChangeTestDraft(composer, window, "Other draft", true);
-            Require(!other.Supported && DesktopChat.ReadComposer(composer) == draft, "Clear changed a draft owned by another run.");
-            Check(DesktopChat.ChangeTestDraft(composer, window, draft, true), "Clear");
-            Check(DesktopChat.ChangeTestDraft(composer, window, draft, false), "Post again");
-            Check(DesktopChat.SubmitTestDraft(composer, window, draft), "Send");
+            var other = DesktopChatAdapter.ChangeDraft(composer, window, "Other draft", true);
+            Require(!other.Supported && DesktopChatAdapter.ReadComposer(composer) == draft, "Clear changed a draft owned by another run.");
+            Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, true), "Clear");
+            Check(DesktopChatAdapter.ChangeDraft(composer, window, draft, false), "Post again");
+            Check(DesktopChatAdapter.SubmitDraft(composer, window, draft), "Send");
 
             var submitted = window.FindFirst(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.AutomationIdProperty, "fixture-submitted"));
-            Require(DesktopChat.ReadComposer(submitted) == draft, "The fixture did not receive the exact draft.");
-            Require(DesktopChat.ReadComposer(composer) == "", "The composer was not cleared after send.");
+            Require(DesktopChatAdapter.ReadComposer(submitted) == draft, "The fixture did not receive the exact draft.");
+            Require(DesktopChatAdapter.ReadComposer(composer) == "", "The composer was not cleared after send.");
             Console.WriteLine("PASS Send verification: the fixture received the exact draft once.");
             return 0;
         }
@@ -180,14 +180,14 @@ internal static class Program
     private static async Task CheckAutoRun()
     {
         var step = 0;
-        await DesktopChatAutoRun.Advance(() => step < 3 && step != 1, _ =>
+        await DesktopChatService.Advance(() => step < 3 && step != 1, _ =>
         {
             step++;
             return Task.FromResult(true);
         }, CancellationToken.None);
         Require(step == 1, "Auto-run passed the manual checkpoint.");
         step++; // Simulate the operator confirming the manual step.
-        await DesktopChatAutoRun.Advance(() => step < 3, _ =>
+        await DesktopChatService.Advance(() => step < 3, _ =>
         {
             step++;
             return Task.FromResult(true);
@@ -195,18 +195,18 @@ internal static class Program
         Require(step == 3, "Auto-run did not resume after confirmation.");
 
         var attempts = 0;
-        var delayed = await DesktopChatAutoRun.Check(
+        var delayed = await DesktopChatService.Check(
             () => (++attempts >= 2, "Read-only check"), TimeSpan.FromSeconds(1),
             TimeSpan.FromMilliseconds(10), _ => { }, CancellationToken.None);
         Require(delayed is { Ready: true } && attempts == 2, "Auto-run did not retry a pending observation.");
 
         attempts = 0;
-        var action = await DesktopChatAutoRun.Check(
+        var action = await DesktopChatService.Check(
             () => { attempts++; return (false, "Send not verified"); }, TimeSpan.Zero,
             TimeSpan.Zero, _ => { }, CancellationToken.None);
         Require(action is { Ready: false } && attempts == 1, "An unverified action must not be retried automatically.");
         var failedSteps = 0;
-        await DesktopChatAutoRun.Advance(() => failedSteps < 3, _ =>
+        await DesktopChatService.Advance(() => failedSteps < 3, _ =>
         {
             failedSteps++;
             return Task.FromResult(false);
@@ -214,7 +214,7 @@ internal static class Program
         Require(failedSteps == 1, "Auto-run continued after a failed step.");
 
         using var stop = new CancellationTokenSource();
-        var interrupted = await DesktopChatAutoRun.Check(() => (false, "Waiting for reply"),
+        var interrupted = await DesktopChatService.Check(() => (false, "Waiting for reply"),
             TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(50), _ => stop.Cancel(), stop.Token);
         Require(interrupted is { Ready: false, Result: "Waiting for reply" },
             "Stopping during a wait lost the last observation.");
@@ -385,7 +385,7 @@ internal static class Program
 
     private static void CheckDesktopArchiveGuards()
     {
-        var chat = new DesktopChat.ConversationSnapshot("exact-title", false, "exact prompt", "exact reply", true, "");
+        var chat = new DesktopChatAdapter.ConversationSnapshot("exact-title", false, "exact prompt", "exact reply", true, "");
         Require(ProductionConversation.MatchesArchiveTarget(chat, "exact-title", "exact prompt", "exact reply"),
             "The archive target must match the complete latest durable turn.");
         Require(!ProductionConversation.MatchesArchiveTarget(chat with { LastResponse = "other reply" },

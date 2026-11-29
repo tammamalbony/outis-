@@ -11,7 +11,7 @@ public partial class MainWindow
     private enum SignalTone { Neutral, Positive, Warning, Error }
 
     private readonly Dictionary<string, (TextBlock Icon, TextBlock Value)> indicators = [];
-    private Action<DesktopChat.DesktopSignals>? updateTestStatus;
+    private Action<DesktopChatAdapter.DesktopSignals>? updateTestStatus;
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool refreshingControls;
     private bool refreshingConnections;
@@ -62,14 +62,14 @@ public partial class MainWindow
         openChatGptButton.IsEnabled = false;
         try
         {
-            if (!await Task.Run(DesktopChat.LaunchIfClosed))
+            if (!await Task.Run(DesktopChatAdapter.LaunchIfClosed))
                 return;
 
             Feedback.Text = "Opening ChatGPT Desktop…";
             for (var attempt = 0; attempt < 20 && !statusClosed; attempt++)
             {
                 await Task.Delay(500);
-                if (!await Task.Run(DesktopChat.HasWindow)) continue;
+                if (!await Task.Run(DesktopChatAdapter.HasWindow)) continue;
                 Feedback.Text = "ChatGPT Desktop is open.";
                 break;
             }
@@ -151,7 +151,7 @@ public partial class MainWindow
         refreshingControls = true;
         try
         {
-            var snapshot = await Task.Run(DesktopChat.Observe);
+            var snapshot = await Task.Run(DesktopChatAdapter.Observe);
             if (statusClosed) return;
             openChatGptButton.Visibility = (snapshot.Window == "Not found" || snapshot.Window.StartsWith("Codex detected", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
             var found = snapshot.Window == "Detected";

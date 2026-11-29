@@ -204,10 +204,10 @@ internal sealed class ProductionConversationRunner
             throw new IOException("No fresh one-use archive authorization. Reconcile the operation with the provider.");
 
         var request = await Task.Run(
-            () => DesktopChat.RunCurrentChatCommand(target, archive: true, guardedArchive: true), cancellationToken);
+            () => DesktopChatAdapter.RunCurrentChatCommand(target, archive: true, guardedArchive: true), cancellationToken);
         var archived = request.StartsWith("Archive requested", StringComparison.Ordinal) &&
-            await DesktopChatAutoRun.Check(
-                () => (DesktopChat.CheckArchiveNotice(title), "Waiting for ChatGPT to confirm the archive."),
+            await DesktopChatService.Check(
+                () => (DesktopChatAdapter.CheckArchiveNotice(title), "Waiting for ChatGPT to confirm the archive."),
                 TimeSpan.FromSeconds(4), TimeSpan.FromMilliseconds(200), null, cancellationToken) is { Ready: true };
         cancellationToken.ThrowIfCancellationRequested();
         var outcome = archived ? "ARCHIVED" : "UNCERTAIN";
@@ -1073,11 +1073,11 @@ internal sealed class ProductionConversationRunner
         {
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
             await report("Opening a fresh ChatGPT conversation for the server-owned identity.");
-            var result = await Task.Run(DesktopChat.OpenNewChat, cancellationToken);
+            var result = await Task.Run(DesktopChatAdapter.OpenNewChat, cancellationToken);
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
             await report("Detecting an empty new composer using the Detailed test checks.");
-            var check = await DesktopChatAutoRun.Check(() => DesktopChat.CheckNewView(),
+            var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(),
                 TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (check is not { Ready: true })
@@ -1113,7 +1113,7 @@ internal sealed class ProductionConversationRunner
             var decision = Decide(checkpoint, target);
             if (decision == ProductionRunnerDecision.PrepareDraft)
             {
-                var entered = await Task.Run(() => DesktopChat.TestDraft(body, clear: false), cancellationToken);
+                var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
                 if (!entered.Supported || !await Task.Run(() => ReadExactDraft(body), cancellationToken))
                     throw new IOException("Prompt draft did not pass exact readback. Review the ChatGPT composer; it was not sent.");
             }
@@ -1122,14 +1122,14 @@ internal sealed class ProductionConversationRunner
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-            var sent = await Task.Run(() => DesktopChat.SendTestDraft(body), cancellationToken);
+            var sent = await Task.Run(() => DesktopChatAdapter.SendDraft(body), cancellationToken);
             if (!sent.Supported)
             {
                 await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
                     CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
                 throw new IOException("Send outcome is uncertain. Do not retry; inspect the exact prompt and reconcile.");
             }
-            var submission = await DesktopChatAutoRun.Check(
+            var submission = await DesktopChatService.Check(
                 () => (ReadSubmission(body), "Waiting for ChatGPT to show the exact submitted turn and an empty composer."),
                 TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
@@ -1216,7 +1216,7 @@ internal sealed class ProductionConversationRunner
 
     private async Task<ProductionChatObservation> ObserveExactAsync(DesktopPromptCheckpoint checkpoint, bool initial)
     {
-        var exact = await Task.Run(DesktopChat.ReadCurrentConversation, cancellationToken);
+        var exact = await Task.Run(DesktopChatAdapter.ReadCurrentConversation, cancellationToken);
         if (exact?.Title != checkpoint.Command.ExactTitle)
         {
             await report($"Pause: rename the active ChatGPT conversation to exactly: {checkpoint.Command.ExactTitle}");
@@ -1224,7 +1224,7 @@ internal sealed class ProductionConversationRunner
         }
         if (!initial)
         {
-            var opened = await Task.Run(() => DesktopChat.Search(checkpoint.Command.ExactTitle, verifyAbsence: false, requireUnique: true), cancellationToken);
+            var opened = await Task.Run(() => DesktopChatAdapter.Search(checkpoint.Command.ExactTitle, verifyAbsence: false, requireUnique: true), cancellationToken);
             if (!opened.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
                 throw new IOException("Exact unique-title search failed; conversation identity is ambiguous.");
         }
@@ -1233,27 +1233,27 @@ internal sealed class ProductionConversationRunner
 
     private static ProductionChatObservation ObserveOwned(OwnedDesktopConversation owned, DesktopPromptCheckpoint checkpoint)
     {
-        var snapshot = DesktopChat.Observe();
+        var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
-        var composer = DesktopChat.ReadCurrentComposer();
+        var composer = DesktopChatAdapter.ReadCurrentComposer();
         var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
         var idle = stop == "Not detected";
-        return new(DesktopChat.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
+        return new(DesktopChatService.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
             stop == "Visible", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }
 
     private static bool ReadExactDraft(string expected)
     {
-        var read = DesktopChat.ReadCurrentComposer();
+        var read = DesktopChatAdapter.ReadCurrentComposer();
         return read.Supported && DesktopPromptRecovery.Same(read.Detail, expected);
     }
 
     private static bool ReadSubmission(string expected)
     {
-        var chat = DesktopChat.ReadCurrentConversation();
-        var composer = DesktopChat.ReadCurrentComposer();
+        var chat = DesktopChatAdapter.ReadCurrentConversation();
+        var composer = DesktopChatAdapter.ReadCurrentComposer();
         return chat is not null && DesktopPromptRecovery.Same(chat.LastMessage, expected) && composer.Supported && composer.Detail == "";
     }
 

@@ -4,42 +4,42 @@ namespace AgentSync.Desktop;
 // alone does not authorize mutation, and the search result is not a fabricated provider URL.
 internal static class ProductionConversation
 {
-    internal static bool MatchesArchiveTarget(DesktopChat.ConversationSnapshot? chat, string title,
+    internal static bool MatchesArchiveTarget(DesktopChatAdapter.ConversationSnapshot? chat, string title,
         string prompt, string response) =>
         chat is { IsNew: false, HasTurnMarkers: true } && chat.Title == title &&
         !string.IsNullOrWhiteSpace(prompt) && !string.IsNullOrWhiteSpace(response) &&
         DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, response);
 
-    internal static DesktopChat.ConversationSnapshot? ObserveArchiveTarget(string title, string prompt, string response)
+    internal static DesktopChatAdapter.ConversationSnapshot? ObserveArchiveTarget(string title, string prompt, string response)
     {
-        var original = DesktopChat.Observe();
-        var composer = DesktopChat.ReadCurrentComposer();
+        var original = DesktopChatAdapter.Observe();
+        var composer = DesktopChatAdapter.ReadCurrentComposer();
         if (!composer.Supported || composer.Detail != "" || original.Workspace != "ChatGPT" ||
             original.Controls.GetValueOrDefault("Stop") != "Not detected")
             return null;
-        var opened = DesktopChat.Search(title, verifyAbsence: false, requireUnique: true);
+        var opened = DesktopChatAdapter.Search(title, verifyAbsence: false, requireUnique: true);
         if (!opened.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
             return null;
-        var active = DesktopChat.Observe();
+        var active = DesktopChatAdapter.Observe();
         return MatchesArchiveTarget(active.Conversation, title, prompt, response) &&
-            DesktopChat.CanArchiveObservedChat(active.Conversation!) ? active.Conversation : null;
+            DesktopChatAdapter.CanArchiveObservedChat(active.Conversation!) ? active.Conversation : null;
     }
 
     internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
     {
         // Navigating away from a draft could lose it. Require a readable, empty composer
         // before automatic search; any existing draft needs deliberate operator reconciliation.
-        var initialComposer = DesktopChat.ReadCurrentComposer();
+        var initialComposer = DesktopChatAdapter.ReadCurrentComposer();
         if (!initialComposer.Supported || initialComposer.Detail != "")
             return new(false, false, false, false, false, null, null, null);
-        var search = DesktopChat.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
+        var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
         if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
             return new(false, false, false, false, false, null, null, null);
-        var snapshot = DesktopChat.Observe();
+        var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
-        var composer = DesktopChat.ReadCurrentComposer();
-        var recheck = DesktopChat.ReadCurrentConversation();
-        if (chat != recheck || !DesktopChat.IsChatWorkspace(snapshot) || chat is null ||
+        var composer = DesktopChatAdapter.ReadCurrentComposer();
+        var recheck = DesktopChatAdapter.ReadCurrentConversation();
+        if (chat != recheck || !DesktopChatService.IsChatWorkspace(snapshot) || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
@@ -55,10 +55,10 @@ internal static class ProductionConversation
 
     internal static ProductionChatObservation ObserveNewDraft()
     {
-        var snapshot = DesktopChat.Observe();
+        var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
-        var composer = DesktopChat.ReadCurrentComposer();
-        var newView = DesktopChat.IsChatWorkspace(snapshot) && DesktopChatLifecycle.IsFreshConversation(chat);
+        var composer = DesktopChatAdapter.ReadCurrentComposer();
+        var newView = DesktopChatService.IsChatWorkspace(snapshot) && DesktopChatService.IsFreshConversation(chat);
         var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
         return new(newView && composer.Supported, false, newView, false, idle, composer.Supported ? composer.Detail : null,
                    chat?.LastMessage, chat?.LastResponse);

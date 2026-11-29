@@ -43,25 +43,12 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) Create()
     {
-        var result = DesktopChat.OpenNewChat();
+        var result = DesktopChatAdapter.OpenNewChat();
         return (result.StartsWith("New Chat requested", StringComparison.Ordinal), result);
     }
 
     internal (bool Ready, string Result) CheckNewChat() =>
-        DesktopChat.CheckNewView(requireKnownWorkspace: false);
-
-    internal static bool IsFreshConversation(DesktopChat.ConversationSnapshot? chat) =>
-        chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null };
-
-    internal static (bool Ready, string Result) CheckNewChat(
-        DesktopChat.ConversationSnapshot? snapshot, (bool Supported, string Detail) composer)
-    {
-        if (snapshot is null) return (false, "ChatGPT Desktop could not be read.");
-        var messages = $"Last message: {(snapshot.LastMessage is null ? "none" : "present")}; " +
-            $"last response: {(snapshot.LastResponse is null ? "none" : "present")}.";
-        var details = $"View: {snapshot.NewChatEvidence}. {messages} Composer: {composer.Detail}";
-        return (IsFreshConversation(snapshot) && composer.Supported, details);
-    }
+        DesktopChatService.CheckNewView(requireKnownWorkspace: false);
 
     internal (bool Ready, string Result) Post()
     {
@@ -70,16 +57,16 @@ internal sealed class DesktopChatLifecycle
         if (CheckDraft().Ready)
             return (true, "This run's draft is already present and verified. No text was entered again.");
         var fresh = CheckNewChat();
-        return fresh.Ready ? DesktopChat.TestDraft(Prompt, false) : fresh;
+        return fresh.Ready ? DesktopChatAdapter.EditDraft(Prompt, false) : fresh;
     }
 
     internal (bool Ready, string Result) CheckDraft()
     {
-        var draft = DesktopChat.ReadCurrentComposer();
-        return draft.Supported && DesktopChat.DraftMatches(draft.Detail, Prompt)
+        var draft = DesktopChatAdapter.ReadCurrentComposer();
+        return draft.Supported && DesktopChatAdapter.DraftMatches(draft.Detail, Prompt)
             ? (true, "Composer readback matched the complete test prompt, allowing editor padding and line wrapping.")
             : (false, "The composer did not return the test prompt. " +
-                DesktopChat.DraftReadbackDetails(draft.Supported ? draft.Detail : null, Prompt));
+                DesktopChatAdapter.DraftReadbackDetails(draft.Supported ? draft.Detail : null, Prompt));
     }
 
     internal (bool Ready, string Result) Send()
@@ -90,7 +77,7 @@ internal sealed class DesktopChatLifecycle
         var draft = CheckDraft();
         if (!draft.Ready) return draft;
         sendAttempted = true;
-        var result = DesktopChat.SendTestDraft(Prompt);
+        var result = DesktopChatAdapter.SendDraft(Prompt);
         if (!result.Supported && (result.Detail == "No unique enabled Send button was found near the composer." ||
             result.Detail == "The enabled Send button could not be activated."))
             sendAttempted = false;
@@ -99,27 +86,27 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) CheckMessage()
     {
-        var conversation = DesktopChat.ReadCurrentConversation();
+        var conversation = DesktopChatAdapter.ReadCurrentConversation();
         return MatchesMessage(conversation)
             ? (true, "Last submitted message matched the unique test prompt.")
             : (false, "Last submitted message could not be matched. " +
-                DesktopChat.DraftReadbackDetails(conversation?.LastMessage, Prompt));
+                DesktopChatAdapter.DraftReadbackDetails(conversation?.LastMessage, Prompt));
     }
 
     internal (bool Ready, string Result) CheckReply()
     {
-        var snapshot = DesktopChat.Observe();
+        var snapshot = DesktopChatAdapter.Observe();
         if (snapshot.Window != "Detected" || snapshot.Controls.GetValueOrDefault("Stop") != "Not detected")
             return (false, "Wait for ChatGPT to finish responding and check again.");
         return MatchesMessage(snapshot.Conversation) && MatchesReply(snapshot.Conversation)
             ? (true, "Stop is absent and the latest response matches the exact reply code.")
             : (false, "Expected the latest response to contain only the test reply code. " +
-                DesktopChat.DraftReadbackDetails(snapshot.Conversation?.LastResponse, Reply));
+                DesktopChatAdapter.DraftReadbackDetails(snapshot.Conversation?.LastResponse, Reply));
     }
 
     internal (bool Ready, string Result) CheckTitle()
     {
-        var snapshot = DesktopChat.ReadCurrentConversation();
+        var snapshot = DesktopChatAdapter.ReadCurrentConversation();
         if (!MatchesMessage(snapshot) || !MatchesReply(snapshot))
             return (false, "The open chat could not be tied to this test run. Check the prompt and reply.");
         return snapshot?.Title == Title
@@ -130,7 +117,7 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) Search()
     {
         searchConfirmed = false;
-        var result = DesktopChat.Search(Title);
+        var result = DesktopChatAdapter.Search(Title);
         searchConfirmed = result.StartsWith("Opened ", StringComparison.Ordinal);
         return (searchConfirmed, result);
     }
@@ -141,10 +128,10 @@ internal sealed class DesktopChatLifecycle
     internal string CleanUpTestChat(bool autoConfirm = false)
     {
         if (requestedCleanup is not null) return requestedCleanup;
-        var chat = DesktopChat.ReadCurrentConversation();
+        var chat = DesktopChatAdapter.ReadCurrentConversation();
         if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
             return "Reopen the verified test chat from Step 9 before cleanup.";
-        var result = DesktopChat.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true, confirmTestDeletion: autoConfirm);
+        var result = DesktopChatAdapter.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true, confirmTestDeletion: autoConfirm);
         if (result.Contains(" requested for “", StringComparison.Ordinal)) requestedCleanup = result;
         return result;
     }
@@ -155,7 +142,7 @@ internal sealed class DesktopChatLifecycle
         if (requestedCleanup is null) return (false, result);
         for (var attempt = 0; attempt < 12; attempt++)
         {
-            if (ArchiveWasRequested && DesktopChat.CheckArchiveNotice(Title))
+            if (ArchiveWasRequested && DesktopChatAdapter.CheckArchiveNotice(Title))
                 return (true, "Archive confirmed by ChatGPT. Delete was unavailable.");
             if (!ArchiveWasRequested && CanConfirmDeletion().Ready)
             {
@@ -172,7 +159,7 @@ internal sealed class DesktopChatLifecycle
 
     internal (bool Ready, string Result) CanConfirmDeletion()
     {
-        var snapshot = DesktopChat.ReadCurrentConversation();
+        var snapshot = DesktopChatAdapter.ReadCurrentConversation();
         if (!searchConfirmed || snapshot is null)
             return (false, "First verify the reopened chat and keep ChatGPT Desktop available.");
         if (snapshot.Title == Title || MatchesMessage(snapshot) || MatchesReply(snapshot))
@@ -180,12 +167,9 @@ internal sealed class DesktopChatLifecycle
         return (true, "The verified test chat is no longer open.");
     }
 
-    internal static string Normalize(string text) =>
-        string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    private bool MatchesMessage(DesktopChatAdapter.ConversationSnapshot? snapshot) =>
+        snapshot?.LastMessage is { } message && DesktopChatAdapter.DraftMatches(message, Prompt);
 
-    private bool MatchesMessage(DesktopChat.ConversationSnapshot? snapshot) =>
-        snapshot?.LastMessage is { } message && DesktopChat.DraftMatches(message, Prompt);
-
-    private bool MatchesReply(DesktopChat.ConversationSnapshot? snapshot) =>
-        DesktopChat.DraftMatches(snapshot?.LastResponse, Reply);
+    private bool MatchesReply(DesktopChatAdapter.ConversationSnapshot? snapshot) =>
+        DesktopChatAdapter.DraftMatches(snapshot?.LastResponse, Reply);
 }
