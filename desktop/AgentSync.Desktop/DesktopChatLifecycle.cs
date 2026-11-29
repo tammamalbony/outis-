@@ -47,16 +47,20 @@ internal sealed class DesktopChatLifecycle
         return (result.StartsWith("New Chat requested", StringComparison.Ordinal), result);
     }
 
-    internal (bool Ready, string Result) CheckNewChat()
+    internal (bool Ready, string Result) CheckNewChat() =>
+        CheckNewChat(DesktopChat.ReadCurrentConversation(), DesktopChat.ReadComposerStatus());
+
+    internal static bool IsFreshConversation(DesktopChat.ConversationSnapshot? chat) =>
+        chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null };
+
+    internal static (bool Ready, string Result) CheckNewChat(
+        DesktopChat.ConversationSnapshot? snapshot, (bool Supported, string Detail) composer)
     {
-        var snapshot = DesktopChat.ReadCurrentConversation();
         if (snapshot is null) return (false, "ChatGPT Desktop could not be read.");
-        var composer = DesktopChat.ReadComposerStatus();
         var messages = $"Last message: {(snapshot.LastMessage is null ? "none" : "present")}; " +
             $"last response: {(snapshot.LastResponse is null ? "none" : "present")}.";
         var details = $"View: {snapshot.NewChatEvidence}. {messages} Composer: {composer.Detail}";
-        return (snapshot.IsNew && !snapshot.HasTurnMarkers &&
-            snapshot.LastMessage is null && snapshot.LastResponse is null && composer.Supported, details);
+        return (IsFreshConversation(snapshot) && composer.Supported, details);
     }
 
     internal (bool Ready, string Result) Post()

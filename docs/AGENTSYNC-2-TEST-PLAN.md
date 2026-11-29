@@ -208,3 +208,7 @@ On `c35c143`, a fresh real loopback HTTP server and disposable SQLite store used
 #### Live reclaim and blank-chat stop point
 
 The operator ran the existing workflow in the recovery build. The server recorded `UNUSED_INITIALIZATION_RECLAIMED` at version 2 and `PROMPT_PREPARED` at version 3. The planning lease advanced from epoch 1 to 2. The operator observed a newly opened chat, and Desktop reported: “A unique blank ChatGPT view was not verified after New Chat; reconcile manually.” The initialization prompt remains `PREPARED`; the server has no registered conversation, submission, or response. Live reclaim passed. The next R01 blocker is verifying the provider's blank view and safely reconciling the interrupted creation before another attempt.
+
+#### Detailed test blank-chat check
+
+The workflow runner and Desktop Test tab now share the detailed blank-chat and empty-composer check, including its placeholder handling and evidence. The workflow reports the view, composer, workspace, mode and Stop status when paused. With a hidden workspace switcher it still requires an explicitly selected ChatGPT mode and rejects a known Codex workspace. The Detailed test also exposes **Check current empty chat** for read-only diagnosis of the existing view. The Desktop fixture passed. Live confirmation and recovery of the already interrupted creation remain pending.

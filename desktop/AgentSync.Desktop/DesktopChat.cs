@@ -69,7 +69,7 @@ internal static partial class DesktopChat
                 controls["Voice"] = "Hidden while Send is visible";
             var workspace = FindWorkspaceSwitcher(window).Workspace;
             var conversation = ReadConversation(window);
-            return new("Detected", controls, workspace == "ChatGPT" ? DetectChatMode(window) : "Unknown",
+            return new("Detected", controls, workspace == "Codex" ? "Unknown" : DetectChatMode(window),
                 workspace, conversation);
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException or

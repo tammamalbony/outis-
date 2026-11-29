@@ -625,6 +625,12 @@ public partial class MainWindow
             buttons.Children.Add(openDeletionMenu);
             buttons.Children.Add(archive);
             buttons.Children.Add(auto);
+            buttons.Children.Add(Action("Check current empty chat", async () =>
+                await RunChatTestAction(buttons, status, () =>
+                {
+                    var check = ProductionConversation.CheckNewView();
+                    return (check.Ready ? "Ready. " : "Paused. ") + check.Detail;
+                })));
         }
         else buttons.Children.Add(skip);
         reset.Margin = new Thickness(8, 0, 0, 0);

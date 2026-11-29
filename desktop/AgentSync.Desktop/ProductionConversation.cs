@@ -39,7 +39,7 @@ internal static class ProductionConversation
         var chat = snapshot.Conversation;
         var composer = DesktopChat.ReadCurrentComposer();
         var recheck = DesktopChat.ReadCurrentConversation();
-        if (chat != recheck || snapshot.Window != "Detected" || snapshot.Workspace != "ChatGPT" || chat is null ||
+        if (chat != recheck || !IsChatWorkspace(snapshot) || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
@@ -53,29 +53,33 @@ internal static class ProductionConversation
         return new(verified, verified, false, generating, idle, composer.Detail, chat.LastMessage, chat.LastResponse);
     }
 
-    internal static ProductionChatObservation ObserveNewView()
+    internal static (bool Ready, string Detail) CheckNewView()
     {
         var snapshot = DesktopChat.Observe();
-        var chat = snapshot.Conversation;
-        var composer = DesktopChat.ReadCurrentComposer();
-        var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
-        var blank = snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" &&
-            chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null } &&
-            composer.Supported && composer.Detail == "";
-        // Blank does not mean owned. Only a continuously observed, authorized creation may use it.
-        return new(blank && idle, false, blank, false, idle, composer.Supported ? composer.Detail : null,
-            chat?.LastMessage, chat?.LastResponse);
+        var check = DesktopChatLifecycle.CheckNewChat(snapshot.Conversation, DesktopChat.ReadComposerStatus());
+        return EvaluateNewView(snapshot, check);
     }
 
-    internal static ProductionChatObservation ObserveNewDraft(string expectedDraft)
+    internal static (bool Ready, string Detail) EvaluateNewView(
+        DesktopChat.DesktopSignals snapshot, (bool Ready, string Result) detailedCheck)
+    {
+        var stop = snapshot.Controls.GetValueOrDefault("Stop") ?? "Unknown";
+        var ready = detailedCheck.Ready && IsChatWorkspace(snapshot) && stop == "Not detected";
+        return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.");
+    }
+
+    internal static bool IsChatWorkspace(DesktopChat.DesktopSignals snapshot) =>
+        snapshot.Window == "Detected" &&
+        (snapshot.Workspace == "ChatGPT" || snapshot.Workspace == "Unknown" && snapshot.Mode is ("Chat" or "Work"));
+
+    internal static ProductionChatObservation ObserveNewDraft()
     {
         var snapshot = DesktopChat.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChat.ReadCurrentComposer();
-        var newView = snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" &&
-            chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null };
+        var newView = IsChatWorkspace(snapshot) && DesktopChatLifecycle.IsFreshConversation(chat);
         var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
-        return new(newView && composer.Supported, false, newView, false, idle,
-            composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
+        return new(newView && composer.Supported, false, newView, false, idle, composer.Supported ? composer.Detail : null,
+                   chat?.LastMessage, chat?.LastResponse);
     }
 }

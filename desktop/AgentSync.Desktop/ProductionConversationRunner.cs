@@ -1080,14 +1080,15 @@ internal sealed class ProductionConversationRunner
             var result = await Task.Run(DesktopChat.OpenNewChat, cancellationToken);
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
-            var created = false;
-            for (var attempt = 0; attempt < 20; attempt++)
+            await report("Detecting an empty new composer using the Detailed test checks.");
+            var check = await Task.Run(ProductionConversation.CheckNewView, cancellationToken);
+            for (var attempt = 1; attempt < 20 && !check.Ready; attempt++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (ProductionConversation.ObserveNewView() is { Readable: true, NewEmptyChat: true, Idle: true }) { created = true; break; }
                 await Task.Delay(250, cancellationToken);
+                check = await Task.Run(ProductionConversation.CheckNewView, cancellationToken);
             }
-            if (!created) throw new IOException("A unique blank ChatGPT view was not verified after New Chat; reconcile manually.");
+            if (!check.Ready) throw new IOException("Could not verify the new ChatGPT composer. " + check.Detail);
+            await report("Empty new composer verified. Checking the initialization draft.");
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
         }
         else if (checkpoint.Phase == DesktopPromptPhase.Prepared)
@@ -1102,7 +1103,7 @@ internal sealed class ProductionConversationRunner
         {
             ProductionChatObservation target;
             if (createChat)
-                target = await Task.Run(() => ProductionConversation.ObserveNewDraft(body), cancellationToken);
+                target = await Task.Run(ProductionConversation.ObserveNewDraft, cancellationToken);
             else
             {
                 target = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
@@ -1240,7 +1241,7 @@ internal sealed class ProductionConversationRunner
         var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
         var idle = stop == "Not detected";
-        return new(snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" && chat is not null && composer.Supported,
+        return new(ProductionConversation.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
             stop == "Visible", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }

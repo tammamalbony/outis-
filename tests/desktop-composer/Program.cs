@@ -37,6 +37,22 @@ internal static class Program
         CheckA0RoundReviewPackets();
         CheckA0RepositoryCloseoutPacket();
         CheckDesktopArchiveGuards();
+        var blank = new DesktopChat.ConversationSnapshot(null, true, null, null, false, "Blank toolbar");
+        var detailed = DesktopChatLifecycle.CheckNewChat(blank, (true, "Empty: no draft text."));
+        Require(detailed.Ready && detailed.Result.Contains("Blank toolbar", StringComparison.Ordinal),
+            "The shared Detailed test check should report why it accepted the blank view.");
+        Require(!DesktopChatLifecycle.CheckNewChat(blank, (false, "Draft text present")).Ready,
+            "The shared check must reject a nonempty composer.");
+        var hiddenSwitcher = new DesktopChat.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        Require(ProductionConversation.EvaluateNewView(hiddenSwitcher, detailed).Ready,
+            "An explicitly selected Chat mode should identify ChatGPT when its workspace switcher is hidden.");
+        Require(!ProductionConversation.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,
+            "An unidentified workspace and mode must block workflow initialization.");
+        Require(!ProductionConversation.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed).Ready,
+            "A known Codex workspace must block workflow initialization.");
+        Require(!ProductionConversation.EvaluateNewView(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, detailed).Ready,
+            "A visible Stop control must block workflow initialization.");
+        Console.WriteLine("PASS Shared Detailed test blank composer and production workspace/idle checks.");
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
