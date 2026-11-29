@@ -976,6 +976,80 @@ def verify_task(path, workflow_id, message_id, expected_version):
         return snapshot(w)
 
 
+def compact_task_summary(db, w, task):
+    result = {**snapshot(w), "task": None, "round": None}
+    if not task:
+        return result
+    result["task"] = {"taskId": task["id"], "title": json.loads(task["body"])["title"], "state": task["state"]}
+    r = latest_round(db, task["id"])
+    if not r:
+        return result
+    a0 = db.execute("SELECT id FROM v2_executions WHERE round_id=? AND slot='A0'", (r["id"],)).fetchone()
+    outcomes = []
+    for slot in sorted(WORKER_SLOTS):
+        x = db.execute("SELECT * FROM v2_executions WHERE round_id=? AND slot=?", (r["id"], slot)).fetchone()
+        if not x:
+            outcomes.append({"agentSlot": slot, "outcome": "NOT_REQUIRED"})
+            continue
+        body = json.loads(x["result_body"]) if x["result_body"] else {}
+        row = {"agentSlot": slot, "agentId": x["agent_id"], "executionId": x["id"],
+               "outcome": body.get("outcome", "PENDING"), "resultMessageId": x["result_message_id"],
+               "finishMessageId": x["finish_message_id"], "dependencies": json.loads(x["assignment"]).get("dependencies", [])}
+        prompts = db.execute("""SELECT p.id,p.response_ref,p.stage FROM v2_prompts p JOIN v2_prompt_links l ON l.prompt_id=p.id
+                                WHERE l.execution_id=? AND p.response_ref IS NOT NULL ORDER BY p.rowid DESC LIMIT 5""",
+                             (x["id"],))
+        row["sourceResponses"] = [{"promptId": p["id"], "responseRef": p["response_ref"], "stage": p["stage"]} for p in prompts]
+        for name in ("completed", "remaining", "blockers"):
+            values = body.get(name, [])
+            row[name] = [v[:160] for v in values[:3]]
+            if len(values) > 3 or any(len(v) > 160 for v in values[:3]):
+                row["truncated"] = True
+        row["artifacts"] = [{"kind": v["kind"], "reference": v["reference"]} for v in body.get("artifacts", [])[:3]]
+        row["checks"] = [{"name": v["name"][:100], "result": v["result"], "evidenceRef": v["evidenceRef"]}
+                         for v in body.get("checks", [])[:3]]
+        if len(body.get("artifacts", [])) > 3 or len(body.get("checks", [])) > 3:
+            row["truncated"] = True
+        outcomes.append(row)
+    result["round"] = {"roundId": r["id"], "position": r["position"], "state": r["state"],
+                       "planMessageId": r["plan_message_id"], "supervisorExecutionId": a0["id"],
+                       "outcomes": outcomes, "nextAction": "REVIEW" if r["state"] == "REVIEW" else "WAIT_FOR_WORKERS"}
+    if len(encoded(result).encode("utf-8")) > 12 * 1024:
+        for row in outcomes:
+            for name in ("completed", "remaining", "blockers", "artifacts", "checks", "sourceResponses"):
+                row.pop(name, None)
+            row["truncated"] = True
+        result["truncated"] = True
+    return result
+
+
+def read_record(db, client, body):
+    fields(body, ("workflowId", "kind", "ref"), ("offset", "limit"))
+    w = member(db, client, body["workflowId"])
+    ref = string(body["ref"], "ref")
+    kind = body["kind"]
+    if kind == "MESSAGE":
+        row = db.execute("SELECT body,client_id FROM v2_messages WHERE id=? AND workflow_id=?", (ref, w["id"])).fetchone()
+    elif kind == "EVIDENCE":
+        row = db.execute("SELECT body,client_id FROM v2_records WHERE id=? AND workflow_id=? AND kind='EVIDENCE'",
+                         (ref, w["id"])).fetchone()
+    elif kind == "RESPONSE":
+        row = db.execute("SELECT body,client_id FROM v2_responses WHERE id=? AND workflow_id=?", (ref, w["id"])).fetchone()
+    elif kind == "PROMPT":
+        row = db.execute("""SELECT p.body,c.client_id FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+                            WHERE p.id=? AND p.workflow_id=?""", (ref, w["id"])).fetchone()
+    else:
+        raise Rejected("INVALID", "kind", "Unknown record kind")
+    need(row and (client["id"] == w["desktop"] or client["id"] == row["client_id"]),
+         "ref", "Record access denied", "FORBIDDEN", 403)
+    offset, count = body.get("offset", 0), body.get("limit", 4096)
+    need(type(offset) is int and 0 <= offset <= len(row["body"]) and type(count) is int and 1 <= count <= 4096,
+         "offset", "Invalid record page")
+    chunk = row["body"][offset:offset + count]
+    next_offset = offset + len(chunk)
+    return {"ref": ref, "kind": kind, "content": chunk, "fingerprint": digest(row["body"]),
+            "nextOffset": next_offset if next_offset < len(row["body"]) else None}
+
+
 def snapshot(w):
     return {"workflowId": w["id"], "state": w["state"], "version": w["version"],
             "cursor": w["cursor"], "repository": w["repository"], "baseBranch": w["base_branch"]}
@@ -1018,6 +1092,8 @@ def run(db, client, operation, body):
             # Current epoch replaces stale queued epoch for read-only reconciliation.
             conv = db.execute("SELECT epoch,expires FROM v2_conversations WHERE id=? AND client_id=?",
                               (payload.get("conversationId"), client["id"])).fetchone()
+            # A command's original epoch remains in its durable payload. A changed
+            # epoch is a recovery signal, not authorization to repeat the command.
             lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not history and eligible and not c["acked"] and lease_valid,
@@ -1034,20 +1110,44 @@ def run(db, client, operation, body):
         return {"acknowledged": True}
     if operation == "message":
         return apply_message(db, client, body)
+    if operation == "read_record":
+        return read_record(db, client, body)
     if operation in ("status", "active_task", "summary"):
         fields(body, ("workflowId",))
         w = member(db, client, body["workflowId"], desktop=operation != "status")
         if operation == "status":
             agents = db.execute("""SELECT a.id,a.slot,a.state,c.id AS conversation_id,c.epoch,c.expires
                 FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id WHERE a.workflow_id=?""", (w["id"],))
-            return {**snapshot(w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
+            result = {**snapshot(w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
                     "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
                     "leaseExpired": a["expires"] < time.time()} for a in agents],
                     "taskCount": db.execute("SELECT count(*) FROM v2_tasks WHERE workflow_id=?", (w["id"],)).fetchone()[0]}
+            task = active_task_row(db, w)
+            if task:
+                result["activeTaskId"] = task["id"]
+                round_row = latest_round(db, task["id"])
+                if round_row:
+                    result["roundId"] = round_row["id"]
+                    result["roundState"] = round_row["state"]
+                    result["executions"] = [{"executionId": x["id"], "agentId": x["agent_id"], "slot": x["slot"],
+                        "outcome": result_outcome(x), "finishMessageId": x["finish_message_id"]}
+                        for x in db.execute("SELECT * FROM v2_executions WHERE round_id=?", (round_row["id"],))]
+            if w["state"] == "WAITING_FOR_APPROVAL" and client["id"] == w["desktop"]:
+                if w["resume_state"] == "REPOSITORY_PREFLIGHT":
+                    pending = db.execute("SELECT message_id FROM v2_repository_ready WHERE workflow_id=?", (w["id"],)).fetchone()
+                    approval_kind = "PREFLIGHT"
+                else:
+                    pending = db.execute("SELECT message_id FROM v2_acceptance WHERE workflow_id=? AND verified=0", (w["id"],)).fetchone()
+                    approval_kind = "TASK"
+                if pending:
+                    result["pendingVerification"] = {"kind": approval_kind, "messageId": pending["message_id"]}
+            return result
         task = active_task_row(db, w)
         task_view = {"taskId": task["id"], "position": task["position"], "state": task["state"],
                      **json.loads(task["body"])} if task else None
         if operation == "summary":
+            if task:
+                return compact_task_summary(db, w, task)
             # References only, no unbounded raw prompt or response bodies.
             records = db.execute("""SELECT p.id AS prompt_id,p.stage,p.state,p.response_ref,a.slot
                 FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
@@ -1093,6 +1193,11 @@ def run(db, client, operation, body):
             w = update(db, w, client["id"], "PAUSED", "WORKFLOW_PAUSED", {}, w["state"])
         elif action == "RESUME" and w["state"] == "PAUSED":
             w = update(db, w, client["id"], w["resume_state"], "WORKFLOW_RESUMED", {})
+        elif action == "RECOVER" and w["state"] in ("PREPARING_TASK_LIST", "INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "EXECUTING_TASKS"):
+            w = update(db, w, client["id"], "RECOVERING", "WORKFLOW_RECOVERY_STARTED", {}, w["state"])
+        elif action == "RESUME" and w["state"] == "RECOVERING":
+            need(no_active_prompts(db, w["id"]), "workflowId", "Unresolved prompt requires reconciliation", "CONFLICT", 409)
+            w = update(db, w, client["id"], w["resume_state"], "WORKFLOW_RECOVERY_RESUMED", {})
         elif action == "STOP" and w["state"] not in ("COMPLETED", "FAILED", "CANCELLED"):
             w = update(db, w, client["id"], "CANCELLED", "WORKFLOW_CANCELLED", {})
         else:
