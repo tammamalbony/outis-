@@ -111,6 +111,6 @@ Initial event families (exact payload schemas are Phase 1.3):
 
 Every event includes a server event ID, event type/version, occurrence and persistence times, actor/client, ownership epoch when applicable, entity IDs, expected/new entity version, idempotency key when applicable, and references to durable evidence. Sensitive credentials and secrets are never event payloads.
 
-## 6. Open point for Phase 1.3
+## 6. Schema handoff to Phase 1.4
 
-The event names and lifecycle labels above are the proposed vocabulary. Phase 1.3 will define the versioned JSON schemas, required fields, enums, bounds, compatibility adapters, and rejection behavior. Phase 1.5 will map this contract onto SQLite/Dexie entities and migrations.
+The event names and lifecycle labels above are the proposed vocabulary. Phase 1.3 now defines the versioned envelope and payload schemas, required fields, enums, bounds, compatibility adapters, and rejection behavior in [the protocol schema document](AGENTSYNC-2-PROTOCOL-SCHEMAS.md) and [machine-readable JSON Schema](../schemas/agentsync-v2-message.schema.json). Phase 1.5 will map this contract onto SQLite/Dexie entities and migrations.

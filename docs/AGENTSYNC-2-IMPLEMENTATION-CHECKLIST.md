@@ -26,7 +26,7 @@
 
 - [x] 1.1 Define component boundaries: MCP server owns workflow state; Desktop owns planning/A0 UI control; extension owns assigned browser conversations; MCP plugin is the communication interface.
 - [x] 1.2 Define workflow/entity identifiers, ownership rules, state machines, event types, and state transitions.
-- [ ] 1.3 Define versioned JSON schemas for plans, worker results, blockers, user decisions, task completion, closeout, cleanup, and recovery.
+- [x] 1.3 Define versioned JSON schemas for plans, worker results, blockers, user decisions, task completion, closeout, cleanup, and recovery.
 - [ ] 1.4 Map existing MCP tools/protocols to required capabilities; specify compatibility adapters instead of duplicating tools.
 - [ ] 1.5 Define durable data model, transaction boundaries, idempotency keys, event history, and migration/backward-compatibility approach.
 - [ ] 1.6 Define extension/desktop authentication, registration, heartbeats, ownership leases, fencing, and scoped permissions.

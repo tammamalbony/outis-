@@ -70,3 +70,7 @@ Record each command, acknowledgment, reply, and failure against its batch, task,
 ## Identifier and state contract
 
 See [AGENTSYNC-2-STATE-MODEL.md](AGENTSYNC-2-STATE-MODEL.md) for the selected identifiers, ownership rules, entity state machines, event families, and transition invariants. That document is the design contract; the current source implementation remains separately assessed in [the Phase 0 gap report](AGENTSYNC-2-PHASE-0-GAP-REPORT.md).
+
+## Message protocol schemas
+
+See [AGENTSYNC-2-PROTOCOL-SCHEMAS.md](AGENTSYNC-2-PROTOCOL-SCHEMAS.md) and the machine-readable [v2 message JSON Schema](../schemas/agentsync-v2-message.schema.json) for the envelope, message registry, compatibility adapters, and semantic validation rules.
