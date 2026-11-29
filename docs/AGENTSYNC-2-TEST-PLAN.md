@@ -204,3 +204,7 @@ The Desktop run action can now reclaim an expired, unused planning or A0 initial
 #### HTTP recovery rerun
 
 On `c35c143`, a fresh real loopback HTTP server and disposable SQLite store used a two-second lease to reproduce the stall. The extension role could not reclaim the Desktop command. The assigned Desktop reclaimed the same command at epoch 2, and replay returned the same result. The second workflow stayed at epoch 1. Epoch 1 could not prepare a prompt, epoch 2 persisted an `A_INITIALIZE` prompt, and the recorded prompt prevented subsequent reclaim. The harness stopped at durable prompt preparation without opening or submitting to a provider conversation. The queued AgentSyncTest provider run remains open.
+
+#### Live reclaim and blank-chat stop point
+
+The operator ran the existing workflow in the recovery build. The server recorded `UNUSED_INITIALIZATION_RECLAIMED` at version 2 and `PROMPT_PREPARED` at version 3. The planning lease advanced from epoch 1 to 2. The operator observed a newly opened chat, and Desktop reported: “A unique blank ChatGPT view was not verified after New Chat; reconcile manually.” The initialization prompt remains `PREPARED`; the server has no registered conversation, submission, or response. Live reclaim passed. The next R01 blocker is verifying the provider's blank view and safely reconciling the interrupted creation before another attempt.
