@@ -250,8 +250,11 @@ def lease_operation(db, client, w, body):
                   "idempotencyKey", "expectedVersion"), ("evidenceRef",))
     c, _ = owned_conversation(db, client, w, body, fresh=False)
     epoch = c["epoch"]
-    need(w["state"] not in ("COMPLETED", "FAILED", "CANCELLED"), "workflowId",
-         "Terminal workflow", "CONFLICT", 409)
+    # Cancelled workflows may still need to capture already-submitted work.
+    need(w["state"] not in ("COMPLETED", "FAILED") and
+         (w["state"] != "CANCELLED" or db.execute(
+             "SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+             (c["id"],)).fetchone()), "workflowId", "No recoverable work", "CONFLICT", 409)
     if body["action"] == "RENEW":
         need(c["expires"] >= time.time(), "ownershipEpoch",
              "Expired lease requires reconciliation", "LEASE_EXPIRED", 409)
@@ -308,6 +311,10 @@ def store_record(db, client, w, body):
                 need("taskId" not in corr, "correlation.taskId", "Task not released")
             need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
                                 (c["id"],)).fetchone(), "prompt", "Unresolved prompt", "CONFLICT", 409)
+            if stage in ("A_INITIALIZE", "B_INSTRUCTIONS"):
+                need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND stage=? AND state='RESPONSE_CAPTURED'",
+                                    (c["id"], stage)).fetchone(), "stage",
+                     "Captured acknowledgment must be reconciled, not resent", "CONFLICT", 409)
             # A stable provider reference is required before non-initialization prompts.
             need(stage == "A_INITIALIZE" or c["provider_ref"], "conversationId", "Verified conversation required")
             db.execute("INSERT INTO v2_prompts VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)",
@@ -382,7 +389,10 @@ def validate_message(message):
         from jsonschema import Draft202012Validator, FormatChecker
         schema_path = Path(__file__).resolve().parents[2] / "schemas" / "agentsync-v2-message.schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        checker = FormatChecker()
+        if "date-time" not in checker.checkers:
+            raise ImportError("date-time format checker unavailable")
+        validator = Draft202012Validator(schema, format_checker=checker)
     except (ImportError, OSError, ValueError):
         raise Rejected("SCHEMA_UNAVAILABLE", "$", "Install jsonschema and the shared schema", 503) from None
     error = next(validator.iter_errors(message), None)
@@ -481,6 +491,26 @@ def apply_message(db, client, body):
                 db.execute("INSERT INTO v2_repository_ready VALUES(?,?,?)", (w["id"], mid, encoded(p)))
                 w = bump(db, w, client, "REPOSITORY_PREFLIGHT_REPORTED", {"messageId": mid})
                 result = {"verificationPending": True}
+    elif kind == "RECOVERY_REPORT":
+        c, a = owned_conversation(db, client, w, corr)
+        need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+             "correlation", "Unexpected correlation")
+        prompt = prompt_for(db, w, c, corr)
+        need(p["scope"] == "PROMPT" and prompt["state"] == "RECONCILING" and c["provider_ref"],
+             "payload.scope", "Exact registered uncertain prompt required")
+        need(p["evidenceRefs"] and not p["retryAllowed"], "payload", "Evidence required; no resend authorization")
+        for ref in p["evidenceRefs"]:
+            evidence(db, w, ref, client)
+        if p["outcome"] == "RECONCILED" and p["action"] == "SUBMISSION_CONFIRMED":
+            db.execute("UPDATE v2_prompts SET state='SUBMITTED' WHERE id=?", (prompt["id"],))
+            target = "SUBMITTED"
+        elif p["outcome"] in ("BLOCKED", "UNCERTAIN", "FAILED"):
+            target = "RECONCILING"
+        else:
+            raise Rejected("NOT_IMPLEMENTED", "payload.action", "Recovery action unsupported; retain uncertainty", 501)
+        w = bump(db, w, client, "PROMPT_RECOVERY_REPORTED",
+                 {"promptId": prompt["id"], "outcome": p["outcome"], "evidenceRefs": p["evidenceRefs"]})
+        result = {"promptState": target, "retryAllowed": False}
     elif kind == "TASK_LIST_SUBMITTED":
         c, a = owned_conversation(db, client, w, corr)
         need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId"}, "correlation", "Planning prompt correlation required")
@@ -564,15 +594,21 @@ def run(db, client, operation, body):
                           (client["id"], client["id"]))
         return {"workflows": [snapshot(w) for w in rows]}
     if operation == "commands":
-        fields(body, (), ("limit",))
+        fields(body, (), ("limit", "includeAcknowledged"))
         count = body.get("limit", 10)
+        history = body.get("includeAcknowledged", False)
+        need(type(history) is bool, "includeAcknowledged", "Expected boolean")
         need(type(count) is int and 1 <= count <= 10, "limit", "Expected 1–10")
-        rows = db.execute("""SELECT c.* FROM v2_commands c JOIN v2_workflows w ON w.id=c.workflow_id
-            WHERE c.client_id=? AND c.acked=0 AND w.state NOT IN
-            ('PAUSED','WAITING_FOR_USER','CANCELLED','FAILED','RECOVERING') ORDER BY c.rowid LIMIT ?""",
-                          (client["id"], count))
+        eligible = """((c.kind IN ('PREPARE_TASK_LIST','PLANNING_DECISION') AND w.state='PREPARING_TASK_LIST')
+                       OR (c.kind='INITIALIZE_A0' AND w.state='INITIALIZING_A0'))"""
+        rows = db.execute("SELECT c.*, " + eligible + """ AS eligible FROM v2_commands c
+            JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR (c.acked=0 AND """
+                          + eligible + ")) ORDER BY c.rowid DESC LIMIT ?", (client["id"], int(history), count)).fetchall()
         return {"commands": [{"commandId": c["id"], "workflowId": c["workflow_id"],
-                              "kind": c["kind"], "payload": json.loads(c["body"])} for c in rows]}
+                              "kind": c["kind"], "payload": json.loads(c["body"]),
+                              "acknowledged": bool(c["acked"]),
+                              "dispatchAllowed": not history and bool(c["eligible"]) and not c["acked"]}
+                             for c in reversed(rows)]}
     if operation == "ack":
         fields(body, ("commandId", "idempotencyKey"))
         row = db.execute("SELECT 1 FROM v2_commands WHERE id=? AND client_id=?",
@@ -593,6 +629,16 @@ def run(db, client, operation, body):
                     "leaseExpired": a["expires"] < time.time()} for a in agents],
                     "taskCount": db.execute("SELECT count(*) FROM v2_tasks WHERE workflow_id=?", (w["id"],)).fetchone()[0]}
         # No task can be released until readiness and acceptance gates are implemented.
+        if operation == "summary":
+            # References only, no unbounded raw prompt or response bodies.
+            records = db.execute("""SELECT p.id AS prompt_id,p.stage,p.state,p.response_ref,a.slot
+                FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+                JOIN v2_agents a ON a.id=c.agent_id WHERE p.workflow_id=? AND p.task_id IS NULL
+                ORDER BY p.rowid DESC LIMIT 20""", (w["id"],))
+            refs = [{"promptId": p["prompt_id"], "stage": p["stage"], "state": p["state"],
+                     "responseRef": p["response_ref"], "slot": p["slot"]} for p in records]
+            return {**snapshot(w), "task": None, "reason": "EXECUTION_NOT_IMPLEMENTED",
+                    "preparationRecords": refs}
         return {**snapshot(w), "task": None, "reason": "EXECUTION_NOT_IMPLEMENTED"}
     if operation == "reserve":
         fields(body, ("workflowId", "kind", "idempotencyKey", "expectedVersion"))
@@ -638,7 +684,7 @@ def dispatch(path, operation, body, token=None):
         if operation == "register":
             return {"ok": True, **register(db, body)}
         client = auth(db, token)
-        if operation in MUTATIONS or operation == "commands":
+        if operation == "commands":
             need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
                  "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
         if operation in MUTATIONS:
@@ -650,6 +696,8 @@ def dispatch(path, operation, body, token=None):
                 need(prior["fingerprint"] == fingerprint, "idempotencyKey",
                      "Key reused for different request", "CONFLICT", 409)
                 return json.loads(prior["result"])
+            need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
+                 "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
             result = {"ok": True, **run(db, client, operation, body)}
             db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)",
                        (client["id"], operation, key, fingerprint, encoded(result)))
