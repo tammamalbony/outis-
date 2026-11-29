@@ -29,6 +29,7 @@ public partial class MainWindow
     private TextBox? workflowDetail;
     private TextBlock? workflowTracking;
     private Panel? workflowOverview;
+    private TextBlock? workflowOverviewCount;
     private bool workflowOverviewBusy;
     private readonly HashSet<string> expandedWorkflowStatus = [];
     private TextBox? workflowCommands;
@@ -77,15 +78,20 @@ public partial class MainWindow
     {
         target ??= Page;
         workflowActions.Clear();
-        workflowState = Text("Loading v2 workflow state…", 14, Muted);
+        workflowState = Text("Connecting to the server…", 13, Ink, true);
         dispatchPauseStatus = Text("Checking dispatch status…", 13, Muted);
-        Section(target, "Workflow connection", Stack(workflowState, dispatchPauseStatus),
-            Action("Refresh", async () => await RefreshWorkflowsAsync(true)),
-            Action("Pause all workflows", async () => await SetGlobalDispatchPauseAsync(true)),
-            Action("Resume all workflows", async () => await SetGlobalDispatchPauseAsync(false)));
+        var connection = new WrapPanel { Margin = new Thickness(0, 10, 0, 6) };
+        connection.Children.Add(DashboardStatus("\uE968", "Server", workflowState));
+        connection.Children.Add(DashboardStatus("\uE768", "Dispatch", dispatchPauseStatus));
+        DashboardSection(target, "\uE80F", "Workflow dashboard", connection,
+            DashboardAction("Refresh", "\uE72C", async () => await RefreshWorkflowsAsync(true)),
+            DashboardAction("Pause all", "\uE769", async () => await SetGlobalDispatchPauseAsync(true)),
+            DashboardAction("Resume all", "\uE768", async () => await SetGlobalDispatchPauseAsync(false), true));
 
         workflowOverview = new StackPanel();
-        Section(target, "All workflow and agent status", workflowOverview);
+        workflowOverview.Children.Add(Text("Waiting for workflow status…", 13, Muted));
+        workflowOverviewCount = Text("", 12, Muted);
+        DashboardSection(target, "\uE8A7", "All workflows and agents", Stack(workflowOverviewCount, workflowOverview));
 
         workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
         workflowSelector.SelectionChanged += async (_, _) =>
@@ -96,42 +102,46 @@ public partial class MainWindow
             SetWorkflowActions(false);
             await RefreshWorkflowsAsync(true);
         };
-        var buttons = new WrapPanel();
-        foreach (var (label, operation) in new[] { ("Pause", "PAUSE"), ("Resume", "RESUME"),
-            ("Stop", "STOP"), ("Recover", "RECOVER") })
+        var buttons = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        foreach (var (label, operation, icon) in new[] { ("Pause", "PAUSE", "\uE769"), ("Resume", "RESUME", "\uE768"),
+            ("Stop", "STOP", "\uE71A"), ("Recover", "RECOVER", "\uE777") })
         {
-            var button = Action(label, async () => await ControlSelectedWorkflowAsync(operation));
+            var button = DashboardAction(label, icon, async () => await ControlSelectedWorkflowAsync(operation));
             button.Margin = new Thickness(0, 4, 6, 0);
             button.Tag = operation;
             if (operation == "RECOVER") button.ToolTip = "Move this workflow into recovery. Reconcile uncertain prompts before resuming.";
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
-        runA0ActiveTask = Action("Plan active task (A0)", async () => await RunSelectedA0ActiveTaskAsync());
-        runA0ActiveTask.Margin = new Thickness(0, 4, 6, 0);
-        buttons.Children.Add(runA0ActiveTask);
-        reviewA0Round = Action("Review round (A0)", async () => await ReviewSelectedA0RoundAsync());
-        reviewA0Round.Margin = new Thickness(0, 4, 6, 0);
-        buttons.Children.Add(reviewA0Round);
-        runA0Closeout = Action("Collect repository closeout (A0)", async () => await RunSelectedA0CloseoutAsync());
-        runA0Closeout.Margin = new Thickness(0, 4, 6, 0);
-        buttons.Children.Add(runA0Closeout);
-        reconcileWorkflowControl = Action("Reconcile pending control", async () => await RetrySelectedControlAsync());
-        buttons.Children.Add(reconcileWorkflowControl);
+        var advancedActions = new WrapPanel();
+        runA0ActiveTask = DashboardAction("Plan active task", "\uE9D5", async () => await RunSelectedA0ActiveTaskAsync());
+        reviewA0Round = DashboardAction("Review round", "\uE8F1", async () => await ReviewSelectedA0RoundAsync());
+        runA0Closeout = DashboardAction("Repository closeout", "\uE8F4", async () => await RunSelectedA0CloseoutAsync());
+        reconcileWorkflowControl = DashboardAction("Reconcile control", "\uE895", async () => await RetrySelectedControlAsync());
+        advancedActions.Children.Add(runA0ActiveTask);
+        advancedActions.Children.Add(reviewA0Round);
+        advancedActions.Children.Add(runA0Closeout);
+        advancedActions.Children.Add(reconcileWorkflowControl);
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
         workflowTracking = Text("", 13, Ink);
-        var serverDetails = new Expander { Header = "Server details", Content = workflowDetail, Foreground = Ink };
-        Section(target, "Workflows", Stack(workflowSelector, workflowTracking, buttons, serverDetails),
-            Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")),
-            Action("Copy coordinator recovery", async () => await RecoverCoordinatorAsync(false)),
-            Action("Open coordinator recovery draft", async () => await RecoverCoordinatorAsync(true)));
+        workflowTracking.LineHeight = 23;
+        workflowTracking.Margin = new Thickness(0, 10, 0, 0);
+        var recovery = new WrapPanel();
+        recovery.Children.Add(DashboardAction("Copy recovery", "\uE8C8", async () => await RecoverCoordinatorAsync(false)));
+        recovery.Children.Add(DashboardAction("Open recovery draft", "\uE8A7", async () => await RecoverCoordinatorAsync(true)));
+        recovery.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
+        DashboardSection(target, "\uE8A9", "Selected workflow",
+            Stack(workflowSelector, buttons, workflowTracking, DashboardExpander("Advanced controls", advancedActions),
+                DashboardExpander("Recovery and server details", Stack(recovery, workflowDetail))));
+
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
-        workflowCommands.MaxHeight = 260;
-        runWorkflowCommand = Action("Run queued action", async () => await RunSelectedProductionCommandAsync());
-        Section(target, "Owned command queue", Stack(Text("Planning and A0 use a bounded production runner with exact-title checks and durable prompt journals. Worker assignments remain extension-owned; uncertain or unsupported operations pause without retry.", 12, Muted), workflowCommands, runWorkflowCommand));
+        workflowCommands.MaxHeight = 200;
+        runWorkflowCommand = DashboardAction("Run queued action", "\uE768", async () => await RunSelectedProductionCommandAsync());
+        DashboardSection(target, "\uE8EF", "Command queue",
+            DashboardExpander("Show pending commands", workflowCommands), runWorkflowCommand);
         SetWorkflowActions(false);
         _ = RefreshWorkflowsAsync(true);
     }
@@ -215,7 +225,7 @@ public partial class MainWindow
                 var id = WorkflowV2Client.RequiredString(row, "workflowId");
                 var state = row.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : "Unknown";
                 var title = ReadText(row, "name") ?? id;
-                choices.Add(new(id, $"{title} · {state}"));
+                choices.Add(new(id, $"{title} · {DashboardStateLabel(state)}"));
             }
             updatingWorkflowSelector = true;
             try
@@ -355,50 +365,31 @@ public partial class MainWindow
         {
             var result = await client.WorkflowsAsync(workflowShutdown.Token);
             if (!WorkflowDashboardVisible || workflowOverview != overview || workflowClient != client) return;
-            var rows = result.GetProperty("workflows").EnumerateArray();
-            overview.Children.Clear();
-            foreach (var row in rows)
+            var rows = result.GetProperty("workflows").EnumerateArray().ToArray();
+            if (workflowOverviewCount is not null)
             {
-                var id = WorkflowV2Client.RequiredString(row, "workflowId");
-                var title = ReadText(row, "name") ?? id;
-                var state = ReadText(row, "state");
-                var progress = row.GetProperty("progressPercent").GetInt32();
-                var expand = new Expander { Header = $"{title} | {state} | {progress}%", Foreground = Ink,
-                    Content = Text($"{id}{Environment.NewLine}{FormatAgentTracking(row)}", 13, Ink),
-                    IsExpanded = expandedWorkflowStatus.Contains(id) };
-                expand.Expanded += (_, _) => expandedWorkflowStatus.Add(id);
-                expand.Collapsed += (_, _) => expandedWorkflowStatus.Remove(id);
-                overview.Children.Add(expand);
+                var running = rows.Count(row => ReadText(row, "state") == "EXECUTING_TASKS");
+                var completed = rows.Count(row => ReadText(row, "state") == "COMPLETED");
+                workflowOverviewCount.Text = $"{rows.Length} total  ·  {running} executing  ·  {completed} complete";
             }
-            if (overview.Children.Count == 0) overview.Children.Add(Text("No workflows registered.", 13, Muted));
+            var fingerprint = result.GetProperty("workflows").GetRawText();
+            if (overview.Tag is string previous && previous == fingerprint) return;
+            overview.Tag = fingerprint;
+            overview.Children.Clear();
+            foreach (var row in rows) overview.Children.Add(BuildWorkflowCard(row));
+            if (rows.Length == 0) overview.Children.Add(Text("No workflows have been submitted.", 13, Muted));
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             if (WorkflowDashboardVisible && workflowOverview == overview && !workflowShutdown.IsCancellationRequested)
             {
+                overview.Tag = null;
+                if (workflowOverviewCount is not null) workflowOverviewCount.Text = "";
                 overview.Children.Clear();
                 overview.Children.Add(Text("Workflow status unavailable.", 13, Muted));
             }
         }
         finally { workflowOverviewBusy = false; }
-    }
-
-    private static string FormatAgentTracking(JsonElement workflow)
-    {
-        if (!workflow.TryGetProperty("agentTracking", out var agents) || agents.ValueKind != JsonValueKind.Array)
-            return "Agent status unavailable";
-        var lines = new List<string>();
-        foreach (var agent in agents.EnumerateArray())
-        {
-            var slot = ReadText(agent, "slot");
-            var label = slot == "PLANNING" ? "Coordinator" : slot;
-            var state = ReadText(agent, "state");
-            var detail = ReadText(agent, "assignment") == "NOT_REQUIRED" ? "Skipped this pass" :
-                ReadText(agent, "outcome") ?? ReadText(agent, "promptState") ?? state;
-            var contact = state == "NOT_INITIALIZED" ? "" : IsTrue(agent, "connected") ? " | Connected" : " | Offline";
-            lines.Add($"{label}  {detail}{contact}");
-        }
-        return string.Join(Environment.NewLine, lines);
     }
 
     private static string FormatWorkflowTracking(string id, JsonElement snapshot)
@@ -426,11 +417,10 @@ public partial class MainWindow
             foreach (var task in tasks.EnumerateArray())
             {
                 var current = ReadText(task, "taskId") == active ? " (current)" : "";
-                lines.Add($"{++position}. {ReadText(task, "title")} | {ReadText(task, "state")}{current}");
+                lines.Add($"{++position}. {ReadText(task, "title")} | {DashboardStateLabel(ReadText(task, "state"))}{current}");
             }
             if (position == 0) lines.Add("Awaiting task list");
         }
-        lines.Add(FormatAgentTracking(snapshot));
         return string.Join(Environment.NewLine, lines);
     }
 
