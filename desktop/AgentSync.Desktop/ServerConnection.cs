@@ -91,6 +91,9 @@ internal sealed class ServerConnection
     public Task<JsonElement> PairingCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code");
     public Task<JsonElement> RotateCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code", new { });
 
+    public Task<JsonElement> RepositoryTest(Uri endpoint, string action, string run) =>
+        Request(endpoint, "/api/workflow/desktop/repository-test", new { action, run }, timeoutSeconds: 45);
+
     public Task<JsonElement> PendingDesktopChats(Uri endpoint) =>
         Request(endpoint, "/api/workflow/desktop/chats");
 
@@ -108,6 +111,16 @@ internal sealed class ServerConnection
         using var response = await http.SendAsync(request, deadline.Token);
         if (!response.IsSuccessStatusCode)
         {
+            if (path == "/api/workflow/desktop/repository-test")
+            {
+                try
+                {
+                    var error = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: deadline.Token);
+                    if (error.TryGetProperty("error", out var message) && message.ValueKind == JsonValueKind.String)
+                        throw new HttpRequestException(message.GetString(), null, response.StatusCode);
+                }
+                catch (JsonException) { }
+            }
             var hint = (int)response.StatusCode switch
             {
                 404 => "The service may be an older AgentSync server or another application.",

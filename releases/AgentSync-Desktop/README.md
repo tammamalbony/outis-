@@ -24,3 +24,7 @@ Open **ChatGPT test → Detailed test** and start a run. AgentSync creates a tem
 Use **Copy test title** when renaming. **Copy report** includes each check, retry, and the cleanup result. If Send is uncertain, inspect the conversation before starting another run.
 
 Choose **Auto-run** to advance through automated checks. It waits briefly for a new chat or submitted message and gives the reply up to 45 seconds. It pauses if a check still cannot be verified or deletion needs your confirmation. Auto-run asks you to approve cleanup in the wizard before it starts. **Stop auto-run** stops between checks and preserves the report.
+
+## AgentSync 2 workflow and repository smoke test
+
+Open **ChatGPT test → AgentSync 2 workflow** to manage AgentSync 2 workflows or select **Start repository test**. The Desktop smoke test generates a TODO from AgentSyncTest main, runs A0 setup, and checks GitHub for the expected test branch. It uses the local server and MCP. The AgentSync 2 production worker assignments still use the Chrome extension.

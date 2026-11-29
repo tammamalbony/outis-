@@ -17,26 +17,47 @@ public partial class MainWindow
     {
         var navigation = new WrapPanel { Margin = new Thickness(0, 14, 0, 10) };
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var live = BuildChatTestLiveStatus();
-        var detector = BuildChatTestWizard(false);
         var walkthrough = BuildChatTestWizard(true);
-        var tabs = new[] { ("Live status", live), ("Control detector", detector), ("Detailed test", walkthrough) };
+        var diagnostics = new Expander
+        {
+            Header = "Live status and control detector",
+            Foreground = Ink,
+            Content = Stack(BuildChatTestLiveStatus(), BuildChatTestWizard(false))
+        };
+        var detailedTest = Stack(walkthrough, diagnostics);
+        var workflow = new StackPanel();
+        var tabs = new[] { ("Detailed test", detailedTest), ("AgentSync 2 workflow", workflow) };
         foreach (var (title, view) in tabs)
         {
             var button = new Button { Content = title, Margin = new Thickness(0, 0, 8, 5) };
             button.Click += (_, _) => Select(view);
             navigation.Children.Add(button);
         }
-        void Select(UIElement view)
+        void Select(StackPanel view)
         {
-            if (view != walkthrough) chatAutoRun?.Cancel();
+            var showingWorkflow = view == workflow;
+            if (showingWorkflow) chatAutoRun?.Cancel();
+            workflowTestVisible = showingWorkflow;
             content.Content = view;
+            if (showingWorkflow)
+            {
+                if (workflow.Children.Count == 0)
+                {
+                    ShowDesktopRepositoryTest(workflow);
+                    ShowWorkflowDashboard(workflow);
+                }
+                else
+                {
+                    RenderDesktopRepositoryStatus();
+                    RenderRepositorySetupReport();
+                }
+            }
             for (var i = 0; i < tabs.Length; i++)
                 ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
         }
         Page.Children.Add(navigation);
         Page.Children.Add(content);
-        Select(live);
+        Select(detailedTest);
         RefreshLiveStatus();
     }
 

@@ -13,6 +13,8 @@ public partial class MainWindow
     private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
     private readonly CancellationTokenSource workflowShutdown = new();
     private bool workflowBusy;
+    private bool workflowTestVisible;
+    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible;
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;
@@ -32,7 +34,10 @@ public partial class MainWindow
 
     private void InitializeWorkflowDashboard()
     {
-        workflowTimer.Tick += async (_, _) => await RefreshWorkflowsAsync(false);
+        workflowTimer.Tick += async (_, _) =>
+        {
+            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshDesktopRepositoryTest());
+        };
         Loaded += (_, _) => workflowTimer.Start();
         Closed += (_, _) =>
         {
@@ -57,8 +62,9 @@ public partial class MainWindow
         return workflowClient;
     }
 
-    private void ShowWorkflowDashboard()
+    private void ShowWorkflowDashboard(Panel? target = null)
     {
+        target ??= Page;
         workflowActions.Clear();
         workflowState = Text("Loading v2 workflow state…", 14, Muted);
         workflowEnrollment = new PasswordBox { MinHeight = 30, Padding = new Thickness(5) };
@@ -74,7 +80,7 @@ public partial class MainWindow
             });
             await RefreshWorkflowsAsync(true);
         });
-        Section("AgentSync 2 · Desktop registration", Stack(workflowState,
+        Section(target, "AgentSync 2 · Desktop registration", Stack(workflowState,
             Text("One-time server enrollment code (not a legacy extension pairing code).", 12, Muted),
             workflowEnrollment), register, Action("Refresh", async () => await RefreshWorkflowsAsync(true)));
 
@@ -112,13 +118,13 @@ public partial class MainWindow
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
-        Section("Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Approved Desktop archive commands appear in the owned command queue.", 12, Muted), workflowSelector, buttons, workflowDetail),
+        Section(target, "Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Approved Desktop archive commands appear in the owned command queue.", 12, Muted), workflowSelector, buttons, workflowDetail),
             Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
         workflowCommands.MaxHeight = 260;
         runWorkflowCommand = Action("Run next supported command", async () => await RunSelectedProductionCommandAsync());
-        Section("Owned command queue", Stack(Text("Planning and A0 use a bounded production runner with exact-title checks and durable prompt journals. Worker assignments remain extension-owned; uncertain or unsupported operations pause without retry.", 12, Muted), workflowCommands, runWorkflowCommand));
+        Section(target, "Owned command queue", Stack(Text("Planning and A0 use a bounded production runner with exact-title checks and durable prompt journals. Worker assignments remain extension-owned; uncertain or unsupported operations pause without retry.", 12, Muted), workflowCommands, runWorkflowCommand));
         SetWorkflowActions(false);
         _ = RefreshWorkflowsAsync(true);
     }
@@ -171,24 +177,24 @@ public partial class MainWindow
     private async Task RefreshWorkflowsAsync(bool visibleRefresh)
     {
         if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
-        if (!visibleRefresh && current != "Dashboard" && workflowClient?.Registered != true) return;
+        if (!visibleRefresh && !WorkflowDashboardVisible && workflowClient?.Registered != true) return;
         selectedWorkflowVersion = null;
         selectedWorkflowState = null;
         pendingWorkflowControl = false;
-        if (current == "Dashboard" && workflowState is not null) workflowState.Text = "Refreshing server state…";
+        if (WorkflowDashboardVisible && workflowState is not null) workflowState.Text = "Refreshing server state…";
         var refreshed = await RunWorkflowActionAsync(async client =>
         {
             if (!client.Registered)
             {
-                if (current == "Dashboard" && workflowState is not null)
+                if (WorkflowDashboardVisible && workflowState is not null)
                     workflowState.Text = "Not registered. Enter a trusted v2 enrollment code.";
                 return;
             }
             await client.HeartbeatAsync(workflowShutdown.Token);
-            if (current != "Dashboard") return;
+            if (!WorkflowDashboardVisible) return;
             if (workflowState is not null) workflowState.Text = "Registered · " + client.ClientId;
             var result = await client.WorkflowsAsync(workflowShutdown.Token);
-            if (current != "Dashboard") return;
+            if (!WorkflowDashboardVisible) return;
             if (!result.TryGetProperty("workflows", out var rows) || rows.ValueKind != JsonValueKind.Array)
                 throw new IOException("Workflow list contract unavailable.");
             var choices = new List<WorkflowChoice>();
@@ -212,7 +218,7 @@ public partial class MainWindow
             if (selectedWorkflowId is { } idSelected)
             {
                 var status = await client.StatusAsync(idSelected, workflowShutdown.Token);
-                if (current != "Dashboard" || selectedWorkflowId != idSelected) return;
+                if (!WorkflowDashboardVisible || selectedWorkflowId != idSelected) return;
                 var snapshot = status.TryGetProperty("workflow", out var item) ? item : status;
                 if (WorkflowV2Client.RequiredString(snapshot, "workflowId") != idSelected)
                     throw new IOException("Workflow status correlation mismatch.");
@@ -224,7 +230,7 @@ public partial class MainWindow
                 workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
             var pending = await client.CommandsAsync(workflowShutdown.Token);
-            if (current != "Dashboard") return;
+            if (!WorkflowDashboardVisible) return;
             if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
                 throw new IOException("Command list contract unavailable.");
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
@@ -233,7 +239,7 @@ public partial class MainWindow
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
         });
-        if (current == "Dashboard")
+        if (WorkflowDashboardVisible)
         {
             if (!refreshed)
             {

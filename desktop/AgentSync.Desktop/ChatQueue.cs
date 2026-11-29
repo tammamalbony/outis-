@@ -84,10 +84,7 @@ public partial class MainWindow
 
         if (batch.Length == 32 && agent == "A0" && name == $"AgentSyncTest {batch} A0")
         {
-            var runPrompt = $"This chat is registered as {name}. Use AgentSync MCP get_a0_task with chat_name " +
-                $"'{name}'. Verify access to tammamalbony/AgentSyncTest and its main branch. Then call " +
-                $"confirm_a0_repository_ready with chat_name '{name}' and a factual confirmation. " +
-                "Call get_a0_task again and perform only the returned task. Report the pushed commit SHA.";
+            var runPrompt = RepositoryTestInstructions(name);
             Add(Action("Auto-run A0 setup", async () =>
             {
                 if (openingChat || workflowBusy) return;

@@ -59,6 +59,7 @@ public partial class MainWindow : Window
     {
         chatAutoRun?.Cancel();
         current = name;
+        workflowTestVisible = false;
         RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
         updateTestStatus = null;
         updateTestOptions = null;
@@ -153,7 +154,10 @@ public partial class MainWindow : Window
         catch (System.Runtime.InteropServices.ExternalException) { Feedback.Text = "Clipboard unavailable. Try again."; }
     }
 
-    private void Section(string title, UIElement content, params Button[] actions)
+    private void Section(string title, UIElement content, params Button[] actions) =>
+        Section(Page, title, content, actions);
+
+    private void Section(Panel target, string title, UIElement content, params Button[] actions)
     {
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 9) };
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
@@ -169,7 +173,7 @@ public partial class MainWindow : Window
         header.Children.Add(caption);
         var card = Card(Stack(header, content), 15);
         card.Margin = new Thickness(0, 15, 0, 0);
-        Page.Children.Add(card);
+        target.Children.Add(card);
     }
 
     private static StackPanel Table(string[] columns, IEnumerable<string[]> rows)

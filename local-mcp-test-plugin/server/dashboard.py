@@ -378,6 +378,25 @@ class Handler(BaseHTTPRequestHandler):
         except (sqlite3.Error, RuntimeError):
             fail(503, "UNAVAILABLE", "$", "Server state unavailable")
 
+    def repository_test(self, payload) -> None:
+        action = payload.get("action") if isinstance(payload, dict) else None
+        run = payload.get("run") if isinstance(payload, dict) else None
+        if action == "start":
+            desktop = Handler.desktop_contact
+            if desktop is None or datetime.now(timezone.utc) - desktop > timedelta(seconds=20):
+                self.send_json(409, {"error": "Open AgentSync Desktop and wait for its server connection before starting the test."})
+                return
+            plugin = check_mcp_plugin()
+            if not plugin.get("passed"):
+                self.send_json(409, {"error": plugin["detail"]})
+                return
+            result = test_repository_run.start(DB, run)
+        elif action in {"status", "verify"}:
+            result = test_repository_run.status(DB, run, verify=action == "verify")
+        else:
+            raise ValueError("Unknown repository test action.")
+        self.send_json(200, result)
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if not self.local_host():
@@ -418,6 +437,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(409, {"error": "pairing changed; refresh the connection list"})
                     return
                 self.send_json(200, {"removed": True})
+                return
+            if path == "/api/workflow/desktop/repository-test":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "Desktop repository tests require a local application"})
+                    return
+                self.repository_test(payload)
                 return
             if path == "/api/workflow/desktop/chats":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
@@ -519,23 +544,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(401, {"error": "extension is not paired"})
                     return
                 if path == "/api/extension/workflow/repository-test":
-                    action = payload.get("action") if isinstance(payload, dict) else None
-                    run = payload.get("run") if isinstance(payload, dict) else None
-                    if action == "start":
-                        desktop = Handler.desktop_contact
-                        if desktop is None or datetime.now(timezone.utc) - desktop > timedelta(seconds=20):
-                            self.send_json(409, {"error": "Open AgentSync Desktop and wait for its server connection before starting the test."})
-                            return
-                        plugin = check_mcp_plugin()
-                        if not plugin.get("passed"):
-                            self.send_json(409, {"error": plugin["detail"]})
-                            return
-                        result = test_repository_run.start(DB, run)
-                    elif action in {"status", "verify"}:
-                        result = test_repository_run.status(DB, run, verify=action == "verify")
-                    else:
-                        raise ValueError("Unknown repository test action.")
-                    self.send_json(200, result)
+                    self.repository_test(payload)
                     return
                 if path == "/api/extension/workflow/batches":
                     self.send_json(200, workflow.import_batch(DB, payload))
