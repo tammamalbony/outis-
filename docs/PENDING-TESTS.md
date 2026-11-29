@@ -63,7 +63,7 @@ Use the actual disposable database path, final task ID, workflow ID and current 
 python local-mcp-test-plugin/server/orchestrator.py --db "<DB>" approve-coordinator-closeout "<WORKFLOW_ID>" "<FINAL_TASK_ID>" <VERSION> --confirmation "I independently verified the repository and task evidence"
 ```
 
-Do not enter the confirmation unless the independent inspection was actually performed. The legacy operator closeout command is separate. This newer gate is CLI-only until a trusted Desktop approval control is implemented.
+Do not enter the confirmation unless the independent inspection was actually performed. The legacy operator closeout command is separate. This newer gate is CLI-only until a trusted Desktop approval control is implemented. The Desktop tracking details display the final task ID, current workflow version, and cleanup policy when approval is pending.
 
 ## 4. Record results
 

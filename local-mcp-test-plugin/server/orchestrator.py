@@ -1539,7 +1539,11 @@ def tracking_view(db, w):
     complete = sum(t["state"] == "COMPLETED" for t in tasks)
     current = active_task_row(db, w)
     repository_setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (workflow_id,)).fetchone()
-    return {**snapshot(w), "agentTracking": agent_tracking(db, workflow_id, current), "repositorySetup": json.loads(repository_setup["body"]) if repository_setup else None, "name": json.loads(original["body"])["name"] if original else w["repository"],
+    closeout_pending = bool(repository_setup and w["state"] == "WAITING_FOR_APPROVAL" and
+                            w["resume_state"] == "REPOSITORY_CLOSEOUT" and tasks and complete == len(tasks))
+    return {**snapshot(w), "coordinatorCloseoutPending": closeout_pending,
+            "finalTaskId": tasks[-1]["taskId"] if closeout_pending else None,
+            "cleanupPolicy": cleanup_policy(w), "agentTracking": agent_tracking(db, workflow_id, current), "repositorySetup": json.loads(repository_setup["body"]) if repository_setup else None, "name": json.loads(original["body"])["name"] if original else w["repository"],
             "extensionInstallation": pairing["pairing_installation"] if pairing else uploader["installation"] if uploader else None,
             "chromeProfile": json.loads(w["context"]).get("policy", {}).get("chromeProfile"),
             "coordinatorConversationId": coordinator["id"] if coordinator else None,
@@ -1572,8 +1576,16 @@ def begin_cleanup(db, client, w, body):
     cleanup = db.execute("SELECT * FROM v2_cleanup WHERE id=? AND workflow_id=? AND conversation_id=?",
                          (body["cleanupOperationId"], w["id"], c["id"])).fetchone()
     scoped = cleanup and db.execute("SELECT 1 FROM v2_task_cleanup WHERE cleanup_id=?", (cleanup["id"],)).fetchone()
-    need(scoped or cleanup_policy(w) == "ARCHIVE_AFTER_CLOSEOUT", "policy.cleanupPolicy",
-         "Stored policy does not authorize archive", "FORBIDDEN", 403)
+    policy = cleanup_policy(w)
+    operation = cleanup["operation"] if cleanup else None
+    allowed = ((operation == "DELETE" and policy == "DELETE_AFTER_CLOSEOUT" and scoped and
+                client["id"] == w["uploader"]) or
+               (operation == "ARCHIVE" and (policy == "ARCHIVE_AFTER_CLOSEOUT" or
+                 (scoped and policy == "DELETE_AFTER_CLOSEOUT" and a["slot"] == "PLANNING" and
+                  client["id"] == w["desktop"]))))
+    need(allowed, "policy.cleanupPolicy", "Stored policy does not authorize this cleanup operation", "FORBIDDEN", 403)
+    need(c["provider_ref"] and no_active_prompts(db, w["id"]), "conversationId",
+         "Verified conversation and settled prompts required before cleanup", "CONFLICT", 409)
     need(w["state"] == "CLEANUP_PENDING" and cleanup and cleanup["client_id"] == client["id"] and
          cleanup["agent_id"] == a["id"] and cleanup["ownership_epoch"] == c["epoch"] and
          (scoped or (cleanup_policy(w) == "ARCHIVE_AFTER_CLOSEOUT" and cleanup["operation"] == "ARCHIVE")) and
@@ -1864,6 +1876,8 @@ def approve_coordinator_closeout(path, workflow_id, task_id, expected_version, c
                    {"taskId": task_id, "operation": "ARCHIVE"})
         for chat in chats:
             need(chat["client_id"] in (w["desktop"], w["uploader"]) and
+                 (chat["client_id"] != w["uploader"] or
+                  re.fullmatch(r"https://chatgpt\.com/c/[A-Za-z0-9-]+", chat["provider_ref"])) and
                  (policy != "DELETE_AFTER_CLOSEOUT" or chat["slot"] == "PLANNING"),
                  "conversationId", "Unexpected conversation in final archive scope", "CONFLICT", 409)
             authorize_task_cleanup(db, w, task_id, chat, "ARCHIVE")

@@ -67,10 +67,10 @@ public partial class MainWindow
         flow.Children.Add(WorkflowHelpNode("\uE72C", review, "Executing · review loop", "Review the pass and decide what’s next",
             "A0 can request another pass, ask the user for a decision, or send a report to the Desktop coordinator. Chrome delivers the captured coordinator reply to the registered A0 chat. Follow-up work returns to the same task."));
         flow.Children.Add(WorkflowHelpArrow("Finish approved and delivered to A0"));
-        flow.Children.Add(WorkflowHelpNode("\uE73E", server, "Cleanup pending", "Record completion and clean up the task",
-            "With the Delete task chats and archive coordinator policy, Chrome deletes only the task’s verified registered chats. The server waits for cleanup confirmation before advancing. A blocked or unverified cleanup remains pending."));
+        flow.Children.Add(WorkflowHelpNode("\uE73E", server, "Task finish", "Apply the selected conversation policy",
+            "Delete policy: wait for verified removal of the exact task chats. Retain or archive policy: keep task conversations, retire their role slots, and advance without deleting. An uncertain deletion remains pending."));
         var outcomes = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
-        flow.Children.Add(WorkflowHelpArrow("Cleanup confirmed"));
+        flow.Children.Add(WorkflowHelpArrow("Task policy gate passed"));
         var branches = new Grid { Height = 11 };
         var split = new Border { BorderBrush = DashboardBorder, BorderThickness = new Thickness(2, 2, 2, 0) };
         // Align the split with the centers of the two outcome columns.
@@ -81,8 +81,10 @@ public partial class MainWindow
         flow.Children.Add(branches);
         var more = Stack(WorkflowHelpArrow("Tasks remain"), WorkflowHelpNode("\uE72C", chrome, "Next task",
             "Loop back to Executing", "A fresh A0 receives the next task and the previous summary. The same coordinator stays linked."));
-        var done = Stack(WorkflowHelpArrow("Final task"), WorkflowHelpNode("\uE7B8", complete, "Workflow complete",
-            "Archive the coordinator", "Desktop archives the exact coordinator chat. The server then marks the workflow complete."));
+        var done = Stack(WorkflowHelpArrow("Final task"), WorkflowHelpNode("\uE946", review, "Waiting for approval",
+            "Verify final repository evidence", "The local operator checks task evidence and confirms closeout; the server rechecks the open PR. See the pending tests guide for the CLI command."),
+            WorkflowHelpArrow("Closeout approved"), WorkflowHelpNode("\uE7B8", complete, "Workflow complete",
+            "Apply final conversation policy", "Retain keeps every chat. Archive queues all registered chats. Delete policy archives the Desktop coordinator after task chats were deleted. Completion waits for confirmed required cleanup."));
         more.Margin = new Thickness(0, 0, 5, 0);
         done.Margin = new Thickness(5, 0, 0, 0);
         outcomes.Children.Add(more);

@@ -436,6 +436,14 @@ public partial class MainWindow
         };
         if (snapshot.TryGetProperty("repositorySetup", out var setup) && setup.ValueKind == JsonValueKind.Object)
             lines.Add($"Verified pull request  {ReadText(setup, "pullRequestUrl")} | {ReadText(setup, "headBranch")}");
+        if (snapshot.TryGetProperty("coordinatorCloseoutPending", out var closeout) && closeout.ValueKind == JsonValueKind.True)
+        {
+            lines.Add("Final repository approval required. Inspect the repository and all task evidence before using the local operator command.");
+            lines.Add($"Final task ID  {ReadText(snapshot, "finalTaskId")}");
+            lines.Add($"Workflow version  {snapshot.GetProperty("version").GetInt64()}");
+            lines.Add($"Cleanup policy  {ReadText(snapshot, "cleanupPolicy")}");
+            lines.Add("See docs/PENDING-TESTS.md for approve-coordinator-closeout.");
+        }
         if (snapshot.TryGetProperty("a0Inbox", out var inbox) && inbox.ValueKind == JsonValueKind.Array)
             foreach (var message in inbox.EnumerateArray())
                 lines.Add($"A0 inbox  {ReadText(message, "type")} | {ReadText(message, "summary")}");

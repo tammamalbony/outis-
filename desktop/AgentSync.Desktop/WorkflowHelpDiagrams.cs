@@ -56,8 +56,10 @@ public partial class MainWindow
             ("Chrome", "Server", "Record A0’s report or Finish request"),
             ("Desktop", "Coordinator", "Post it into the registered coordinator chat"),
             ("Server", "Chrome A0", "Queue and deliver the coordinator’s reply"),
-            ("Chrome", "Server", "Confirm approved Finish and report each task chat’s cleanup"),
-            ("Server", "Chrome or Desktop", "Start the next A0 or archive the final coordinator")));
+            ("Chrome", "Server", "Confirm approved Finish; apply task-level deletion only if selected"),
+            ("Server", "Chrome A0", "Start the next task with the saved summary when tasks remain"),
+            ("Operator", "Server", "Verify final task evidence and approve closeout; server rechecks the PR"),
+            ("Server", "Chrome or Desktop", "Apply final retention or archive policy and confirm completion")));
         DashboardSection(target, "", "Agent prompt stages", Stack(
             WorkflowHelpTip("A · Initialize", "Confirm the workflow, agent, and conversation identity."),
             WorkflowHelpTip("B · Instructions", "Acknowledge the role and wait for assigned work."),

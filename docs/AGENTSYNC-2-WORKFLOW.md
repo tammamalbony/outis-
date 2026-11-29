@@ -1,6 +1,15 @@
 # AgentSync 2 target workflow
 
-This document describes the intended behavior. It is a specification, not a claim that the workflow is implemented.
+This document describes the original intended behavior. It is a specification, not a claim that the workflow is implemented. The newer coordinator-based path on the implementation branch differs in the areas below; see [pending tests and operator handoff](PENDING-TESTS.md) for acceptance status.
+
+## Coordinator-based implementation update
+
+- Desktop owns one persistent planning/coordinator conversation per workflow. Chrome owns the task-specific A0 and assigned A1–A5 workers.
+- The coordinator prepares the task list and PR; the server verifies the open PR and releases one task at a time.
+- Each A0 report is reviewed in the registered Desktop coordinator chat. The server binds a review to the exact prompt and captured response, rejects overlapping reviews, and waits for delivery of the reply to A0.
+- After approved Finish and required worker evidence, the DELETE policy waits for verified removal of task chats. RETAIN and ARCHIVE policies retire role slots without removing conversations and release the next task with the previous summary.
+- After the final task, the workflow waits for independent local operator approval. The server rechecks the exact open PR; no automatic merge is performed. RETAIN completes without cleanup, ARCHIVE queues registered conversations for archive, and DELETE queues archive of the persistent coordinator. Required cleanup must be confirmed.
+- The newer path is not yet fully verified; prior specifications below describe historical design decisions and should not be used as evidence of current live behavior.
 
 ## Component responsibilities
 
