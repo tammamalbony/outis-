@@ -12,6 +12,8 @@ namespace AgentSync.Desktop;
 // Transport boundary for Agent 1's proposed v2 dispatcher. Legacy ServerConnection remains separate.
 internal sealed class WorkflowV2Client : IDisposable
 {
+    internal static string DataRoot => Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT") is { Length: > 0 } root
+        ? Path.GetFullPath(root) : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     private readonly Uri endpoint;
     private readonly string identityPath;
     private readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
@@ -33,7 +35,7 @@ internal sealed class WorkflowV2Client : IDisposable
             throw new ArgumentException("Enter a loopback HTTP server origin.");
         this.endpoint = endpoint;
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint.GetLeftPart(UriPartial.Authority))));
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        var directory = Path.Combine(DataRoot,
             "AgentSync", "v2", key);
         Directory.CreateDirectory(directory);
         identityPath = Path.Combine(directory, "identity.dpapi");
@@ -52,7 +54,7 @@ internal sealed class WorkflowV2Client : IDisposable
     internal async Task EnsureRegisteredAsync(CancellationToken cancellationToken)
     {
         if (Registered) return;
-        var database = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        var database = Path.Combine(DataRoot,
             "LocalMcpTest", "events.sqlite3");
         if (!File.Exists(database)) throw new IOException("Start the local AgentSync server first.");
         var script = Path.Combine(AppContext.BaseDirectory, "Server", "orchestrator.py");

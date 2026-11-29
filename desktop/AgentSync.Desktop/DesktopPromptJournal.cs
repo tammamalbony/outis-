@@ -27,7 +27,7 @@ internal sealed class DesktopPromptJournal
     private readonly object gate = new();
     internal DesktopPromptJournal(string serverOrigin, string clientId)
     {
-        directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        directory = Path.Combine(WorkflowV2Client.DataRoot,
             "AgentSync", "v2", "journals", Fingerprint(serverOrigin + "\n" + clientId));
         Directory.CreateDirectory(directory);
     }

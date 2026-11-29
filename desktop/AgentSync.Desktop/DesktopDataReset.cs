@@ -28,7 +28,7 @@ public partial class MainWindow
             if (!IsTrue(await serverConnection.ResetAllData(endpoint), "cleared"))
                 throw new IOException("The server did not confirm the reset.");
 
-            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentSync");
+            var directory = Path.Combine(WorkflowV2Client.DataRoot, "AgentSync");
             foreach (var name in new[] { "repository-test", "v2" })
             {
                 var folder = Path.Combine(directory, name);

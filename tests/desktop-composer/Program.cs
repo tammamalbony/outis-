@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
@@ -16,6 +17,18 @@ internal static class Program
             RunFixture();
             return 0;
         }
+
+        var previousDataRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
+        try
+        {
+            var isolated = Path.Combine(Path.GetTempPath(), "agentsync-isolation-fixture");
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", isolated);
+            Require(WorkflowV2Client.DataRoot == Path.GetFullPath(isolated), "Workflow data must use the isolated root.");
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", null);
+            Require(WorkflowV2Client.DataRoot == Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Workflow data must default to the normal local application data directory.");
+        }
+        finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", previousDataRoot); }
 
         Require(DesktopChatAdapter.NewChatEvidence(null, false, false, false, true) is not null,
             "A fresh composer must be detected without a welcome phrase or chat toolbar.");

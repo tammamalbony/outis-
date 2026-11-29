@@ -36,6 +36,8 @@ internal sealed class ServerConnection
         info.ArgumentList.Add("-3");
         info.ArgumentList.Add(script);
         info.Environment["LOCAL_MCP_DASHBOARD_PORT"] = endpoint.Port.ToString();
+        if (Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT") is { Length: > 0 } dataRoot)
+            info.Environment["LOCALAPPDATA"] = Path.GetFullPath(dataRoot);
         // Prevent bytecode files in the distributed application directory.
         info.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
         owned = new Process { StartInfo = info };

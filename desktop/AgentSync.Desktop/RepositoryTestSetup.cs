@@ -11,7 +11,7 @@ public partial class MainWindow
         var initialization = $"This is the AgentSync repository integration test. Name this conversation exactly: {title}. " +
             $"Your agent ID is A0. Reply with only {acknowledgment}, then wait for instructions.";
         var cancellation = workflowShutdown.Token;
-        var intentDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        var intentDirectory = Path.Combine(WorkflowV2Client.DataRoot,
             "AgentSync", "repository-test", DesktopPromptJournal.Fingerprint(endpoint + "\n" + batch));
         Directory.CreateDirectory(intentDirectory);
         var initialIntent = Path.Combine(intentDirectory, "initialize.intent");
