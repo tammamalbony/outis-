@@ -34,6 +34,7 @@ internal static class Program
         CheckProductionRunnerDecisions();
         CheckA0PlanValidation();
         CheckA0ExecutionContinuation();
+        CheckA0RoundReviewPackets();
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
@@ -269,6 +270,55 @@ internal static class Program
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(noDispatch.RootElement),
             "A server command without dispatch authorization must be rejected.");
         Console.WriteLine("PASS A0 continuation: exact blocker option, live dispatch, task correlation, and C_WORK-only gate.");
+    }
+
+    private static void CheckA0RoundReviewPackets()
+    {
+        Require(ProductionConversationRunner.SelectRoundReviewStage([
+            ("WORK_COMPLETE", "finish-1", true), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.E_FINISH,
+            "A fully finished worker set should select the A0 E_FINISH path.");
+        Require(ProductionConversationRunner.SelectRoundReviewStage([
+            ("BLOCKED", null, false), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.D_FOLLOW_UP,
+            "An incomplete worker outcome should select bounded D_FOLLOW_UP.");
+        RequireThrows(() => ProductionConversationRunner.SelectRoundReviewStage([
+            ("WORK_COMPLETE", null, false)]), "A successful worker without its finish ID must stop review.");
+        Require(ProductionConversationRunner.HasExactTaskFinishSet(1, false) &&
+            !ProductionConversationRunner.HasExactTaskFinishSet(2, false) &&
+            ProductionConversationRunner.HasExactTaskFinishSet(2, true),
+            "Task completion after round 1 requires an exact task-wide latest-worker finish summary.");
+
+        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\",\"acceptanceCriteria\":[\"Build passes\"]}");
+        var assignment = new object[]
+        {
+            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Continue assigned work",
+                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1-next", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
+            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
+            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
+        };
+        var followUp = JsonSerializer.Serialize(new { type = "FOLLOW_UP_PLAN", payload = new
+        { taskId = "task-1", previousRoundId = "round-1", nextRoundId = "SERVER_ALLOCATED_ROUND_ID",
+            plan = new { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "Bounded follow-up", assignments = assignment } } });
+        Require(A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-1", "main") is not null,
+            "A valid follow-up plan should preserve current task and prior round identity.");
+        RequireThrows(() => A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-other", "main"),
+            "A follow-up plan for another prior round must be rejected.");
+
+        var completion = JsonSerializer.Serialize(new { type = "A0_TASK_REVIEW", payload = new
+        {
+            taskId = "task-1",
+            finishAck = new { scopeComplete = true, completed = new[] { "Build passes" }, remaining = Array.Empty<string>(),
+                limitations = Array.Empty<string>(), blockers = Array.Empty<string>(),
+                checks = new[] { new { name = "Build evidence", result = "PASS", evidenceRef = "evidence-1" } } },
+            acceptanceResults = new[] { new { criterion = "Build passes", passed = true, evidenceRef = "evidence-1" } },
+            evidenceRefs = new[] { "evidence-1" }
+        } });
+        var parsed = A0TaskCompletionPacket.Parse(completion, taskDocument.RootElement,
+            new HashSet<string>(["evidence-1"], StringComparer.Ordinal));
+        Require(parsed.AcceptanceResults.GetArrayLength() == 1, "Valid A0 task acceptance should parse.");
+        RequireThrows(() => A0TaskCompletionPacket.Parse(completion.Replace("evidence-1", "unknown", StringComparison.Ordinal),
+            taskDocument.RootElement, new HashSet<string>(["evidence-1"], StringComparer.Ordinal)),
+            "A0 must not cite evidence references absent from the durable worker evidence.");
+        Console.WriteLine("PASS A0 round review: stage gates, follow-up correlation, exact criteria, and evidence IDs.");
     }
 
     private static void RequireThrows(Action action, string message)

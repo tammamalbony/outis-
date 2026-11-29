@@ -19,8 +19,8 @@ Base: `a6f5e7bd41d01d8ad18e6a8e823b07dfc3550ea0`; branch: `agentsync2/desktop-or
 | Assignment | Checklist | Status |
 |---|---|---|
 | A Desktop inventory/API handoff | 3.3–3.5, 4.1–4.5, 5, 10.5–10.7, Desktop parts of 9/11 | Inventory and written requirements delivered; direct receipt unverified |
-| B planning/A0 | 3.3–3.5, 5 | Guided runner covers planning A/B/C, planning decisions, A0 A/B, and one initial A0 C_WORK task plan after the trusted manual preflight gate. It validates and reserves the first round before dispatch. Later round review/follow-up and A0 completion are not implemented |
-| C conversation reliability | 4.1–4.5, 9 | The prompt journal models A–E; the production runner currently executes A/B/C only and uses guarded draft/send/capture checks. Deterministic title must be set manually after initial response. Restarted uncertain sends are never repeated; live recovery/epoch acceptance remains pending |
+| B planning/A0 | 3.3–3.5, 5 | Guided runner covers planning/A0 setup, initial A0 C_WORK plans, first-round D_FOLLOW_UP/FOLLOW_UP_PLAN, and first-round E_FINISH/FINISH_ACK/TASK_COMPLETE after exact evidence gates. Task-wide completion after round 1 is fail-closed pending server history summary |
+| C conversation reliability | 4.1–4.5, 9 | The prompt journal models A–E; Desktop drives planning and A0 conversations with guarded draft/send/capture checks. Extension retains worker execution. Deterministic title must be set manually after initial response. Restarted uncertain sends are never repeated; live recovery/epoch acceptance remains pending |
 | D dashboard/cleanup | 10.5–10.7, 11 | Partial dashboard with blocker option dialog and recovery control. Cleanup API is unavailable and no cleanup action is exposed |
 | E handoff | All owned IDs | This report; no checklist acceptance boxes changed |
 
@@ -50,7 +50,15 @@ Agent 4: build on Windows with .NET SDK, test DPAPI/registration and restart, se
 - Desktop now accepts only a dispatchable `EXECUTION_DECISION` with `scope:EXECUTION`, `continuationStage:C_WORK`, a listed selected option, and exact A0/task/conversation/epoch correlation with no round or execution IDs. It also verifies the workflow is still executing that task, the A0 lease is live, and the captured original A0 C_WORK prompt/response remains available.
 - The decision is presented through the existing operator blocker dialog and submitted as the server's `USER_DECISION`. The subsequent one-use continuation prompt, captured response, BLOCKER, or validated EXECUTION_PLAN all carry the exact `blockerMessageId`; the decision is explicitly treated as planning input, never permission for repository operations.
 - Focused tests now cover dispatch authorization, blocker option binding, task correlation and the C_WORK-only boundary. Build and composer checks pass (see final integration report for the exact run).
-- Continuation does not add worker-round follow-up (`D_FOLLOW_UP`), A0 `E_FINISH`, TASK_COMPLETE/TASK_FAILED, worker-result/finish processing, repository verification, or cleanup. The Desktop runner leaves those paths gated. Server branch changes were observed in its shared worktree but were not edited or committed by this Desktop task.
+- The preceding blocker-continuation checkpoint predates the A0 round-review slice below.
+
+## A0 round review update (2026-11-28)
+
+- Added a separate user-triggered **Review round (A0)** dashboard action. The runner requires `EXECUTING_TASKS`, the exact active task, server summary `round.state == REVIEW`, a live A0 owner/epoch, and an untruncated round summary.
+- Before interacting with A0, Desktop fetches each participating worker's exact server `WORKER_RESULT` and `FINISH_ACK` message, verifies task/round/execution/agent/conversation/epoch and prompt correlation, and reads the linked captured response and evidence records. `WORK_COMPLETE` without a finish ID pauses. A0 uses E_FINISH only when each current-round worker is NOT_REQUIRED or WORK_COMPLETE with `scopeComplete:true`; otherwise it may produce a bounded D_FOLLOW_UP plan using a server-reserved next round. The server enforces its round limit and prior-finish gates.
+- A0 task completion is locally validated for exact task criteria, all passed, unique existing evidence references, captured E_FINISH response, and the exact participating worker plus A0 finish IDs. The server moves the workflow to WAITING_FOR_APPROVAL; Desktop never runs `verify-task` or advances the task cursor.
+- **Current limitation:** the server summary exposes only the latest round’s worker outcomes. After round 1, TASK_COMPLETE requires latest-worker finish IDs across all rounds. Desktop therefore disables E_FINISH/task completion after round 1 until a task-wide latest-worker finish summary is available. D_FOLLOW_UP remains supported. TASK_FAILED is not submitted. No live provider/repository truth check is claimed.
+- Focused parser/transition checks cover E-vs-D selection, missing worker finish IDs, task-wide completion history requirement, follow-up task/round identity, exact acceptance criteria, and evidence references. Build and composer-test results are recorded in the branch handoff/commit report.
 
 ## Original handoff evidence and limitations
 

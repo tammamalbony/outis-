@@ -204,6 +204,17 @@ internal static class WorkflowPlanning
         if (unique && strings.Distinct(StringComparer.Ordinal).Count() != strings.Length)
             throw new IOException("Duplicate planning list value.");
     }
+
+    internal static void RejectDuplicateFieldsForExecution(JsonElement value) => RejectDuplicateFields(value);
+    internal static void FieldsForExecution(JsonElement value, string[] required, string[]? optional = null) =>
+        Fields(value, required, optional);
+    internal static string TextForExecution(JsonElement value, int max) => String(value, max);
+    internal static IReadOnlyList<string> ValidateTextListForExecution(JsonElement value, int minimum, int maximum,
+        int textLimit, bool unique)
+    {
+        ValidateList(value, minimum, maximum, textLimit, unique);
+        return value.EnumerateArray().Select(item => String(item, textLimit)).ToArray();
+    }
 }
 
 // Validates the first A0 plan locally before creating a round reservation or worker command.
@@ -350,5 +361,103 @@ internal static class A0ExecutionPlan
         if (value.ValueKind != JsonValueKind.Object || required.Any(key => !value.TryGetProperty(key, out _)) ||
             value.EnumerateObject().Any(item => !required.Contains(item.Name) && !(optional?.Contains(item.Name) ?? false)))
             throw new IOException("A0 plan has missing or unexpected fields.");
+    }
+}
+
+internal static class A0FollowUpPlan
+{
+    internal static JsonElement? Parse(string raw, JsonElement task, string previousRoundId, string baseBranch)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 follow-up response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String || type.GetString() != "FOLLOW_UP_PLAN") return null;
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload, ["taskId", "previousRoundId", "nextRoundId", "plan"]);
+        if (WorkflowPlanning.TextForExecution(payload.GetProperty("taskId"), 200) != WorkflowV2Client.RequiredString(task, "taskId") ||
+            WorkflowPlanning.TextForExecution(payload.GetProperty("previousRoundId"), 200) != previousRoundId ||
+            WorkflowPlanning.TextForExecution(payload.GetProperty("nextRoundId"), 100) != "SERVER_ALLOCATED_ROUND_ID")
+            throw new IOException("A0 follow-up task/round identity mismatch.");
+        var wrappedPlan = JsonSerializer.Serialize(new { type = "EXECUTION_PLAN", payload = payload.GetProperty("plan") });
+        if (A0ExecutionPlan.Parse(wrappedPlan, task, baseBranch) is null)
+            throw new IOException("A0 follow-up plan is invalid.");
+        return payload.Clone();
+    }
+}
+
+internal sealed record A0TaskCompletion(JsonElement FinishAck, JsonElement AcceptanceResults, JsonElement EvidenceRefs);
+
+internal static class A0TaskCompletionPacket
+{
+    internal static A0TaskCompletion Parse(string raw, JsonElement task, IReadOnlySet<string> availableEvidence)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 task review response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        if (root.ValueKind != JsonValueKind.Object) throw new IOException("A0 task review must be an object.");
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        if (WorkflowV2Client.RequiredString(root, "type") != "A0_TASK_REVIEW")
+            throw new IOException("Expected structured A0_TASK_REVIEW response.");
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload, ["taskId", "finishAck", "acceptanceResults", "evidenceRefs"]);
+        var taskId = WorkflowV2Client.RequiredString(task, "taskId");
+        if (WorkflowV2Client.RequiredString(payload, "taskId") != taskId)
+            throw new IOException("A0 task review refers to a different active task.");
+        var finish = payload.GetProperty("finishAck");
+        WorkflowPlanning.FieldsForExecution(finish, ["scopeComplete", "completed", "remaining", "limitations", "blockers"], ["checks"]);
+        if (finish.GetProperty("scopeComplete").ValueKind != JsonValueKind.True)
+            throw new IOException("A0 finish acknowledgment must confirm scoped completion.");
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("completed"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("remaining"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("limitations"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("blockers"), 0, 100, 20000, false);
+        if (finish.GetProperty("remaining").GetArrayLength() != 0 || finish.GetProperty("blockers").GetArrayLength() != 0)
+            throw new IOException("A0 finish acknowledgment conflicts with remaining work or blockers.");
+        var evidenceFromChecks = new HashSet<string>(StringComparer.Ordinal);
+        if (finish.TryGetProperty("checks", out var checks))
+        {
+            if (checks.ValueKind != JsonValueKind.Array || checks.GetArrayLength() > 200)
+                throw new IOException("Invalid A0 finish checks.");
+            foreach (var check in checks.EnumerateArray())
+            {
+                WorkflowPlanning.FieldsForExecution(check, ["name", "result", "evidenceRef"]);
+                WorkflowPlanning.TextForExecution(check.GetProperty("name"), 200);
+                if (WorkflowV2Client.RequiredString(check, "result") != "PASS")
+                    throw new IOException("A0 task completion cannot include a failed or uncertain check.");
+                var reference = WorkflowV2Client.RequiredString(check, "evidenceRef");
+                if (!availableEvidence.Contains(reference)) throw new IOException("A0 check cites evidence outside the verified server evidence set.");
+                evidenceFromChecks.Add(reference);
+            }
+        }
+        var criteria = WorkflowPlanning.ValidateTextListForExecution(task.GetProperty("acceptanceCriteria"), 1, 100, 20000, true)
+            .ToHashSet(StringComparer.Ordinal);
+        var results = payload.GetProperty("acceptanceResults");
+        if (results.ValueKind != JsonValueKind.Array || results.GetArrayLength() != criteria.Count)
+            throw new IOException("A0 must report every active task criterion exactly once.");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in results.EnumerateArray())
+        {
+            WorkflowPlanning.FieldsForExecution(item, ["criterion", "passed", "evidenceRef"]);
+            var criterion = WorkflowPlanning.TextForExecution(item.GetProperty("criterion"), 20000);
+            if (!criteria.Contains(criterion) || !seen.Add(criterion) || item.GetProperty("passed").ValueKind != JsonValueKind.True)
+                throw new IOException("A0 acceptance results must match every criterion exactly once and pass it.");
+            var reference = WorkflowV2Client.RequiredString(item, "evidenceRef");
+            if (!availableEvidence.Contains(reference)) throw new IOException("Acceptance result cites evidence outside the verified server evidence set.");
+        }
+        var refsValue = payload.GetProperty("evidenceRefs");
+        if (refsValue.ValueKind != JsonValueKind.Array || refsValue.GetArrayLength() == 0 || refsValue.GetArrayLength() > 500)
+            throw new IOException("A0 completion requires bounded durable evidence references.");
+        var refs = refsValue.EnumerateArray().Select(value => WorkflowPlanning.TextForExecution(value, 200)).ToArray();
+        if (refs.Distinct(StringComparer.Ordinal).Count() != refs.Length || refs.Any(value => !availableEvidence.Contains(value)))
+            throw new IOException("A0 completion evidence references must be unique and already present on the server.");
+        var required = results.EnumerateArray().Select(item => WorkflowV2Client.RequiredString(item, "evidenceRef"))
+            .Concat(evidenceFromChecks).ToHashSet(StringComparer.Ordinal);
+        if (!required.IsSubsetOf(refs.ToHashSet(StringComparer.Ordinal)))
+            throw new IOException("A0 completion omitted acceptance or check evidence references.");
+        return new(finish.Clone(), results.Clone(), refsValue.Clone());
     }
 }

@@ -151,7 +151,8 @@ internal sealed class WorkflowV2Protocol
         object payload, object? correlation, long expectedVersion, CancellationToken ct)
     {
         if (type is not ("PROMPT_SUBMISSION" or "AGENT_RESPONSE" or "INITIALIZATION_ACK" or "INSTRUCTIONS_ACK" or
-            "TASK_LIST_SUBMITTED" or "BLOCKER" or "USER_DECISION" or "REPOSITORY_READY" or "RECOVERY_REPORT" or "EXECUTION_PLAN" or "FOLLOW_UP_PLAN"))
+            "TASK_LIST_SUBMITTED" or "BLOCKER" or "USER_DECISION" or "REPOSITORY_READY" or "RECOVERY_REPORT" or
+            "EXECUTION_PLAN" or "FOLLOW_UP_PLAN" or "FINISH_ACK" or "TASK_COMPLETE"))
             throw new InvalidOperationException("Message not supported by the Desktop preparation adapter.");
         var reserved = await journal.InvokeAsync(scope + ":reserve", "reserve", new { workflowId, type, payload, correlation },
             key => new { workflowId, kind = "MESSAGE", expectedVersion, idempotencyKey = key }, ct);
