@@ -497,10 +497,17 @@ class FoundationTests(unittest.TestCase):
         finishes = {row["agentSlot"]: row for row in summary["workerFinishes"]}
         self.assertEqual(set(finishes), {"A1", "A2", "A3"})
         self.assertEqual(finishes["A1"]["roundId"], rid)
+        self.assertTrue(finishes["A1"]["agentId"])
         self.assertEqual(finishes["A1"]["outcome"], "WORK_COMPLETE")
         self.assertEqual(finishes["A1"]["finishMessageId"], finish_ids[0])
         self.assertTrue(finishes["A1"]["resultMessageId"])
         self.assertEqual(finishes["A1"]["scopeComplete"], True)
+        self.assertLessEqual(len(finishes["A1"]["sourceResponses"]), 5)
+        self.assertTrue(all(set(ref) == {"promptId", "responseRef", "stage"}
+                            for ref in finishes["A1"]["sourceResponses"]))
+        self.assertEqual({ref["stage"] for ref in finishes["A1"]["sourceResponses"]},
+                         {"A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK", "E_FINISH"})
+        self.assertTrue(all(ref["responseRef"] for ref in finishes["A1"]["sourceResponses"]))
         self.assertEqual(finishes["A2"]["roundId"], rid)
         self.assertEqual(finishes["A2"]["finishMessageId"], finish_ids[1])
         self.assertEqual(finishes["A3"]["executionId"], wc["executionId"])
