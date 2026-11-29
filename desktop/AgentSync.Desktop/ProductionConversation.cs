@@ -6,13 +6,19 @@ internal static class ProductionConversation
 {
     internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
     {
+        // Navigating away from a draft could lose it. Require a readable, empty composer
+        // before automatic search; any existing draft needs deliberate operator reconciliation.
+        var initialComposer = DesktopChat.ReadCurrentComposer();
+        if (!initialComposer.Supported || initialComposer.Detail != "")
+            return new(false, false, false, false, false, null, null, null);
         var search = DesktopChat.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
         if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
             return new(false, false, false, false, false, null, null, null);
         var snapshot = DesktopChat.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChat.ReadCurrentComposer();
-        if (snapshot.Window != "Detected" || snapshot.Workspace != "ChatGPT" || chat is null ||
+        var recheck = DesktopChat.ReadCurrentConversation();
+        if (chat != recheck || snapshot.Window != "Detected" || snapshot.Workspace != "ChatGPT" || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
