@@ -130,7 +130,7 @@ def export_payload() -> dict:
     return {"format": "local-mcp-test-data", "version": 1, "exported_at": datetime.now(timezone.utc).isoformat(), "tables": tables}
 
 
-def import_payload(payload: object) -> tuple[str, str]:
+def import_payload(payload: object) -> None:
     if not isinstance(payload, dict) or payload.get("format") != "local-mcp-test-data" or payload.get("version") != 1:
         raise ValueError("Choose a Local MCP Test JSON export (format version 1).")
     tables = payload.get("tables")
@@ -159,12 +159,8 @@ def import_payload(payload: object) -> tuple[str, str]:
             rows = [tuple(row[column] for column in columns) for row in tables[name]]
             if rows:
                 db.executemany(f"INSERT INTO {name} ({column_sql}) VALUES ({placeholders})", rows)
-        db.execute("DELETE FROM extension_sessions")
-        db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL,installation_id=NULL WHERE id=1")
         db.commit()
-    code, expires = mcp_server.rotate_extension_pairing_code()
-    mcp_server.record_activity("data_imported", f"Imported {total_rows} rows; Chrome needs pairing again")
-    return code, expires
+    mcp_server.record_activity("data_imported", f"Imported {total_rows} rows")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -487,8 +483,8 @@ class Handler(BaseHTTPRequestHandler):
                 if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765"):
                     self.send_json(403, {"error": "pairing code can only be rotated from the local dashboard"})
                     return
-                code, expires = mcp_server.rotate_extension_pairing_code()
-                self.send_json(200, {"code": code, "expires_at": expires})
+                code = mcp_server.rotate_extension_pairing_code()
+                self.send_json(200, {"code": code})
                 return
             if path == "/api/data/clear":
                 origin = self.headers.get("Origin", "")
@@ -498,23 +494,19 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as db:
                     for table in ("event_queue", "subscriptions", "messages", "activity", "extension_inbox", "extension_outbox"):
                         db.execute(f"DELETE FROM {table}")
-                    db.execute("DELETE FROM extension_registrations")
-                    db.execute("DELETE FROM extension_sessions")
-                    db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL,installation_id=NULL WHERE id=1")
                     db.commit()
-                code, expires = mcp_server.rotate_extension_pairing_code()
-                mcp_server.record_activity("data_cleared", "Local messages, events, extension history, and activity were cleared; Chrome needs pairing again")
+                mcp_server.record_activity("data_cleared", "Local messages, events, extension history, and activity were cleared")
                 backup_current_database()
-                self.send_json(200, {"cleared": True, "extension_unpaired": True, "pairing_code": code, "pairing_expires_at": expires})
+                self.send_json(200, {"cleared": True})
                 return
             if path == "/api/data/import":
                 origin = self.headers.get("Origin", "")
                 if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765"):
                     self.send_json(403, {"error": "data can only be imported from the local dashboard"})
                     return
-                code, expires = import_payload(payload)
+                import_payload(payload)
                 backup_current_database()
-                self.send_json(200, {"imported": True, "extension_unpaired": True, "pairing_code": code, "pairing_expires_at": expires})
+                self.send_json(200, {"imported": True})
                 return
             if path == "/api/server/stop":
                 origin = self.headers.get("Origin", "")
@@ -533,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                     code = payload.get("code") if isinstance(payload, dict) else None
                     token = mcp_server.pair_extension(code, mcp_server.extension_registration(origin, payload))
                     if not token:
-                        self.send_json(403, {"error": "pairing code is invalid, expired, or already used"})
+                        self.send_json(403, {"error": "pairing code is invalid or already used"})
                         return
                     self.send_json(200, {"token": token})
                     return

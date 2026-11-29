@@ -31,7 +31,6 @@ PROTOCOL_VERSION = "2025-03-26"
 EVENT_NAME = "test.message.created"
 _started_at = datetime.now(timezone.utc)
 _extension_pairing_code: str | None = None
-_extension_pairing_expires: str | None = None
 
 log_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LocalMcpTest"
 log_dir.mkdir(parents=True, exist_ok=True)
@@ -126,20 +125,19 @@ def init_db() -> None:
         db.commit()
 
 
-def rotate_extension_pairing_code() -> tuple[str, str]:
-    global _extension_pairing_code, _extension_pairing_expires
+def rotate_extension_pairing_code() -> str:
+    global _extension_pairing_code
     code = secrets.token_urlsafe(9)
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     digest = hashlib.sha256(code.encode()).hexdigest()
     with db_connect() as db:
-        db.execute("UPDATE extension_auth SET pairing_hash=?,pairing_expires=?,pairing_used=0 WHERE id=1", (digest, expires))
+        db.execute("UPDATE extension_auth SET pairing_hash=?,pairing_expires=NULL,pairing_used=0 WHERE id=1", (digest,))
         db.commit()
-    _extension_pairing_code, _extension_pairing_expires = code, expires
-    return code, expires
+    _extension_pairing_code = code
+    return code
 
 
 def extension_pairing_info() -> dict[str, str | None]:
-    return {"code": _extension_pairing_code, "expires_at": _extension_pairing_expires}
+    return {"code": _extension_pairing_code}
 
 
 def extension_registration(origin: str, payload: Any) -> tuple[str, str, str] | None:
@@ -177,8 +175,8 @@ def pair_extension(code: str, registration=None) -> str | None:
     token = secrets.token_urlsafe(32)
     with db_connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT pairing_hash,pairing_expires,pairing_used FROM extension_auth WHERE id=1").fetchone()
-        if not row or row[2] or not row[0] or not hmac.compare_digest(row[0], digest) or not row[1] or row[1] < now:
+        row = db.execute("SELECT pairing_hash,pairing_used FROM extension_auth WHERE id=1").fetchone()
+        if not row or row[1] or not row[0] or not hmac.compare_digest(row[0], digest):
             return None
         db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL WHERE id=1")
         db.execute("""INSERT INTO extension_sessions(installation_id,token_hash,paired_at,last_seen,heartbeat_at)

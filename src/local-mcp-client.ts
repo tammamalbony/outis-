@@ -9,19 +9,28 @@ const installationKey = 'agentsync.localMcp.installation.v1';
 const sentRepliesKey='agentsync.localMcp.sentChatReplies.v1';
 const uploads=new Map<string,Promise<{itemId:number;duplicate:boolean}|undefined>>();
 
+let installationRequest: Promise<string> | undefined;
+
+export function localMcpInstallationId(): Promise<string> {
+  installationRequest ??= (async () => {
+    const stored = (await browser.storage.local.get(installationKey))[installationKey];
+    if (typeof stored === 'string') return stored;
+    const installation = crypto.randomUUID();
+    await browser.storage.local.set({[installationKey]: installation});
+    return installation;
+  })().finally(() => { installationRequest = undefined; });
+  return installationRequest;
+}
+
 let heartbeatRequest: Promise<void> | undefined;
 
 export function sendLocalMcpHeartbeat(): Promise<void> {
   if (heartbeatRequest) return heartbeatRequest;
   heartbeatRequest = (async () => {
-    const stored = await browser.storage.local.get([localMcpTokenKey, installationKey]);
+    const stored = await browser.storage.local.get(localMcpTokenKey);
     const token = stored[localMcpTokenKey];
     if (typeof token !== 'string' || !token) return;
-    let installation = stored[installationKey];
-    if (typeof installation !== 'string') {
-      installation = crypto.randomUUID();
-      await browser.storage.local.set({[installationKey]: installation});
-    }
+    const installation = await localMcpInstallationId();
     const response = await fetch(api + '/api/extension/heartbeat', {
       method: 'POST',
       headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},

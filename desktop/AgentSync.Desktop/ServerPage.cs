@@ -311,7 +311,7 @@ public partial class MainWindow
         currentPairingCode = code;
         serverPairing = string.IsNullOrEmpty(code)
             ? "There is no active pairing code. Select New code to generate one."
-            : $"Pairing code  {code}    ·    Expires {ReadText(result, "expires_at")}";
+            : $"Pairing code  {code}";
         Feedback.Text = "Pairing status updated.";
     }
 
@@ -323,8 +323,8 @@ public partial class MainWindow
             var result = await serverConnection.ExtensionRegistrations(endpoint);
             if (statusClosed || endpoint != ServerEndpoint()) return true;
 
-            var paired = result.GetProperty("extensions").EnumerateArray()
-                .Where(row => row.GetProperty("active").GetBoolean()).ToArray();
+            var registrations = result.GetProperty("extensions").EnumerateArray().ToArray();
+            var paired = registrations.Where(row => row.GetProperty("active").GetBoolean()).ToArray();
             var connectedCount = paired.Count(IsExtensionConnected);
             SetSignal("Chrome extension", paired.Length == 0 ? "Not paired" :
                 $"{connectedCount} of {paired.Length} connected",
@@ -357,7 +357,7 @@ public partial class MainWindow
                 remove.Margin = new Thickness(0, 0, 6, 6);
                 buttons.Children.Add(remove);
             }
-            var rows = paired.Select(row =>
+            var rows = registrations.Select(row =>
                 {
                     var lastSeen = ReadText(row, "last_seen");
                     var connected = IsExtensionConnected(row);
@@ -366,11 +366,12 @@ public partial class MainWindow
                         ReadText(row, "installation_id") ?? "Legacy installation",
                         ReadText(row, "extension_id") ?? "—",
                         ReadText(row, "version") ?? "—",
-                        connected ? "Connected" : "Paired · no recent contact",
+                        !row.GetProperty("active").GetBoolean() ? "Unpaired" :
+                            connected ? "Connected" : "Paired · no recent contact",
                         DateTimeOffset.TryParse(lastSeen, out var time) ? time.ToLocalTime().ToString("g") : "—"
                     };
                 }).ToArray();
-            view.Content = rows.Length == 0 ? Text("No extensions paired.", 13, Muted) :
+            view.Content = rows.Length == 0 ? Text("No extensions registered.", 13, Muted) :
                 Stack(Table(["Installation", "Extension ID", "Version", "Status", "Last contact"], rows), buttons);
             return true;
         }
