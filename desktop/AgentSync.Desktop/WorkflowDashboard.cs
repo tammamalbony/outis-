@@ -34,6 +34,7 @@ public partial class MainWindow
     private readonly HashSet<string> expandedWorkflowStatus = [];
     private TextBox? workflowCommands;
     private Button? runWorkflowCommand;
+    private Button? deleteWorkflow;
     private Button? runA0ActiveTask;
     private Button? reviewA0Round;
     private Button? runA0Closeout;
@@ -115,6 +116,9 @@ public partial class MainWindow
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
+        deleteWorkflow = DashboardAction("Delete workflow", "\uE74D", async () => await DeleteSelectedWorkflowAsync());
+        deleteWorkflow.ToolTip = "Delete a queued or ended workflow from the server.";
+        buttons.Children.Add(deleteWorkflow);
         var advancedActions = new WrapPanel();
         runA0ActiveTask = DashboardAction("Plan active task", "\uE9D5", async () => await RunSelectedA0ActiveTaskAsync());
         reviewA0Round = DashboardAction("Review round", "\uE8F1", async () => await ReviewSelectedA0RoundAsync());
@@ -152,6 +156,9 @@ public partial class MainWindow
 
     private void SetWorkflowActions(bool enabled)
     {
+        if (deleteWorkflow is not null)
+            deleteWorkflow.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl &&
+                selectedWorkflowState is ("QUEUED" or "COMPLETED" or "FAILED" or "CANCELLED");
         foreach (var button in workflowActions)
             button.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && ((string)button.Tag switch
             {
@@ -328,6 +335,26 @@ public partial class MainWindow
             }
             finally { if (draft) openingChat = false; }
         });
+    }
+
+    private async Task DeleteSelectedWorkflowAsync()
+    {
+        if (workflowBusy || selectedWorkflowId is not { } id || selectedWorkflowVersion is not { } version) return;
+        var label = (workflowSelector?.SelectedItem as WorkflowChoice)?.Label ?? id;
+        if (MessageBox.Show(this, $"Permanently delete “{label}” (workflow {id}) and its server history? ChatGPT conversations and GitHub work are kept.",
+            "Delete workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            var result = await client.CallAsync("delete_workflow", new
+            {
+                workflowId = id, expectedVersion = version, idempotencyKey = Guid.NewGuid().ToString("N")
+            }, workflowShutdown.Token);
+            if (!IsTrue(result, "deleted")) throw new IOException("The server did not confirm deletion.");
+            selectedWorkflowId = null;
+            expandedWorkflowStatus.Remove(id);
+            Feedback.Text = "Workflow deleted.";
+        });
+        await RefreshWorkflowsAsync(true);
     }
 
     private async Task ControlSelectedWorkflowAsync(string action)

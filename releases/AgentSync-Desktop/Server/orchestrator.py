@@ -1881,7 +1881,39 @@ def coordinator_review(db, client, body):
     return {"reportId": payload["reportId"]}
 
 
+def delete_workflow(db, client, body):
+    fields(body, ("workflowId", "expectedVersion", "idempotencyKey"))
+    workflow_id = string(body["workflowId"], "workflowId")
+    w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
+    need(client["kind"] == "DESKTOP" and w and (w["desktop"] == client["id"] or w["state"] == "QUEUED"),
+         "workflowId", "Desktop workflow access required", "FORBIDDEN", 403)
+    expected(w, body)
+    need(w["state"] in ("QUEUED", "COMPLETED", "FAILED", "CANCELLED"),
+         "workflowId", "Stop the workflow before deleting it", "CONFLICT", 409)
+    for table, column, owner in (
+        ("v2_reply_deliveries", "command_id", "v2_commands"),
+        ("v2_command_execution", "command_id", "v2_commands"),
+        ("v2_prompt_blocker", "prompt_id", "v2_prompts"),
+        ("v2_prompt_links", "prompt_id", "v2_prompts"),
+        ("v2_blocker_context", "blocker_id", "v2_blockers"),
+        ("v2_round_reservations", "task_id", "v2_tasks"),
+        ("v2_task_cleanup", "cleanup_id", "v2_cleanup"),
+    ):
+        db.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM {owner} WHERE workflow_id=?)", (workflow_id,))
+    for table in (
+        "v2_inputs", "v2_tasks", "v2_commands", "v2_events", "v2_reservations", "v2_messages", "v2_records",
+        "v2_blockers", "v2_agents", "v2_conversations", "v2_prompts", "v2_responses", "v2_task_closures",
+        "v2_coordinator_replies", "v2_a0_inbox", "v2_verified_repository_setup", "v2_repository_ready",
+        "v2_rounds", "v2_executions", "v2_acceptance", "v2_repository_closeout", "v2_cleanup",
+    ):
+        db.execute(f"DELETE FROM {table} WHERE workflow_id=?", (workflow_id,))
+    db.execute("DELETE FROM v2_workflows WHERE id=?", (workflow_id,))
+    return {"deleted": True, "workflowId": workflow_id}
+
+
 def run(db, client, operation, body):
+    if operation == "delete_workflow":
+        return delete_workflow(db, client, body)
     if operation == "coordinator_review":
         return coordinator_review(db, client, body)
     if operation == "a0_report":
@@ -2181,7 +2213,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):
