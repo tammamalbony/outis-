@@ -21,9 +21,11 @@ public partial class MainWindow
     private bool serverBusy;
     private IReadOnlyList<ChromeProfile> chromeProfiles = [];
     private bool chromeProfilesScanned;
+    private ContentControl? extensionConnections;
 
     private void ServerPage()
     {
+        extensionConnections = null;
         var tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
         foreach (var name in new[] { "Overview", "Connections", "Reports" })
         {
@@ -55,6 +57,12 @@ public partial class MainWindow
                     ServerAction("Start server", StartLocalServer, true), stopServer);
                 break;
             case "Connections":
+                extensionConnections = new ContentControl
+                {
+                    Content = Text("Checking extension connections…", 13, Muted),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+                Section("Extension connections", extensionConnections);
                 Section("One-click readiness",
                     Text("Keep Chrome open with AgentSync paired. This checks the local server, the Chrome extension, the Desktop connection, and the bundled MCP plugin. See Reports for the result of each check.", 14, Muted),
                     ServerAction("Check readiness", () => CheckServer(true), true));
@@ -71,7 +79,7 @@ public partial class MainWindow
                         ? "No Chrome profiles were found in the standard Chrome user-data folder."
                         : $"Found {chromeProfiles.Count(profile => profile.HasAgentSync)} profile(s) with AgentSync across {chromeProfiles.Count} Chrome profile(s).";
                 Section("Chrome profiles", Stack(Text(profileSummary, 14, Muted),
-                    Text("Profile discovery checks Chrome’s standard local profile folders. The bridge currently keeps one active extension pairing per server.", 12, Muted),
+                    Text("Profile discovery checks Chrome’s standard local profile folders.", 12, Muted),
                     chromeProfiles.Count == 0 ? Text(chromeProfilesScanned ? "No profiles detected." : "Profiles have not been scanned yet.", 13, Muted)
                     : Table(["Profile", "Folder", "AgentSync", "Extension ID"], chromeProfiles.Select(profile =>
                         new[] { profile.Name, profile.Directory, profile.HasAgentSync ? "Installed" : "Not found", profile.ExtensionId ?? "—" }))),
@@ -305,6 +313,39 @@ public partial class MainWindow
             ? "There is no active pairing code. Select New code to generate one."
             : $"Pairing code  {code}    ·    Expires {ReadText(result, "expires_at")}";
         Feedback.Text = "Pairing status updated.";
+    }
+
+    private async Task RefreshExtensionRegistrations(Uri endpoint)
+    {
+        if (current != "Server" || extensionConnections is not { } view) return;
+        try
+        {
+            var result = await serverConnection.ExtensionRegistrations(endpoint);
+            if (current != "Server" || extensionConnections != view || endpoint != ServerEndpoint()) return;
+
+            var rows = result.GetProperty("extensions").EnumerateArray()
+                .Where(row => row.GetProperty("active").GetBoolean())
+                .Select(row =>
+                {
+                    var lastSeen = ReadText(row, "last_seen");
+                    var connected = IsFresh(ReadText(row, "heartbeat_at"), 90) || IsFresh(lastSeen, 15);
+                    return new[]
+                    {
+                        ReadText(row, "installation_id") ?? "Legacy installation",
+                        ReadText(row, "extension_id") ?? "—",
+                        ReadText(row, "version") ?? "—",
+                        connected ? "Connected" : "Paired · no recent contact",
+                        DateTimeOffset.TryParse(lastSeen, out var time) ? time.ToLocalTime().ToString("g") : "—"
+                    };
+                }).ToArray();
+            view.Content = rows.Length == 0 ? Text("No extensions paired.", 13, Muted) :
+                Table(["Installation", "Extension ID", "Version", "Status", "Last contact"], rows);
+        }
+        catch (Exception error) when (IsConnectionError(error) || error is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            if (extensionConnections == view)
+                view.Content = Text("Extension connections unavailable.", 13, Muted);
+        }
     }
 
     private void RenderServer()

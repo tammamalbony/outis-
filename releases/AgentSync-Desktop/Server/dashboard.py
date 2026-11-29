@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 import server as mcp_server
 import workflow
+import orchestrator
 import test_repository_run
 
 HOST = "127.0.0.1"
@@ -158,6 +159,7 @@ def import_payload(payload: object) -> tuple[str, str]:
             rows = [tuple(row[column] for column in columns) for row in tables[name]]
             if rows:
                 db.executemany(f"INSERT INTO {name} ({column_sql}) VALUES ({placeholders})", rows)
+        db.execute("DELETE FROM extension_sessions")
         db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL,installation_id=NULL WHERE id=1")
         db.commit()
     code, expires = mcp_server.rotate_extension_pairing_code()
@@ -248,13 +250,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "invalid diagnostics nonce"})
                 return
             with connect() as db:
-                extension = db.execute("SELECT token_hash,last_seen,heartbeat_at FROM extension_auth WHERE id=1").fetchone()
+                extension = db.execute("SELECT COUNT(*) AS paired,MAX(last_seen) AS last_seen,MAX(heartbeat_at) AS heartbeat_at FROM extension_sessions").fetchone()
                 mcp_heartbeat = latest_mcp_heartbeat(db)
                 probe = db.execute("SELECT acknowledged FROM extension_outbox WHERE name=? AND kind=?", (nonce, "connection-check")).fetchone()
             self.send_json(200, {"name": mcp_server.SERVER_NAME, "nonce": nonce,
                 "mcp_last_seen": mcp_heartbeat,
                 "desktop_last_seen": Handler.desktop_contact.isoformat() if Handler.desktop_contact else None,
-                "paired": bool(extension and extension["token_hash"]),
+                "paired": bool(extension and extension["paired"]),
                 "extension_last_seen": extension["last_seen"] if extension else None,
                 "extension_heartbeat_at": extension["heartbeat_at"] if extension else None,
                 "probe": ("acknowledged" if probe["acknowledged"] else "waiting") if probe else None})
@@ -295,16 +297,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(403, {"error": "registrations are available from the local dashboard only"})
                 return
             with connect() as db:
-                active = db.execute("""SELECT installation_id,paired_at,last_seen,heartbeat_at FROM extension_auth
-                    WHERE id=1 AND token_hash IS NOT NULL""").fetchone()
-                extensions = [dict(row) for row in db.execute("""SELECT installation_id,extension_id,version,
-                    paired_at,last_seen,heartbeat_at,diagnostic_at FROM extension_registrations
-                    ORDER BY last_seen DESC""")]
+                extensions = [dict(row) for row in db.execute("""SELECT r.installation_id,r.extension_id,r.version,
+                    r.paired_at,r.last_seen AS last_seen,r.heartbeat_at,r.diagnostic_at,s.installation_id IS NOT NULL AS active
+                    FROM extension_registrations r LEFT JOIN extension_sessions s USING (installation_id)
+                    UNION ALL SELECT NULL,NULL,NULL,s.paired_at,s.last_seen,s.heartbeat_at,NULL,1
+                    FROM extension_sessions s LEFT JOIN extension_registrations r USING (installation_id)
+                    WHERE r.installation_id IS NULL ORDER BY last_seen DESC""")]
             for row in extensions:
-                row["active"] = bool(active and active["installation_id"] == row["installation_id"])
-            if active and active["installation_id"] is None:
-                extensions.insert(0, {**dict(active), "active": True})
-            self.send_json(200, {"extensions": extensions, "active_pairing_limit": 1})
+                row["active"] = bool(row["active"])
+            self.send_json(200, {"extensions": extensions})
             return
         if path != "/api/status":
             self.send_json(404, {"error": "not found"})
@@ -317,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
             activity = db.execute("SELECT occurred_at,action,detail FROM activity WHERE action!='server_heartbeat' ORDER BY id DESC LIMIT 15").fetchall()
             event_counts = {r[0]: r[1] for r in db.execute("SELECT delivery_status,COUNT(*) FROM event_queue GROUP BY delivery_status")}
             active_subs = db.execute("SELECT COUNT(*) FROM subscriptions WHERE active=1 AND expires_at>?", (now.isoformat(),)).fetchone()[0]
-            extension_auth = db.execute("SELECT token_hash,paired_at,last_seen,heartbeat_at FROM extension_auth WHERE id=1").fetchone()
+            extension_auth = db.execute("SELECT COUNT(*),MAX(paired_at),MAX(last_seen),MAX(heartbeat_at) FROM extension_sessions").fetchone()
             extension_pending = db.execute("SELECT COUNT(*) FROM extension_outbox WHERE acknowledged=0").fetchone()[0]
             extension_received = db.execute("SELECT COUNT(*) FROM extension_inbox").fetchone()[0]
         online = False
@@ -337,10 +338,53 @@ class Handler(BaseHTTPRequestHandler):
             "activity": activity_items,
         })
 
+    def handle_v2(self, path: str) -> None:
+        origin = self.headers.get("Origin", "")
+        if origin and not self.is_extension_origin(origin):
+            self.send_json(403, {"ok": False, "error": {"code": "FORBIDDEN", "path": "origin", "message": "Local application required"}})
+            return
+        def fail(code, name, field, message):
+            self.send_json(code, {"ok": False, "error": {"code": name, "path": field, "message": message}})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 300 * 1024:
+                fail(413, "REQUEST_SIZE", "$", "Invalid request size")
+                return
+            if self.headers.get("Transfer-Encoding"):
+                fail(400, "INVALID", "$", "Transfer encoding not supported")
+                return
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                fail(415, "INVALID", "$", "Expected application/json")
+                return
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                fail(400, "INVALID", "$", "Incomplete body")
+                return
+            def unique_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("Duplicate JSON field")
+                    result[key] = value
+                return result
+            payload = json.loads(raw, object_pairs_hook=unique_pairs)
+            operation = path.removeprefix("/api/v2/")
+            result = orchestrator.dispatch(DB, operation, payload, self.extension_token())
+            self.send_json(200, result)
+        except orchestrator.Rejected as error:
+            self.send_json(error.status, {"ok": False, "error": error.error})
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            fail(400, "INVALID", "$", "Invalid request")
+        except (sqlite3.Error, RuntimeError):
+            fail(503, "UNAVAILABLE", "$", "Server state unavailable")
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if not self.local_host():
             self.send_json(403, {"error": "local requests only"})
+            return
+        if path.startswith("/api/v2/"):
+            self.handle_v2(path)
             return
         length = int(self.headers.get("Content-Length", "0"))
         if length > (25 * 1024 * 1024 if path == "/api/data/import" else 300 * 1024):
@@ -377,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid diagnostics nonce")
                 now = datetime.now(timezone.utc)
                 with connect() as db:
-                    paired = db.execute("SELECT token_hash FROM extension_auth WHERE id=1").fetchone()
+                    paired = db.execute("SELECT 1 FROM extension_sessions LIMIT 1").fetchone()
                     if not paired or not paired[0]:
                         self.send_json(409, {"error": "extension is not paired"})
                         return
@@ -404,6 +448,7 @@ class Handler(BaseHTTPRequestHandler):
                     for table in ("event_queue", "subscriptions", "messages", "activity", "extension_inbox", "extension_outbox"):
                         db.execute(f"DELETE FROM {table}")
                     db.execute("DELETE FROM extension_registrations")
+                    db.execute("DELETE FROM extension_sessions")
                     db.execute("UPDATE extension_auth SET pairing_hash=NULL,pairing_expires=NULL,pairing_used=1,token_hash=NULL,paired_at=NULL,last_seen=NULL,heartbeat_at=NULL,installation_id=NULL WHERE id=1")
                     db.commit()
                 code, expires = mcp_server.rotate_extension_pairing_code()
@@ -506,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
                         placeholders = ",".join("?" for _ in ids)
                         with connect() as db:
                             db.execute("BEGIN IMMEDIATE")
-                            active = db.execute("SELECT 1 FROM extension_auth WHERE id=1 AND token_hash=?",
+                            active = db.execute("SELECT 1 FROM extension_sessions WHERE token_hash=?",
                                 (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
                             if not active:
                                 self.send_json(401, {"error": "extension is not paired"})
@@ -516,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
                                 ids).fetchone()
                             if replied:
                                 db.execute("""UPDATE extension_registrations SET diagnostic_at=?
-                                    WHERE installation_id=(SELECT installation_id FROM extension_auth WHERE id=1 AND token_hash=?)""",
+                                    WHERE installation_id=(SELECT installation_id FROM extension_sessions WHERE token_hash=?)""",
                                     (datetime.now(timezone.utc).isoformat(), hashlib.sha256(token.encode()).hexdigest()))
                             db.execute(f"UPDATE extension_outbox SET acknowledged=1 WHERE id IN ({placeholders})", ids)
                             db.commit()

@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import workflow
+import orchestrator as v2
 
 SERVER_NAME = "AgentSync Desktop MCP"
 SERVER_VERSION = "0.4.3"
@@ -43,6 +44,13 @@ logging.basicConfig(
 log = logging.getLogger("local-mcp-test")
 
 TOOLS = [
+    {
+        "name": "agentsync_v2",
+        "description": "Use the AgentSync v2 server through a process-bound Desktop credential. This is not A0 conversation authentication; only enable when the host trusts every chat with access to this MCP process. Never include tokens in tool arguments or prompts.",
+        "inputSchema": {"type": "object", "properties": {
+            "operation": {"type": "string", "enum": ["heartbeat", "workflows", "commands", "ack", "reserve", "record", "read_record", "message", "status", "active_task", "summary", "conversation", "lease"]},
+            "arguments": {"type": "object"}}, "required": ["operation", "arguments"], "additionalProperties": False},
+    },
     {
         "name": "get_a0_task",
         "description": "Get the current first task for the exact registered A0 Desktop chat. The server releases it after Desktop records initialization and A0 confirms repository readiness.",
@@ -106,6 +114,15 @@ def init_db() -> None:
             paired_at TEXT NOT NULL, last_seen TEXT NOT NULL, heartbeat_at TEXT, diagnostic_at TEXT
         )""")
         db.execute("INSERT OR IGNORE INTO extension_auth(id,pairing_used) VALUES(1,1)")
+        db.execute("""CREATE TABLE IF NOT EXISTS extension_sessions (
+            installation_id TEXT NOT NULL PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+            paired_at TEXT NOT NULL, last_seen TEXT NOT NULL, heartbeat_at TEXT
+        )""")
+        db.execute("""INSERT OR IGNORE INTO extension_sessions
+            SELECT COALESCE(installation_id,''), token_hash, paired_at, last_seen, heartbeat_at
+            FROM extension_auth WHERE id=1 AND token_hash IS NOT NULL""")
+        db.execute("""UPDATE extension_auth SET token_hash=NULL,paired_at=NULL,last_seen=NULL,
+            heartbeat_at=NULL,installation_id=NULL WHERE id=1 AND token_hash IS NOT NULL""")
         db.commit()
 
 
@@ -163,8 +180,11 @@ def pair_extension(code: str, registration=None) -> str | None:
         row = db.execute("SELECT pairing_hash,pairing_expires,pairing_used FROM extension_auth WHERE id=1").fetchone()
         if not row or row[2] or not row[0] or not hmac.compare_digest(row[0], digest) or not row[1] or row[1] < now:
             return None
-        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=?,heartbeat_at=NULL,installation_id=? WHERE id=1",
-            (hashlib.sha256(token.encode()).hexdigest(), now, now, registration[0] if registration else None))
+        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL WHERE id=1")
+        db.execute("""INSERT INTO extension_sessions(installation_id,token_hash,paired_at,last_seen,heartbeat_at)
+            VALUES (?,?,?,?,NULL) ON CONFLICT(installation_id) DO UPDATE SET
+            token_hash=excluded.token_hash,paired_at=excluded.paired_at,last_seen=excluded.last_seen,heartbeat_at=NULL""",
+            (registration[0] if registration else "", hashlib.sha256(token.encode()).hexdigest(), now, now))
         if registration:
             save_extension_registration(db, registration, now, now, new_pairing=True)
         db.commit()
@@ -178,21 +198,24 @@ def authorize_extension(token: str, *, heartbeat: bool = False, registration=Non
     now = datetime.now(timezone.utc).isoformat()
     with db_connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT token_hash,installation_id,paired_at FROM extension_auth WHERE id=1").fetchone()
-        if not row or not row[0] or not hmac.compare_digest(row[0], digest):
+        row = db.execute("SELECT installation_id,paired_at FROM extension_sessions WHERE token_hash=?", (digest,)).fetchone()
+        if not row:
             return False
-        installation = row[1]
+        installation, paired_at = row
         if heartbeat and registration:
-            if installation is not None and installation != registration[0]:
+            if installation and installation != registration[0]:
                 return False
-            installation = registration[0]
-            save_extension_registration(db, registration, now, row[2] or now, now)
+            if not installation:
+                if db.execute("SELECT 1 FROM extension_sessions WHERE installation_id=?", (registration[0],)).fetchone():
+                    return False
+                installation = registration[0]
+            save_extension_registration(db, registration, now, paired_at, now)
         elif installation:
             db.execute("""UPDATE extension_registrations SET last_seen=?,
                 heartbeat_at=COALESCE(?,heartbeat_at) WHERE installation_id=?""",
                 (now, now if heartbeat else None, installation))
-        db.execute("""UPDATE extension_auth SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at),
-            installation_id=? WHERE id=1""", (now, now if heartbeat else None, installation))
+        db.execute("""UPDATE extension_sessions SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at),
+            installation_id=? WHERE token_hash=?""", (now, now if heartbeat else None, installation, digest))
         return True
 
 
@@ -236,6 +259,29 @@ def text_result(value: str, is_error: bool = False) -> dict[str, Any]:
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "agentsync_v2":
+        token = os.environ.get("AGENTSYNC_V2_DESKTOP_TOKEN")
+        trusted_boundary = os.environ.get("AGENTSYNC_V2_MCP_TRUSTED_LOCAL_BOUNDARY") == "1"
+        operation = arguments.get("operation")
+        body = arguments.get("arguments")
+        if not token or not trusted_boundary:
+            return text_result("AgentSync v2 MCP is disabled. Configure a Desktop token and explicitly enable the local trusted-process boundary; this does not bind a tool call to a specific A0 conversation.", is_error=True)
+        if not isinstance(body, dict):
+            return text_result("arguments must be an object", is_error=True)
+        if operation == "message" and isinstance(body.get("message"), dict) and body["message"].get("type") in ("USER_DECISION", "CLEANUP_RESULT"):
+            return text_result("This operation requires the authorized local operator or owning conversation client.", is_error=True)
+        try:
+            # The process-bound token is not part of the MCP schema or prompt.
+            # Enforce role at the adapter edge so a misconfigured extension token
+            # cannot turn this into an extension-facing tool.
+            with v2.transaction(database_path) as db:
+                client = v2.auth(db, token)
+                v2.need(client["kind"] == "DESKTOP", "credential", "Desktop credential required", "FORBIDDEN", 403)
+            result = v2.dispatch(database_path, operation, body, token)
+            return text_result(json.dumps(result, ensure_ascii=False))
+        except (v2.Rejected, sqlite3.Error, ValueError, TypeError) as error:
+            detail = error.error if isinstance(error, v2.Rejected) else str(error)
+            return text_result(json.dumps({"ok": False, "error": detail}, ensure_ascii=False), is_error=True)
     if name in ("get_a0_task", "confirm_a0_repository_ready"):
         try:
             confirmation = None
@@ -306,7 +352,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return text_result(json.dumps({"items": items, "next_after_id": items[-1]["id"] if items else after_id}, ensure_ascii=False))
     if name == "get_extension_status":
         with db_connect() as db:
-            auth = db.execute("SELECT token_hash,paired_at,last_seen FROM extension_auth WHERE id=1").fetchone()
+            auth = db.execute("SELECT COUNT(*),MAX(paired_at),MAX(last_seen) FROM extension_sessions").fetchone()
             pending = db.execute("SELECT COUNT(*) FROM extension_outbox WHERE acknowledged=0").fetchone()[0]
             received = db.execute("SELECT COUNT(*) FROM extension_inbox").fetchone()[0]
         status = {"paired": bool(auth and auth[0]), "paired_at": auth[1] if auth else None, "last_seen": auth[2] if auth else None, "pending_outbound": pending, "received_items": received}
@@ -505,7 +551,9 @@ def handle(request: dict[str, Any]) -> None:
     elif method == "ping":
         response(request_id, {})
     elif method == "tools/list":
-        response(request_id, {"tools": TOOLS})
+        enabled = bool(os.environ.get("AGENTSYNC_V2_DESKTOP_TOKEN")) and os.environ.get("AGENTSYNC_V2_MCP_TRUSTED_LOCAL_BOUNDARY") == "1"
+        tools = TOOLS if enabled else [tool for tool in TOOLS if tool["name"] != "agentsync_v2"]
+        response(request_id, {"tools": tools})
     elif method == "events/list":
         response(request_id, {"events": EVENTS})
     elif method == "events/subscribe":

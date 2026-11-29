@@ -82,6 +82,9 @@ internal sealed class ServerConnection
     public Task<JsonElement> CheckMcpPlugin(Uri endpoint) =>
         Request(endpoint, "/api/diagnostics/mcp", new { }, timeoutSeconds: 6);
 
+    public Task<JsonElement> ExtensionRegistrations(Uri endpoint) =>
+        Request(endpoint, "/api/extension-registrations");
+
     public Task<JsonElement> PairingCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code");
     public Task<JsonElement> RotateCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code", new { });
 

@@ -197,6 +197,7 @@ public partial class MainWindow
             SetSignal("Chrome extension", extensionHeartbeat ? "Heartbeat detected" : recent ? "Recent contact · awaiting heartbeat" :
                 paired ? "Paired · no recent heartbeat" : "Not paired",
                 extensionHeartbeat || recent ? SignalTone.Positive : SignalTone.Warning);
+            await RefreshExtensionRegistrations(endpoint);
             try { await serverConnection.DesktopHeartbeat(endpoint); }
             catch (Exception error) when (IsConnectionError(error)) { /* Reachability is independent of heartbeat support. */ }
         }
@@ -217,6 +218,8 @@ public partial class MainWindow
 
     private void SetUnavailableConnections(string status)
     {
+        if (current == "Server" && extensionConnections is { } view)
+            view.Content = Text("Extension connections unavailable.", 13, Muted);
         startLocalServerButton.Visibility = status == "Offline" ? Visibility.Visible : Visibility.Collapsed;
         SetSignal("Local server", status, SignalTone.Error);
         SetSignal("MCP", "Unverified", SignalTone.Neutral);

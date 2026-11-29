@@ -114,6 +114,15 @@ def init_db() -> None:
             paired_at TEXT NOT NULL, last_seen TEXT NOT NULL, heartbeat_at TEXT, diagnostic_at TEXT
         )""")
         db.execute("INSERT OR IGNORE INTO extension_auth(id,pairing_used) VALUES(1,1)")
+        db.execute("""CREATE TABLE IF NOT EXISTS extension_sessions (
+            installation_id TEXT NOT NULL PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+            paired_at TEXT NOT NULL, last_seen TEXT NOT NULL, heartbeat_at TEXT
+        )""")
+        db.execute("""INSERT OR IGNORE INTO extension_sessions
+            SELECT COALESCE(installation_id,''), token_hash, paired_at, last_seen, heartbeat_at
+            FROM extension_auth WHERE id=1 AND token_hash IS NOT NULL""")
+        db.execute("""UPDATE extension_auth SET token_hash=NULL,paired_at=NULL,last_seen=NULL,
+            heartbeat_at=NULL,installation_id=NULL WHERE id=1 AND token_hash IS NOT NULL""")
         db.commit()
 
 
@@ -171,8 +180,11 @@ def pair_extension(code: str, registration=None) -> str | None:
         row = db.execute("SELECT pairing_hash,pairing_expires,pairing_used FROM extension_auth WHERE id=1").fetchone()
         if not row or row[2] or not row[0] or not hmac.compare_digest(row[0], digest) or not row[1] or row[1] < now:
             return None
-        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL,token_hash=?,paired_at=?,last_seen=?,heartbeat_at=NULL,installation_id=? WHERE id=1",
-            (hashlib.sha256(token.encode()).hexdigest(), now, now, registration[0] if registration else None))
+        db.execute("UPDATE extension_auth SET pairing_used=1,pairing_hash=NULL WHERE id=1")
+        db.execute("""INSERT INTO extension_sessions(installation_id,token_hash,paired_at,last_seen,heartbeat_at)
+            VALUES (?,?,?,?,NULL) ON CONFLICT(installation_id) DO UPDATE SET
+            token_hash=excluded.token_hash,paired_at=excluded.paired_at,last_seen=excluded.last_seen,heartbeat_at=NULL""",
+            (registration[0] if registration else "", hashlib.sha256(token.encode()).hexdigest(), now, now))
         if registration:
             save_extension_registration(db, registration, now, now, new_pairing=True)
         db.commit()
@@ -186,21 +198,24 @@ def authorize_extension(token: str, *, heartbeat: bool = False, registration=Non
     now = datetime.now(timezone.utc).isoformat()
     with db_connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT token_hash,installation_id,paired_at FROM extension_auth WHERE id=1").fetchone()
-        if not row or not row[0] or not hmac.compare_digest(row[0], digest):
+        row = db.execute("SELECT installation_id,paired_at FROM extension_sessions WHERE token_hash=?", (digest,)).fetchone()
+        if not row:
             return False
-        installation = row[1]
+        installation, paired_at = row
         if heartbeat and registration:
-            if installation is not None and installation != registration[0]:
+            if installation and installation != registration[0]:
                 return False
-            installation = registration[0]
-            save_extension_registration(db, registration, now, row[2] or now, now)
+            if not installation:
+                if db.execute("SELECT 1 FROM extension_sessions WHERE installation_id=?", (registration[0],)).fetchone():
+                    return False
+                installation = registration[0]
+            save_extension_registration(db, registration, now, paired_at, now)
         elif installation:
             db.execute("""UPDATE extension_registrations SET last_seen=?,
                 heartbeat_at=COALESCE(?,heartbeat_at) WHERE installation_id=?""",
                 (now, now if heartbeat else None, installation))
-        db.execute("""UPDATE extension_auth SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at),
-            installation_id=? WHERE id=1""", (now, now if heartbeat else None, installation))
+        db.execute("""UPDATE extension_sessions SET last_seen=?,heartbeat_at=COALESCE(?,heartbeat_at),
+            installation_id=? WHERE token_hash=?""", (now, now if heartbeat else None, installation, digest))
         return True
 
 
@@ -337,7 +352,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return text_result(json.dumps({"items": items, "next_after_id": items[-1]["id"] if items else after_id}, ensure_ascii=False))
     if name == "get_extension_status":
         with db_connect() as db:
-            auth = db.execute("SELECT token_hash,paired_at,last_seen FROM extension_auth WHERE id=1").fetchone()
+            auth = db.execute("SELECT COUNT(*),MAX(paired_at),MAX(last_seen) FROM extension_sessions").fetchone()
             pending = db.execute("SELECT COUNT(*) FROM extension_outbox WHERE acknowledged=0").fetchone()[0]
             received = db.execute("SELECT COUNT(*) FROM extension_inbox").fetchone()[0]
         status = {"paired": bool(auth and auth[0]), "paired_at": auth[1] if auth else None, "last_seen": auth[2] if auth else None, "pending_outbound": pending, "received_items": received}

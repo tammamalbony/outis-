@@ -4,7 +4,7 @@ The **Server** sidebar has Overview, Connections, and Reports tabs. **Live statu
 
 1. If the local server is offline, choose **Start server** in **Live status**. The same control is under **Server → Overview**. Python 3 and the Windows Python launcher (`py`) are required. The default endpoint is `http://127.0.0.1:8765`, which is also the address expected by the AgentSync Chrome extension.
 2. In **Connections**, select **New code** and **Copy code**. In the AgentSync extension, open **Local MCP bridge**, paste the code, and pair.
-3. Select **Scan Chrome profiles** to list Chrome profiles with AgentSync installed. The bridge currently has one active pairing per server; pairing another profile replaces the previous pairing.
+3. Select **Scan Chrome profiles** to list Chrome profiles with AgentSync installed. Generate a new single-use code for each installation. **Extension connections** shows every paired installation and its latest contact.
 4. Select **Run connection test**. Keep the extension panel open until the result appears in **Reports**.
 5. Use **Copy report** to share the timestamped steps. **Overview** shows the most recent diagram and whether an MCP process heartbeat was observed.
 6. Use **Stop server** to stop the verified local AgentSync HTTP server. Refresh status first if it was started from another window.
