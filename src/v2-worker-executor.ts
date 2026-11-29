@@ -1,0 +1,172 @@
+import type {ClientIdentity, PromptCommand, WorkerServerPort, RawCapture, ResponseReceipt, DispatchGrant, SubmissionEvidence} from './v2-worker-port';
+export type WorkerPage = {
+  tabId: number; url: string; state: 'NEW'|'IDLE'|'GENERATING'|'UNKNOWN'|'BLOCKED';
+  draft: boolean; latestUser: string; latestUserId: string;
+  reply: string; replyId: string; replyAfterUser: boolean; complete: boolean;
+  observedAt: string;
+};
+export interface WorkerBrowserPort {
+  // A fresh tab must not be reused from unrelated browser history.
+  prepare(command: PromptCommand): Promise<{tabId: number; url: string}>;
+  // Exactly one attempt; no automatic retry, navigation, reload or draft overwrite.
+  submit(command: PromptCommand, tabId: number, expectedUrl: string): Promise<void>;
+  // Reopen only a verified saved URL. A missing provisional tab is never replaced.
+  observe(command: PromptCommand, tabId: number, verifiedUrl?: string): Promise<WorkerPage>;
+}
+type Phase = 'PREPARED'|'OPENING'|'INTENDED'|'ATTEMPTED'|'CONFIRMED'|'CAPTURED'|'ACCEPTED'|'ACKED';
+export interface WorkerJournal {
+  command: PromptCommand;
+  phase: Phase;
+  tabId?: number;
+  url?: string;
+  baselineUserId?: string;
+  candidate?: {replyId: string; fingerprint: string; observedAt: string};
+  submission?: SubmissionEvidence;
+  capture?: RawCapture;
+  receipt?: ResponseReceipt;
+}
+export interface JournalPort {
+  get(promptId: string): Promise<WorkerJournal|undefined>;
+  put(value: WorkerJournal): Promise<void>;
+  list(): Promise<WorkerJournal[]>;
+}
+export async function fingerprint(body: string): Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))),
+    value => value.toString(16).padStart(2,'0')).join('');
+}
+const home = 'https://chatgpt.com/';
+export function exactConversation(raw: string): string {
+  const match = /^https:\/\/chatgpt\.com\/c\/([A-Za-z0-9-]+)\/?$/.exec(raw);
+  if (!match) throw new Error('Expected an exact verified ChatGPT conversation URL.');
+  return home+'c/'+match[1];
+}
+function commandIdentity(c: PromptCommand): string {
+  return JSON.stringify([c.commandId,c.workflowId,c.taskId,c.roundId,c.agentId,c.executionId,c.promptId,
+    c.conversationId,c.agentSlot,c.stage,c.ownerClientId,c.ownershipEpoch,c.promptFingerprint,c.prompt,c.instructionVersion]);
+}
+function assertCommand(c: PromptCommand, client: ClientIdentity) {
+  if (c.ownerClientId !== client.clientId || !/^A[1-5]$/.test(c.agentSlot) ||
+      !['A_INITIALIZE','B_INSTRUCTIONS','C_WORK','D_FOLLOW_UP','E_FINISH'].includes(c.stage) ||
+      !Number.isSafeInteger(c.ownershipEpoch) || c.ownershipEpoch < 1 ||
+      !Number.isSafeInteger(c.stateVersion) || c.stateVersion < 0 ||
+      ![c.commandId,c.workflowId,c.taskId,c.roundId,c.agentId,c.executionId,c.promptId,c.conversationId]
+        .every(id=>typeof id==='string' && !!id.trim()) ||
+      typeof c.prompt !== 'string' || !c.prompt.trim() || c.prompt.length>20_000 ||
+      !/^[a-f0-9]{64}$/.test(c.promptFingerprint)) throw new Error('Invalid or foreign worker command.');
+  if (c.stage!=='A_INITIALIZE' && !c.conversationUrl) throw new Error('Missing registered conversation.');
+  if(c.conversationUrl) exactConversation(c.conversationUrl);
+}
+function assertGrant(c: PromptCommand, grant: DispatchGrant, action: 'submit'|'observe') {
+  if(grant.commandId!==c.commandId || grant.ownerClientId!==c.ownerClientId ||
+     grant.ownershipEpoch!==c.ownershipEpoch || !Number.isSafeInteger(grant.stateVersion) ||
+     grant.stateVersion<c.stateVersion || !(Date.parse(grant.leaseExpiresAt)>Date.now()) ||
+     (action==='submit'?!grant.maySubmit:!grant.mayObserve)) throw new Error('Ownership, pause or lease fence rejected.');
+  if(c.conversationUrl && (!grant.conversationUrl ||
+      exactConversation(grant.conversationUrl)!==exactConversation(c.conversationUrl))) throw new Error('Conversation fence changed.');
+}
+const sameText = (a:string,b:string)=>a.replace(/\r\n/g,'\n')===b.replace(/\r\n/g,'\n');
+/**
+ * One bounded pass per command. The caller owns a single background runner.
+ * Server controls dispatch, dependency success and cursor advancement.
+ * A persisted ATTEMPTED phase is irreversible: only observation follows it.
+ */
+export class WorkerExecutor {
+  private busy = new Set<string>();
+  constructor(private server:WorkerServerPort, private browser:WorkerBrowserPort,
+    private journal:JournalPort, private stableMs=2500) {
+    if(!Number.isFinite(stableMs)||stableMs<1000) throw new Error('Invalid response stability interval.');
+  }
+  async step(client:ClientIdentity,c:PromptCommand):Promise<void> {
+    assertCommand(c,client);
+    if(this.busy.has(c.conversationId)) return;
+    this.busy.add(c.conversationId);
+    try {
+      if(await fingerprint(c.prompt)!==c.promptFingerprint) throw new Error('Prompt fingerprint mismatch.');
+      let j=await this.journal.get(c.promptId);
+      if(j && commandIdentity(j.command)!==commandIdentity(c)) throw new Error('Conflicting prompt replay; do not operate chat.');
+      if(j?.phase==='ACKED') return;
+      const other=(await this.journal.list()).find(item=>item.command.conversationId===c.conversationId &&
+        item.command.promptId!==c.promptId && item.phase!=='ACKED');
+      if(other) throw new Error('Previous conversation command is unresolved.');
+      if(!j){j={command:c,phase:'PREPARED'};await this.journal.put(j);}
+      const save=async()=>{await this.journal.put(j!);};
+      const authorize=async(action:'submit'|'observe')=>{
+        const g=await this.server.authorize(client,c);assertGrant(c,g,action);
+        if(j!.url&&j!.url!==home&&(!g.conversationUrl||exactConversation(g.conversationUrl)!==exactConversation(j!.url)))
+          throw new Error('Server does not authorize the saved provider URL.');
+      };
+      const report=async(reason:string)=>{
+        await this.server.reportRecovery(client,c,{action:'RECONCILE_WITHOUT_RESEND',outcome:'UNCERTAIN',
+          evidence:reason.slice(0,1000),retryAllowed:false},c.promptId+':recovery:'+await fingerprint(reason));
+      };
+      if(j.phase==='PREPARED'){
+        await authorize('submit');
+        // Persist the server intent before opening a tab or touching the composer.
+        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.command.leaseExpiresAt},c.promptId+':intent');
+        j.phase='OPENING';await save();
+        const target=await this.browser.prepare(c);
+        j.tabId=target.tabId;j.url=target.url;
+        j.phase='INTENDED';await save();
+      }
+      if(j.phase==='OPENING'){
+        await report('Tab creation interrupted before its reference was saved. Manual reconciliation required.');return;
+      }
+      if(j.phase==='INTENDED'){
+        await authorize('submit');
+        const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
+        if(page.draft || page.state!==(c.stage==='A_INITIALIZE'?'NEW':'IDLE') ||
+          (c.stage==='A_INITIALIZE'?(page.url!==home||!!page.latestUserId):exactConversation(page.url)!==j.url)){
+          await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
+        }
+        if(sameText(page.latestUser,c.prompt)) {await report('Prompt is already present without recorded attempt; manual reconciliation required.');return;}
+        j.baselineUserId=page.latestUserId;
+        // Save before any click; after a crash we never automatically resend.
+        j.phase='ATTEMPTED';await save();
+        await authorize('submit');
+        try {await this.browser.submit(c,j.tabId!,j.url!);}
+        catch {await report('External submission result is uncertain; inspect exact last user message.');}
+        return;
+      }
+      if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){
+        await authorize('observe');
+        const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
+        if(!sameText(page.latestUser,c.prompt)||!page.latestUserId||page.latestUserId===j.baselineUserId){
+          if(page.state==='GENERATING') return; // provisional stop-control evidence, not a confirmed send
+          await report('Latest user message does not prove the recorded prompt was submitted.');return;
+        }
+        const url=exactConversation(page.url);
+        if(j.url!==home&&j.url!==url) throw new Error('Unexpected conversation navigation.');
+        if(j.phase==='ATTEMPTED'){
+          if(c.stage==='A_INITIALIZE') await this.server.bindConversation(client,c,url,c.promptId+':bind');
+          j.url=url;
+          if(!j.submission){j.submission={state:'CONFIRMED',observedAt:page.observedAt,conversationUrl:url};await save();}
+          await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
+          j.phase='CONFIRMED';await save();
+        }
+        if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
+          if(j.candidate){delete j.candidate;await save();}
+          return;
+        }
+        const hash=await fingerprint(page.reply);
+        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
+          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
+        }
+        if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
+        j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
+        j.phase='CAPTURED';await save();
+      }
+      if(j.phase==='CAPTURED'){
+        await authorize('observe');
+        const receipt=await this.server.storeResponse(client,c,j.capture!,c.promptId+':response');
+        if(!receipt.responseRef||receipt.fingerprint!==j.capture!.fingerprint) throw new Error('Response receipt mismatch.');
+        j.receipt=receipt;await save();
+        await this.server.acceptResponse(client,c,receipt,c.promptId+':accept');
+        j.phase='ACCEPTED';await save();
+      }
+      if(j.phase==='ACCEPTED'){
+        await this.server.ackCommand(client,c,c.promptId+':ack');
+        j.phase='ACKED';await save();
+      }
+    } finally {this.busy.delete(c.conversationId);}
+  }
+}
