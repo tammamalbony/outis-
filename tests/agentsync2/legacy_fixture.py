@@ -4,6 +4,7 @@ DDL is from main a6f5e7b, workflow.py:connect and server.py:init_db.
 Legacy input is intentionally not assumed to be authorized canonical v2 state.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -26,7 +27,7 @@ def seed(path):
     with path.open("xb"):
         pass
     try:
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.executescript("""
                 CREATE TABLE workflow_batches (id TEXT PRIMARY KEY, body TEXT NOT NULL);
                 CREATE TABLE workflow_desktop_chats (
@@ -91,7 +92,7 @@ def seed(path):
 def snapshot(path):
     """Read-only logical baseline: use before migration, not as an assumed v2 schema."""
     uri = Path(path).resolve().as_uri() + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as db:
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         return {
             "batches": db.execute("SELECT id,body FROM workflow_batches ORDER BY id").fetchall(),
             "chats": db.execute("SELECT * FROM workflow_desktop_chats ORDER BY batch_id,agent_id").fetchall(),
@@ -99,6 +100,9 @@ def snapshot(path):
             "inbox": db.execute("SELECT * FROM extension_inbox ORDER BY id").fetchall(),
             "outbox": db.execute("SELECT * FROM extension_outbox ORDER BY id").fetchall(),
             "events": db.execute("SELECT * FROM event_queue ORDER BY event_id").fetchall(),
+            "messages": db.execute("SELECT * FROM messages ORDER BY id").fetchall(),
+            "legacy_auth": db.execute("SELECT * FROM extension_auth ORDER BY id").fetchall(),
+            "legacy_registrations": db.execute("SELECT * FROM extension_registrations ORDER BY installation_id").fetchall(),
         }
 
 
