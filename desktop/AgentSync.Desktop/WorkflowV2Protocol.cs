@@ -8,7 +8,8 @@ namespace AgentSync.Desktop;
 internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentId, string ConversationId,
     long OwnershipEpoch, string Slot)
 {
-    internal object Correlation(string? promptId = null, string? taskId = null)
+    internal object Correlation(string? promptId = null, string? taskId = null,
+        string? roundId = null, string? executionId = null, string? blockerMessageId = null)
     {
         if (OwnershipEpoch < 1 || Slot is not ("PLANNING" or "A0") ||
             new[] { WorkflowId, AgentId, ConversationId }.Any(string.IsNullOrWhiteSpace))
@@ -19,6 +20,9 @@ internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentI
         };
         if (promptId is not null) value["promptId"] = promptId;
         if (taskId is not null) value["taskId"] = taskId;
+        if (roundId is not null) value["roundId"] = roundId;
+        if (executionId is not null) value["executionId"] = executionId;
+        if (blockerMessageId is not null) value["blockerMessageId"] = blockerMessageId;
         return value;
     }
 
@@ -129,11 +133,13 @@ internal sealed class WorkflowV2Protocol
     }
 
     internal async Task<DesktopRecordReceipt> RecordPromptAsync(string scope, OwnedDesktopConversation owned,
-        DesktopPromptStage stage, string content, string? taskId, long expectedVersion, CancellationToken ct)
+        DesktopPromptStage stage, string content, string? taskId, long expectedVersion, CancellationToken ct,
+        string? roundId = null, string? executionId = null, string? blockerMessageId = null)
     {
         if (string.IsNullOrWhiteSpace(content) || !Enum.IsDefined(stage))
             throw new ArgumentException("Invalid prompt.");
-        var correlation = owned.Correlation(taskId: taskId);
+        var correlation = owned.Correlation(taskId: taskId, roundId: roundId, executionId: executionId,
+            blockerMessageId: blockerMessageId);
         var result = await journal.InvokeAsync(scope + ":prompt", "record",
             new { owned.WorkflowId, correlation, stage, content },
             key => new { workflowId = owned.WorkflowId, kind = "PROMPT", content, correlation,
@@ -145,7 +151,8 @@ internal sealed class WorkflowV2Protocol
         object payload, object? correlation, long expectedVersion, CancellationToken ct)
     {
         if (type is not ("PROMPT_SUBMISSION" or "AGENT_RESPONSE" or "INITIALIZATION_ACK" or "INSTRUCTIONS_ACK" or
-            "TASK_LIST_SUBMITTED" or "BLOCKER" or "USER_DECISION" or "REPOSITORY_READY" or "RECOVERY_REPORT"))
+            "TASK_LIST_SUBMITTED" or "BLOCKER" or "USER_DECISION" or "REPOSITORY_READY" or "RECOVERY_REPORT" or
+            "EXECUTION_PLAN" or "FOLLOW_UP_PLAN" or "FINISH_ACK" or "TASK_COMPLETE"))
             throw new InvalidOperationException("Message not supported by the Desktop preparation adapter.");
         var reserved = await journal.InvokeAsync(scope + ":reserve", "reserve", new { workflowId, type, payload, correlation },
             key => new { workflowId, kind = "MESSAGE", expectedVersion, idempotencyKey = key }, ct);
@@ -164,6 +171,11 @@ internal sealed class WorkflowV2Protocol
             }, ct);
     }
 
+    internal Task<JsonElement> ReserveRoundAsync(string scope, string workflowId, string taskId,
+        long expectedVersion, CancellationToken ct) =>
+        journal.InvokeAsync(scope + ":round-reservation", "reserve", new { workflowId, taskId },
+            key => new { workflowId, kind = "ROUND", taskId, expectedVersion, idempotencyKey = key }, ct);
+
     internal Task<JsonElement> RecordSubmissionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
         string submissionState, long expectedVersion, CancellationToken ct)
     {
@@ -177,7 +189,8 @@ internal sealed class WorkflowV2Protocol
         return MessageAsync(command.PromptId + ":submission:" + submissionState, command.WorkflowId, "PROMPT_SUBMISSION",
             new { promptId = command.PromptId, agentId = command.AgentId, conversationId = command.ConversationId,
                 stage = command.Stage.ToString(), promptFingerprint = command.Fingerprint, submissionState },
-            owned.Correlation(command.PromptId, command.TaskId), expectedVersion, ct);
+            owned.Correlation(command.PromptId, command.TaskId, command.RoundId, command.ExecutionId,
+                command.BlockerMessageId), expectedVersion, ct);
     }
 
     internal async Task<JsonElement> RegisterVerifiedConversationAsync(DesktopPromptCheckpoint checkpoint,
@@ -208,7 +221,8 @@ internal sealed class WorkflowV2Protocol
             checkpoint.CapturedAt is not { } capturedAt || checkpoint.ResponseFingerprint != DesktopPromptJournal.Fingerprint(response))
             throw new IOException("Complete durable local response required.");
         var command = checkpoint.Command;
-        var correlation = owned.Correlation(command.PromptId, command.TaskId);
+        var correlation = owned.Correlation(command.PromptId, command.TaskId, command.RoundId, command.ExecutionId,
+            command.BlockerMessageId);
         var result = await journal.InvokeAsync(command.PromptId + ":response-record", "record",
             new { correlation, response }, key => new { workflowId = owned.WorkflowId, kind = "RESPONSE",
                 content = response, correlation, expectedVersion, idempotencyKey = key }, ct);

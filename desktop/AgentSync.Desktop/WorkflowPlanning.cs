@@ -89,6 +89,20 @@ internal static class WorkflowPlanning
         return new(type, payload.Clone());
     }
 
+    internal static JsonElement? ParseBlocker(string raw)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("Blocker response too large.");
+        using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = doc.RootElement;
+        RejectDuplicateFields(root);
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var kind) ||
+            kind.ValueKind != JsonValueKind.String || kind.GetString() != "BLOCKER") return null;
+        Fields(root, ["type", "payload"]);
+        var payload = root.GetProperty("payload");
+        ValidateBlocker(payload);
+        return payload.Clone();
+    }
+
     private static void ValidateTasks(JsonElement payload, PlanningInput input)
     {
         Fields(payload, ["originalInputRef", "tasks"]);
@@ -189,5 +203,261 @@ internal static class WorkflowPlanning
         var strings = Array(value, minimum, maximum).Select(item => String(item, textLimit)).ToArray();
         if (unique && strings.Distinct(StringComparer.Ordinal).Count() != strings.Length)
             throw new IOException("Duplicate planning list value.");
+    }
+
+    internal static void RejectDuplicateFieldsForExecution(JsonElement value) => RejectDuplicateFields(value);
+    internal static void FieldsForExecution(JsonElement value, string[] required, string[]? optional = null) =>
+        Fields(value, required, optional);
+    internal static string TextForExecution(JsonElement value, int max) => String(value, max);
+    internal static IReadOnlyList<string> ValidateTextListForExecution(JsonElement value, int minimum, int maximum,
+        int textLimit, bool unique)
+    {
+        ValidateList(value, minimum, maximum, textLimit, unique);
+        return value.EnumerateArray().Select(item => String(item, textLimit)).ToArray();
+    }
+}
+
+// Validates the first A0 plan locally before creating a round reservation or worker command.
+// Server-side validation still owns IDs, dependencies, path scopes, and execution allocation.
+internal static class A0ExecutionPlan
+{
+    private static readonly string[] Slots = ["A1", "A2", "A3", "A4", "A5"];
+    internal static JsonElement? Parse(string raw, JsonElement task, string baseBranch)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String) return null;
+        if (type.GetString() != "EXECUTION_PLAN") return null;
+        Fields(root, ["type", "payload"]);
+        var plan = root.GetProperty("payload");
+        Fields(plan, ["taskId", "roundId", "strategy", "assignments"]);
+        if (Text(plan.GetProperty("taskId"), 200) != WorkflowV2Client.RequiredString(task, "taskId") ||
+            Text(plan.GetProperty("roundId"), 100) != "SERVER_ALLOCATED_ROUND_ID")
+            throw new IOException("A0 plan task/round identity mismatch.");
+        Text(plan.GetProperty("strategy"), 20000);
+        var assignments = plan.GetProperty("assignments");
+        if (assignments.ValueKind != JsonValueKind.Array || assignments.GetArrayLength() != Slots.Length)
+            throw new IOException("A0 plan must account for all five worker slots exactly once.");
+        var bySlot = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var assignment in assignments.EnumerateArray())
+        {
+            if (assignment.ValueKind != JsonValueKind.Object) throw new IOException("Invalid worker assignment.");
+            var slot = Text(assignment.GetProperty("agentSlot"), 2);
+            if (!Slots.Contains(slot, StringComparer.Ordinal) || !bySlot.TryAdd(slot, assignment))
+                throw new IOException("Worker slots must be unique A1–A5.");
+            var state = Text(assignment.GetProperty("status"), 20);
+            if (state == "NOT_REQUIRED")
+            {
+                Fields(assignment, ["agentSlot", "status"]);
+                continue;
+            }
+            if (state != "ASSIGNED") throw new IOException("Invalid worker assignment status.");
+            Fields(assignment, ["agentSlot", "status", "role", "scope", "workPrompt", "acceptanceCriteria", "deliverables"],
+                ["dependencies", "allowedFiles", "branch", "initializationPrompt", "instructionsPrompt"]);
+            Text(assignment.GetProperty("role"), 200);
+            Text(assignment.GetProperty("scope"), 4000);
+            Text(assignment.GetProperty("workPrompt"), 20000);
+            ValidateTextList(assignment.GetProperty("acceptanceCriteria"), 1, 100, 20000);
+            ValidateTextList(assignment.GetProperty("deliverables"), 1, 100, 20000);
+            string? branch = null;
+            foreach (var optionalText in new[] { "branch", "initializationPrompt", "instructionsPrompt" })
+                if (assignment.TryGetProperty(optionalText, out var value))
+                {
+                    var text = Text(value, optionalText == "branch" ? 200 : 20000);
+                    if (optionalText == "branch") branch = text;
+                }
+            if (branch is not null && branch.Equals(baseBranch, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Worker branch cannot equal the base branch.");
+            if (assignment.TryGetProperty("dependencies", out var dependencies))
+            {
+                if (dependencies.ValueKind != JsonValueKind.Array) throw new IOException("Invalid assignment dependencies.");
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var dependency in dependencies.EnumerateArray())
+                {
+                    var item = Text(dependency, 2);
+                    if (!Slots.Contains(item, StringComparer.Ordinal) || item == slot || !seen.Add(item))
+                        throw new IOException("Invalid or duplicate worker dependency.");
+                }
+            }
+            if (assignment.TryGetProperty("allowedFiles", out var files))
+            {
+                if (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() > 500)
+                    throw new IOException("Invalid worker file scope.");
+                var normalized = new List<string>();
+                foreach (var file in files.EnumerateArray())
+                {
+                    var path = Text(file, 1000);
+                    if (path.StartsWith('/') || path.Any(c => "\\:*?[]".Contains(c)) ||
+                        path.TrimEnd('/').Split('/').Any(part => part is "" or "." or ".."))
+                        throw new IOException("Worker file scopes must be safe repository-relative paths.");
+                    normalized.Add(path.TrimEnd('/').ToLowerInvariant());
+                }
+                if (normalized.Count > 0)
+                {
+                    if (string.IsNullOrWhiteSpace(branch))
+                        throw new IOException("File-writing workers require a separate non-base branch.");
+                }
+            }
+        }
+        if (bySlot.Count != Slots.Length) throw new IOException("Every A1–A5 slot must be included.");
+        var assignedSlots = bySlot.Where(pair => pair.Value.GetProperty("status").GetString() == "ASSIGNED")
+            .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var pair in bySlot.Where(pair => pair.Value.GetProperty("status").GetString() == "ASSIGNED"))
+            if (pair.Value.TryGetProperty("dependencies", out var deps) && deps.EnumerateArray().Any(d => !assignedSlots.Contains(d.GetString()!)))
+                throw new IOException("Dependencies must name assigned worker slots.");
+        ValidateAcyclic(bySlot, assignedSlots);
+        ValidateDisjointScopes(bySlot, assignedSlots);
+        return plan.Clone();
+    }
+
+    private static void ValidateAcyclic(Dictionary<string, JsonElement> bySlot, HashSet<string> assigned)
+    {
+        var completed = new HashSet<string>(StringComparer.Ordinal);
+        while (completed.Count < assigned.Count)
+        {
+            var ready = assigned.Where(slot => !completed.Contains(slot) &&
+                (!bySlot[slot].TryGetProperty("dependencies", out var deps) || deps.EnumerateArray().All(d => completed.Contains(d.GetString()!)))).ToArray();
+            if (ready.Length == 0) throw new IOException("Worker dependencies contain a cycle.");
+            completed.UnionWith(ready);
+        }
+    }
+
+    private static void ValidateDisjointScopes(Dictionary<string, JsonElement> bySlot, HashSet<string> assigned)
+    {
+        var scopes = new List<(string Slot, string Path)>();
+        foreach (var slot in assigned)
+        {
+            if (!bySlot[slot].TryGetProperty("allowedFiles", out var files)) continue;
+            foreach (var file in files.EnumerateArray().Select(value => Text(value, 1000).TrimEnd('/').ToLowerInvariant()))
+            {
+                foreach (var old in scopes)
+                    if (old.Slot != slot && (file == old.Path || file.StartsWith(old.Path + "/", StringComparison.Ordinal) ||
+                        old.Path.StartsWith(file + "/", StringComparison.Ordinal)))
+                        throw new IOException("Worker allowed-file scopes overlap.");
+                scopes.Add((slot, file));
+            }
+        }
+        var branches = assigned.Where(slot => bySlot[slot].TryGetProperty("branch", out _))
+            .Select(slot => Text(bySlot[slot].GetProperty("branch"), 200).ToLowerInvariant()).ToArray();
+        if (branches.Distinct(StringComparer.Ordinal).Count() != branches.Length)
+            throw new IOException("Worker branches must be unique.");
+    }
+
+    private static void ValidateTextList(JsonElement value, int min, int max, int textLimit)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() < min || value.GetArrayLength() > max)
+            throw new IOException("Invalid assignment list length.");
+        foreach (var item in value.EnumerateArray()) Text(item, textLimit);
+    }
+
+    private static string Text(JsonElement value, int max) => value.ValueKind == JsonValueKind.String &&
+        value.GetString() is { } text && !string.IsNullOrWhiteSpace(text) && text.Length <= max
+        ? text : throw new IOException("Invalid bounded A0 plan field.");
+
+    private static void Fields(JsonElement value, string[] required, string[]? optional = null)
+    {
+        if (value.ValueKind != JsonValueKind.Object || required.Any(key => !value.TryGetProperty(key, out _)) ||
+            value.EnumerateObject().Any(item => !required.Contains(item.Name) && !(optional?.Contains(item.Name) ?? false)))
+            throw new IOException("A0 plan has missing or unexpected fields.");
+    }
+}
+
+internal static class A0FollowUpPlan
+{
+    internal static JsonElement? Parse(string raw, JsonElement task, string previousRoundId, string baseBranch)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 follow-up response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String || type.GetString() != "FOLLOW_UP_PLAN") return null;
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload, ["taskId", "previousRoundId", "nextRoundId", "plan"]);
+        if (WorkflowPlanning.TextForExecution(payload.GetProperty("taskId"), 200) != WorkflowV2Client.RequiredString(task, "taskId") ||
+            WorkflowPlanning.TextForExecution(payload.GetProperty("previousRoundId"), 200) != previousRoundId ||
+            WorkflowPlanning.TextForExecution(payload.GetProperty("nextRoundId"), 100) != "SERVER_ALLOCATED_ROUND_ID")
+            throw new IOException("A0 follow-up task/round identity mismatch.");
+        var wrappedPlan = JsonSerializer.Serialize(new { type = "EXECUTION_PLAN", payload = payload.GetProperty("plan") });
+        if (A0ExecutionPlan.Parse(wrappedPlan, task, baseBranch) is null)
+            throw new IOException("A0 follow-up plan is invalid.");
+        return payload.Clone();
+    }
+}
+
+internal sealed record A0TaskCompletion(JsonElement FinishAck, JsonElement AcceptanceResults, JsonElement EvidenceRefs);
+
+internal static class A0TaskCompletionPacket
+{
+    internal static A0TaskCompletion Parse(string raw, JsonElement task, IReadOnlySet<string> availableEvidence)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 task review response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        if (root.ValueKind != JsonValueKind.Object) throw new IOException("A0 task review must be an object.");
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        if (WorkflowV2Client.RequiredString(root, "type") != "A0_TASK_REVIEW")
+            throw new IOException("Expected structured A0_TASK_REVIEW response.");
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload, ["taskId", "finishAck", "acceptanceResults", "evidenceRefs"]);
+        var taskId = WorkflowV2Client.RequiredString(task, "taskId");
+        if (WorkflowV2Client.RequiredString(payload, "taskId") != taskId)
+            throw new IOException("A0 task review refers to a different active task.");
+        var finish = payload.GetProperty("finishAck");
+        WorkflowPlanning.FieldsForExecution(finish, ["scopeComplete", "completed", "remaining", "limitations", "blockers"], ["checks"]);
+        if (finish.GetProperty("scopeComplete").ValueKind != JsonValueKind.True)
+            throw new IOException("A0 finish acknowledgment must confirm scoped completion.");
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("completed"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("remaining"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("limitations"), 0, 100, 20000, false);
+        WorkflowPlanning.ValidateTextListForExecution(finish.GetProperty("blockers"), 0, 100, 20000, false);
+        if (finish.GetProperty("remaining").GetArrayLength() != 0 || finish.GetProperty("blockers").GetArrayLength() != 0)
+            throw new IOException("A0 finish acknowledgment conflicts with remaining work or blockers.");
+        var evidenceFromChecks = new HashSet<string>(StringComparer.Ordinal);
+        if (finish.TryGetProperty("checks", out var checks))
+        {
+            if (checks.ValueKind != JsonValueKind.Array || checks.GetArrayLength() > 200)
+                throw new IOException("Invalid A0 finish checks.");
+            foreach (var check in checks.EnumerateArray())
+            {
+                WorkflowPlanning.FieldsForExecution(check, ["name", "result", "evidenceRef"]);
+                WorkflowPlanning.TextForExecution(check.GetProperty("name"), 200);
+                if (WorkflowV2Client.RequiredString(check, "result") != "PASS")
+                    throw new IOException("A0 task completion cannot include a failed or uncertain check.");
+                var reference = WorkflowV2Client.RequiredString(check, "evidenceRef");
+                if (!availableEvidence.Contains(reference)) throw new IOException("A0 check cites evidence outside the verified server evidence set.");
+                evidenceFromChecks.Add(reference);
+            }
+        }
+        var criteria = WorkflowPlanning.ValidateTextListForExecution(task.GetProperty("acceptanceCriteria"), 1, 100, 20000, true)
+            .ToHashSet(StringComparer.Ordinal);
+        var results = payload.GetProperty("acceptanceResults");
+        if (results.ValueKind != JsonValueKind.Array || results.GetArrayLength() != criteria.Count)
+            throw new IOException("A0 must report every active task criterion exactly once.");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in results.EnumerateArray())
+        {
+            WorkflowPlanning.FieldsForExecution(item, ["criterion", "passed", "evidenceRef"]);
+            var criterion = WorkflowPlanning.TextForExecution(item.GetProperty("criterion"), 20000);
+            if (!criteria.Contains(criterion) || !seen.Add(criterion) || item.GetProperty("passed").ValueKind != JsonValueKind.True)
+                throw new IOException("A0 acceptance results must match every criterion exactly once and pass it.");
+            var reference = WorkflowV2Client.RequiredString(item, "evidenceRef");
+            if (!availableEvidence.Contains(reference)) throw new IOException("Acceptance result cites evidence outside the verified server evidence set.");
+        }
+        var refsValue = payload.GetProperty("evidenceRefs");
+        if (refsValue.ValueKind != JsonValueKind.Array || refsValue.GetArrayLength() == 0 || refsValue.GetArrayLength() > 500)
+            throw new IOException("A0 completion requires bounded durable evidence references.");
+        var refs = refsValue.EnumerateArray().Select(value => WorkflowPlanning.TextForExecution(value, 200)).ToArray();
+        if (refs.Distinct(StringComparer.Ordinal).Count() != refs.Length || refs.Any(value => !availableEvidence.Contains(value)))
+            throw new IOException("A0 completion evidence references must be unique and already present on the server.");
+        var required = results.EnumerateArray().Select(item => WorkflowV2Client.RequiredString(item, "evidenceRef"))
+            .Concat(evidenceFromChecks).ToHashSet(StringComparer.Ordinal);
+        if (!required.IsSubsetOf(refs.ToHashSet(StringComparer.Ordinal)))
+            throw new IOException("A0 completion omitted acceptance or check evidence references.");
+        return new(finish.Clone(), results.Clone(), refsValue.Clone());
     }
 }
