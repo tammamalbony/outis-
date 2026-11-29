@@ -1,0 +1,873 @@
+"""Focused v2 checks; every case uses a disposable SQLite database."""
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from unittest.mock import patch
+import uuid
+
+import orchestrator as v2
+
+
+class FoundationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "fixture.sqlite3")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE workflow_batches (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("INSERT INTO workflow_batches VALUES ('old','original bytes')")
+            db.execute("PRAGMA user_version=42")
+            db.commit()
+        self.desktop = self.enroll("DESKTOP", "desktop")
+        self.extension = self.enroll("EXTENSION", "ext-one")
+        self.other = self.enroll("EXTENSION", "ext-two")
+
+    def enroll(self, kind, installation):
+        grant = v2.issue_enrollment(self.path, kind)
+        return {**v2.dispatch(self.path, "register", {"kind": kind, "installationId": installation, "code": grant}), "kind": kind}
+
+    def call(self, actor, operation, body):
+        return v2.dispatch(self.path, operation, body, actor["token"])
+
+    def key(self):
+        return str(uuid.uuid4())
+
+    def upload(self, actor=None, repository="owner/repo", key=None, content="TODO original", cleanup_policy=None):
+        policy = {} if cleanup_policy is None else {"cleanupPolicy": cleanup_policy}
+        body = {"idempotencyKey": key or self.key(), "todo": {"name": "TODO.md", "content": content},
+                "repository": repository, "baseBranch": "main", "instructions": "", "policy": policy}
+        return self.call(actor or self.extension, "upload", body)
+
+    def status(self, wid, actor=None):
+        return self.call(actor or self.desktop, "status", {"workflowId": wid})
+
+    def mutate(self, wid, operation, actor=None, **kwargs):
+        actor = actor or self.desktop
+        return self.call(actor, operation, {"workflowId": wid, "idempotencyKey": self.key(),
+                         "expectedVersion": self.status(wid, actor)["version"], **kwargs})
+
+    def message(self, wid, kind, payload, correlation=None, actor=None, version=None):
+        actor = actor or self.desktop
+        msgid = self.mutate(wid, "reserve", actor, kind="MESSAGE")["id"]
+        key = self.key()
+        msg = {"schemaVersion": "2.0", "messageId": msgid, "workflowId": wid, "type": kind,
+               "actor": {"kind": actor["kind"], "clientId": actor["clientId"]}, "sentAt": v2.now(),
+               "idempotencyKey": key, "payload": payload}
+        if correlation is not None:
+            msg["correlation"] = correlation
+        body = {"idempotencyKey": key, "expectedVersion": self.status(wid)["version"] if version is None else version,
+                "message": msg}
+        return self.call(actor, "message", body)
+
+    def planning(self, wid):
+        agent = self.status(wid)["agents"][0]
+        corr = {k: agent[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed exact fixture chat")
+        self.mutate(wid, "conversation", **corr, verifiedProviderReference="fixture:" + wid, evidenceRef=evidence["ref"])
+        return corr
+
+    def prepare(self, wid, corr, stage, actor=None):
+        prompt = self.mutate(wid, "record", actor, kind="PROMPT", content="Prompt " + stage, stage=stage, correlation=corr)
+        pc = {**corr, "promptId": prompt["ref"]}
+        payload = {"promptId": prompt["ref"], "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                   "stage": stage, "promptFingerprint": prompt["fingerprint"], "submissionState": "INTENDED"}
+        return pc, payload
+
+    def capture(self, wid, corr, stage, actor=None):
+        pc, payload = self.prepare(wid, corr, stage, actor)
+        self.message(wid, "PROMPT_SUBMISSION", payload, pc, actor)
+        self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc, actor)
+        response = self.mutate(wid, "record", actor, kind="RESPONSE", content="Captured " + stage, correlation=pc)
+        self.message(wid, "AGENT_RESPONSE",
+                     {"promptId": pc["promptId"], "agentId": pc["agentId"], "conversationId": pc["conversationId"],
+                      "responseRef": response["ref"], "responseFingerprint": response["fingerprint"],
+                      "complete": True, "capturedAt": v2.now()}, pc, actor)
+        return pc
+
+    def ready_planning(self, wid):
+        corr = self.planning(wid)
+        pc = self.capture(wid, corr, "A_INITIALIZE")
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc)
+        pc = self.capture(wid, corr, "B_INSTRUCTIONS")
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "instructionVersion": "1", "ready": True}, pc)
+        return self.capture(wid, corr, "C_WORK")
+
+    def test_migration_and_independent_credentials(self):
+        self.assertNotEqual(self.extension["token"], self.other["token"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT body FROM workflow_batches WHERE id='old'").fetchone()[0], "original bytes")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 42)
+            self.assertNotIn(self.extension["token"], str(db.execute("SELECT * FROM v2_clients").fetchall()))
+        v2.revoke_client(self.path, self.other["clientId"])
+        with self.assertRaises(v2.Rejected) as caught:
+            self.call(self.other, "heartbeat", {})
+        self.assertEqual(caught.exception.status, 401)
+        self.assertTrue(self.call(self.extension, "heartbeat", {})["ok"])
+
+    def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
+        legacy_token = "fixture-pairing-token"
+        extension_id = "a" * 32
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+            db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
+            db.execute("INSERT INTO extension_sessions VALUES (?,?)", ("profile-installation", v2.digest(legacy_token)))
+            db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("profile-installation", extension_id))
+            db.commit()
+        body = {"installationId": "workflow-client-installation"}
+        with self.assertRaises(v2.Rejected):
+            v2.register_paired_extension(self.path, body, legacy_token, "b" * 32)
+        paired = v2.register_paired_extension(self.path, body, legacy_token, extension_id)
+        self.assertEqual(paired, v2.register_paired_extension(self.path, body, legacy_token, extension_id))
+        def submit(name):
+            return self.call(paired, "upload", {
+                "idempotencyKey": self.key(), "todo": {"name": name, "content": "TODO"},
+                "repository": "owner/paired", "baseBranch": "main", "instructions": "",
+                "policy": {"chromeProfile": "Work"}
+            })["workflowId"]
+
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_clients SET seen=0 WHERE kind='DESKTOP'")
+        workflow_id = submit("paired.md")
+        second = submit("second.md")
+        self.assertEqual(self.status(workflow_id)["state"], "QUEUED")
+        self.assertEqual(self.status(second)["state"], "QUEUED")
+        self.call(self.desktop, "heartbeat", {})
+        self.assertEqual(self.status(workflow_id)["state"], "PREPARING_TASK_LIST")
+        self.assertEqual(self.status(second)["state"], "QUEUED")
+        self.assertEqual([row["workflowId"] for row in self.call(self.desktop, "commands", {})["commands"]], [workflow_id])
+        self.planning(workflow_id)
+        with v2.transaction(self.path) as db:
+            for position, state in enumerate(("COMPLETED", "ACTIVE", "PENDING")):
+                db.execute("INSERT INTO v2_tasks VALUES(?,?,?,?,?,?)",
+                           (str(position), workflow_id, position, str(position), v2.encoded({"title": state}), state))
+            db.execute("UPDATE v2_workflows SET cursor=1 WHERE id=?", (workflow_id,))
+        status = self.status(workflow_id)
+        self.assertEqual(status["name"], "paired.md")
+        self.assertEqual(status["extensionInstallation"], "profile-installation")
+        self.assertEqual(status["chromeProfile"], "Work")
+        self.assertEqual(status["coordinatorChat"], "fixture:" + workflow_id)
+        self.assertEqual(status["activeTaskId"], "1")
+        self.assertEqual(status["progressPercent"], 33)
+        self.assertEqual([task["state"] for task in status["tasks"]], ["COMPLETED", "ACTIVE", "PENDING"])
+        self.assertEqual({row["workflowId"]: row for row in v2.dashboard_workflows(self.path)}[workflow_id]["activeTaskId"], "1")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DELETE FROM extension_sessions")
+            db.commit()
+        with self.assertRaises(v2.Rejected) as revoked:
+            self.call(paired, "heartbeat", {})
+        self.assertEqual(revoked.exception.status, 401)
+        self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
+
+    def test_paired_first_task_waits_for_verified_coordinator_repository_setup(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+            db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
+            db.execute("INSERT INTO extension_sessions VALUES (?,?)", ("installed", v2.digest("paired-token")))
+            db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("installed", "a" * 32))
+            db.commit()
+        paired = {**v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32),
+                  "kind": "EXTENSION"}
+        uploaded = self.upload(actor=paired, cleanup_policy="DELETE_AFTER_CLOSEOUT")
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"], "tasks": [{
+            "sourceTaskKey": "one", "title": "First", "description": "First task", "dependencies": [],
+            "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": [],
+            "repositoryContext": {"repository": "owner/repo", "baseBranch": "main"}
+        }, {
+            "sourceTaskKey": "two", "title": "Second", "description": "Second task", "dependencies": ["one"],
+            "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": [],
+            "repositoryContext": {"repository": "owner/repo", "baseBranch": "main"}
+        }]}, planning)
+        self.assertEqual(self.status(wid)["state"], "REPOSITORY_PREFLIGHT")
+        self.assertEqual(self.call(paired, "commands", {})["commands"], [])
+        self.assertEqual(self.status(wid)["agents"][0]["slot"], "PLANNING")
+        owned = {key: planning[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        prompt, packet = self.prepare(wid, owned, "C_WORK")
+        self.message(wid, "PROMPT_SUBMISSION", packet, prompt)
+        self.message(wid, "PROMPT_SUBMISSION", {**packet, "submissionState": "CONFIRMED"}, prompt)
+        recorded = self.mutate(wid, "record", kind="RESPONSE",
+                               content='{"type":"REPOSITORY_SETUP","pullRequestNumber":42}', correlation=prompt)
+        self.message(wid, "AGENT_RESPONSE", {"promptId": prompt["promptId"], "agentId": owned["agentId"],
+                     "conversationId": owned["conversationId"], "responseRef": recorded["ref"],
+                     "responseFingerprint": recorded["fingerprint"], "complete": True, "capturedAt": v2.now()}, prompt)
+        request = {"workflowId": wid, "promptId": prompt["promptId"], "pullRequestNumber": 42,
+                   "idempotencyKey": self.key()}
+        with patch.object(v2, "verify_coordinator_pull_request", side_effect=v2.Rejected("CONFLICT", "pullRequest", "Mismatch")):
+            with self.assertRaises(v2.Rejected):
+                self.call(self.desktop, "coordinator_repository_setup", request)
+        self.assertEqual(self.call(paired, "commands", {})["commands"], [])
+        verified = {"pullRequestNumber": 42, "headCommit": "a" * 40, "headBranch": f"agentsync/{wid}"}
+        with patch.object(v2, "verify_coordinator_pull_request", return_value=verified) as verify:
+            self.call(self.desktop, "coordinator_repository_setup", request)
+            self.call(self.desktop, "coordinator_repository_setup", request)
+            verify.assert_called_once_with("owner/repo", "main", f"agentsync/{wid}", 42)
+        def pending(actor, kind):
+            return next(row for row in self.call(actor, "commands", {})["commands"] if row["kind"] == kind)
+
+        def cleanup(actor, operation, result):
+            command = pending(actor, "CLEANUP_CONVERSATION")
+            payload = command["payload"]
+            self.assertEqual(payload["operation"], operation)
+            corr = {k:payload[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+            observed = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Exact chat observed idle")
+            self.mutate(wid, "cleanup_intent", actor, cleanupOperationId=payload["cleanupOperationId"],
+                        evidenceRef=observed["ref"], **corr)
+            outcome = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Provider confirmed action")
+            self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": payload["cleanupOperationId"],
+                         "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                         "result": result, "evidenceRef": outcome["ref"]}, corr, actor)
+            self.call(actor, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+            return corr["conversationId"]
+
+        prior_a0 = None
+        for pass_number in (1, 2):
+            command = pending(paired, "A0_TASK_HANDOFF")
+            handoff = command["payload"]
+            self.assertEqual(handoff["repositorySetup"], verified)
+            self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
+            self.assertNotEqual(handoff["agentId"], prior_a0)
+            if pass_number == 2:
+                self.assertEqual(handoff["previousTaskSummary"], "Verified summary 1")
+            prior_a0 = handoff["agentId"]
+            chrome = {name:handoff[name] for name in ("agentId", "conversationId", "ownershipEpoch", "taskId")}
+            place = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Verified Chrome A0 URL")
+            self.mutate(wid, "conversation", paired, **{k:v for k,v in chrome.items() if k != "taskId"},
+                        verifiedProviderReference=f"https://chatgpt.com/c/verified-a0-{pass_number}", evidenceRef=place["ref"])
+            init = self.capture(wid, chrome, "A_INITIALIZE", paired)
+            self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                         "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+            instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
+            self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                         "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
+            self.capture(wid, chrome, "C_WORK", paired)
+            self.call(paired, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+
+            report = {"type": "A0_FINISH", "workflowId": wid, "taskId": handoff["taskId"],
+                      "agentId": handoff["agentId"], "summary": "Awaiting review"}
+            self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
+            review = pending(self.desktop, "COORDINATOR_A0_REPORT")
+            self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"], "idempotencyKey": self.key()})
+            prompt, sent = self.prepare(wid, {**owned, "taskId": handoff["taskId"]}, "C_WORK")
+            self.message(wid, "PROMPT_SUBMISSION", sent, prompt)
+            self.message(wid, "PROMPT_SUBMISSION", {**sent, "submissionState": "CONFIRMED"}, prompt)
+            summary = v2.encoded({"type": "TASK_FINISH_REVIEW", "ready": True, "summary": f"Verified summary {pass_number}"})
+            recorded = self.mutate(wid, "record", kind="RESPONSE", content=summary, correlation=prompt)
+            self.message(wid, "AGENT_RESPONSE", {"promptId": prompt["promptId"], "agentId": owned["agentId"],
+                         "conversationId": owned["conversationId"], "responseRef": recorded["ref"],
+                         "responseFingerprint": recorded["fingerprint"], "complete": True, "capturedAt": v2.now()}, prompt)
+            self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"],
+                      "responseRef": recorded["ref"], "idempotencyKey": self.key()})
+            reply = pending(paired, "A0_COORDINATOR_REPLY")
+            self.assertEqual(reply["payload"]["conversationId"], chrome["conversationId"])
+            with self.assertRaises(v2.Rejected):
+                self.call(paired, "ack", {"commandId": reply["commandId"], "idempotencyKey": self.key()})
+            delivery = self.mutate(wid, "record", paired, kind="PROMPT", content=summary, stage="D_FOLLOW_UP",
+                                   correlation=chrome, replyCommandId=reply["commandId"])
+            delivery_ref = {**chrome, "promptId": delivery["ref"]}
+            send = {"promptId":delivery["ref"],"agentId":chrome["agentId"],"conversationId":chrome["conversationId"],
+                    "stage":"D_FOLLOW_UP","promptFingerprint":delivery["fingerprint"],"submissionState":"INTENDED"}
+            self.message(wid, "PROMPT_SUBMISSION", send, delivery_ref, paired)
+            self.message(wid, "PROMPT_SUBMISSION", {**send,"submissionState":"CONFIRMED"}, delivery_ref, paired)
+            ack = self.mutate(wid, "record", paired, kind="RESPONSE", content="Acknowledged", correlation=delivery_ref)
+            self.message(wid, "AGENT_RESPONSE", {"promptId":delivery["ref"],"agentId":chrome["agentId"],
+                         "conversationId":chrome["conversationId"],"responseRef":ack["ref"],
+                         "responseFingerprint":ack["fingerprint"],"complete":True,"capturedAt":v2.now()}, delivery_ref, paired)
+            key = self.key()
+            self.call(paired, "ack", {"commandId":reply["commandId"],"idempotencyKey":key})
+            self.call(paired, "ack", {"commandId":reply["commandId"],"idempotencyKey":key})
+            self.assertEqual(self.status(wid)["state"], "CLEANUP_PENDING")
+            self.assertEqual(cleanup(paired, "DELETE", "DELETED"), chrome["conversationId"])
+        self.assertEqual(cleanup(self.desktop, "ARCHIVE", "ARCHIVED"), owned["conversationId"])
+        self.assertEqual(self.status(wid)["state"], "COMPLETED")
+        self.assertEqual(self.status(wid)["completedTaskCount"], 2)
+
+    def test_global_pause_and_owned_chat_recovery(self):
+        workflow = self.upload()["workflowId"]
+        chat = self.planning(workflow)
+        self.call(self.desktop, "dispatch_pause", {"paused": True})
+        self.assertTrue(self.call(self.desktop, "workflows", {})["dispatchPaused"])
+        self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "dispatch_pause", {"paused": False})
+        with self.assertRaises(v2.Rejected):
+            self.prepare(workflow, chat, "A_INITIALIZE")
+        self.call(self.desktop, "dispatch_pause", {"paused": False})
+        self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        pc = self.capture(workflow, chat, "A_INITIALIZE")
+        self.message(workflow, "INITIALIZATION_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc)
+        pc = self.capture(workflow, chat, "B_INSTRUCTIONS")
+        self.message(workflow, "INSTRUCTIONS_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],
+                     "instructionVersion": "1", "ready": True}, pc)
+        work = self.capture(workflow, chat, "C_WORK")
+        self.prepare(workflow, chat, "C_WORK")
+        body = {"workflowId": workflow, "conversationId": chat["conversationId"]}
+        recovery = self.call(self.desktop, "chat_recovery", body)
+        self.assertEqual([record["stage"] for record in recovery["records"]],
+                         ["A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK"])
+        self.assertEqual(recovery["records"][-1]["promptId"], work["promptId"])
+        self.assertTrue(all(record["responseRef"] for record in recovery["records"]))
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "chat_recovery", body)
+
+    def test_duplicate_upload_restart_and_cross_client(self):
+        key = self.key()
+        first = self.upload(key=key)
+        self.assertEqual(first, self.upload(key=key))
+        with self.assertRaises(v2.Rejected) as caught:
+            self.upload(key=key, content="changed")
+        self.assertEqual(caught.exception.status, 409)
+        wid = first["workflowId"]
+        with self.assertRaises(v2.Rejected):
+            self.status(wid, self.other)
+        self.assertEqual(self.call(self.extension, "commands", {})["commands"], [])
+        cmds = self.call(self.desktop, "commands", {})["commands"]
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0]["payload"]["todo"]["content"], "TODO original")
+        self.assertEqual(cmds, self.call(self.desktop, "commands", {})["commands"])
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "ack", {"commandId": cmds[0]["commandId"], "idempotencyKey": self.key()})
+        self.call(self.desktop, "ack", {"commandId": cmds[0]["commandId"], "idempotencyKey": self.key()})
+        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
+        historical = self.call(self.desktop, "commands", {"includeAcknowledged": True})["commands"]
+        self.assertTrue(historical[0]["acknowledged"])
+        self.assertFalse(historical[0]["dispatchAllowed"])
+
+    def test_pause_is_scoped_and_stale_version_rejected(self):
+        one = self.upload()["workflowId"]
+        two = self.upload(self.other, "owner/other")["workflowId"]
+        old = self.status(one)["version"]
+        self.mutate(one, "control", action="PAUSE")
+        with self.assertRaises(v2.Rejected) as caught:
+            self.call(self.desktop, "control", {"workflowId": one, "action": "RESUME",
+                      "idempotencyKey": self.key(), "expectedVersion": old})
+        self.assertEqual(caught.exception.error["code"], "STALE_VERSION")
+        self.assertEqual([c["workflowId"] for c in self.call(self.desktop, "commands", {})["commands"]], [two])
+        self.mutate(one, "control", action="RESUME")
+        self.assertEqual(self.status(two)["state"], "PREPARING_TASK_LIST")
+
+    def test_reclaim_expired_initialization_is_owner_scoped_and_requires_no_prompt(self):
+        wid = self.upload()["workflowId"]
+        first = self.call(self.desktop, "commands", {})["commands"][0]
+        command_id = first["commandId"]
+        correlation = {key: first["payload"][key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", commandId=command_id)
+
+        def expire():
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute("UPDATE v2_conversations SET expires=0 WHERE workflow_id=?", (wid,))
+                db.commit()
+
+        expire()
+        pending = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertFalse(pending["dispatchAllowed"])
+        self.assertTrue(pending["reclaimable"])
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", self.extension, commandId=command_id)
+        claimed = self.mutate(wid, "claim_initialization", commandId=command_id)
+        self.assertEqual(claimed["ownershipEpoch"], 2)
+        next_command = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertEqual(next_command["commandId"], command_id)
+        self.assertTrue(next_command["dispatchAllowed"])
+        self.assertFalse(next_command["reclaimable"])
+        self.assertEqual(next_command["payload"]["ownershipEpoch"], 2)
+        with self.assertRaises(v2.Rejected):
+            self.prepare(wid, correlation, "A_INITIALIZE")
+        self.prepare(wid, {**correlation, "ownershipEpoch": 2}, "A_INITIALIZE")
+        expire()
+        self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["reclaimable"])
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", commandId=command_id)
+
+    def test_fencing_and_uncertain_prompt_recovery(self):
+        wid = self.upload()["workflowId"]
+        corr = self.planning(wid)
+        pc, p = self.prepare(wid, corr, "A_INITIALIZE")
+        self.message(wid, "PROMPT_SUBMISSION", p, pc)
+        self.message(wid, "PROMPT_SUBMISSION", {**p, "submissionState": "UNCERTAIN"}, pc)
+        with self.assertRaises(v2.Rejected):
+            self.prepare(wid, corr, "A_INITIALIZE")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+        self.call(self.desktop, "heartbeat", {})
+        with self.assertRaises(v2.Rejected) as caught:
+            self.mutate(wid, "lease", **corr, action="RENEW")
+        self.assertEqual(caught.exception.error["code"], "LEASE_EXPIRED")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture observed previous exact send")
+        lease = self.mutate(wid, "lease", **corr, action="RECONCILE", evidenceRef=evidence["ref"])
+        self.assertEqual(lease["ownershipEpoch"], 2)
+        with self.assertRaises(v2.Rejected) as caught:
+            self.message(wid, "PROMPT_SUBMISSION", {**p, "submissionState": "CONFIRMED"}, pc)
+        self.assertEqual(caught.exception.error["code"], "STALE_EPOCH")
+        pc["ownershipEpoch"] = 2
+        result = self.message(wid, "RECOVERY_REPORT", {"scope": "PROMPT", "action": "SUBMISSION_CONFIRMED",
+                              "outcome": "RECONCILED", "evidenceRefs": [evidence["ref"]], "retryAllowed": False}, pc)
+        self.assertEqual(result["promptState"], "SUBMITTED")
+        self.assertFalse(result["retryAllowed"])
+
+    def test_planning_task_validation_and_fail_closed_execution(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        pc = self.ready_planning(wid)
+        task = {"sourceTaskKey": "first", "title": "First", "description": "First task",
+                "dependencies": [], "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                "requiredCapabilities": []}
+        second = {**task, "sourceTaskKey": "second", "dependencies": ["first"]}
+        payload = {"originalInputRef": uploaded["originalInputRef"], "tasks": [task, second]}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_LIST_SUBMITTED", {**payload, "tasks": [second, task]}, pc)
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_LIST_SUBMITTED", {**payload, "extra": "invalid"}, pc)
+        self.assertEqual(self.status(wid)["taskCount"], 0)
+        result = self.message(wid, "TASK_LIST_SUBMITTED", payload, pc)
+        self.assertEqual(result["taskCount"], 2)
+        self.assertEqual(result["state"], "INITIALIZING_A0")
+        self.assertEqual(self.status(wid)["cursor"], 0)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        with self.assertRaises(v2.Rejected) as caught:
+            self.message(wid, "TASK_COMPLETE", {"taskId": result["taskIds"][0],
+                         "acceptanceResults": [{"criterion": "check", "passed": True, "evidenceRef": "fake"}],
+                         "finishAckMessageIds": ["fake"], "evidenceRefs": ["fake"]})
+        self.assertIn(caught.exception.status, (400, 403, 409))
+        self.assertEqual(self.status(wid)["cursor"], 0)
+
+    def test_blocker_details_reach_status_workflows_and_commands(self):
+        wid = self.upload()["workflowId"]
+        pc = self.ready_planning(wid)
+        blocker = {"question": "Which supported target?", "why": "Two options are viable.",
+                   "options": [{"optionId": "option-a", "label": "Use A", "consequence": "One day of work."},
+                               {"optionId": "option-b", "label": "Use B", "consequence": "Requires a migration."}],
+                   "recommendedOptionId": "option-a", "blockedScope": ["task list"], "partialWork": "MUST_PAUSE"}
+        result = self.message(wid, "BLOCKER", blocker, pc)
+        status = self.status(wid)
+        workflow = next(item for item in self.call(self.desktop, "workflows", {})["workflows"] if item["workflowId"] == wid)
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"]
+                       if item["kind"] == "USER_DECISION_REQUIRED")
+        for view in (status["pendingBlocker"], workflow["pendingBlocker"], command["payload"]):
+            self.assertEqual(view["blockerMessageId"], result["blockerMessageId"])
+            self.assertEqual(view["recommendedOptionId"], "option-a")
+            self.assertEqual(view["options"][1]["consequence"], "Requires a migration.")
+
+    def test_execution_blocker_requires_exact_owner_and_resumes_only_by_decision(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        task = {"sourceTaskKey": "blocked", "title": "Blocked task", "description": "Needs a choice",
+                "dependencies": [], "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                "requiredCapabilities": []}
+        submitted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                      "tasks": [task]}, planning)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        preflight_prompt = self.capture(wid, a0, "C_WORK")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture preflight")
+        preflight = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": evidence["ref"]}]},
+            preflight_prompt)
+        v2.verify_preflight(self.path, wid, preflight["messageId"], preflight["version"])
+        task_id = submitted["taskIds"][0]
+        active_task = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(active_task["taskId"], task_id)
+        a0["taskId"] = task_id
+        plan_prompt = self.capture(wid, a0, "C_WORK")
+        round_id = self.mutate(wid, "reserve", kind="ROUND", taskId=task_id)["id"]
+        worker = {"agentSlot": "A1", "status": "ASSIGNED", "role": "dev", "scope": "fixture",
+                  "workPrompt": "work", "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                  "branch": "worker-one", "allowedFiles": ["src/one.py"]}
+        assignments = [worker, *[{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A2", "A3", "A4", "A5")]]
+        plan = {"taskId": task_id, "roundId": round_id, "strategy": "fixture", "assignments": assignments}
+        started = self.message(wid, "EXECUTION_PLAN", plan, plan_prompt)
+        command = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT")
+        self.call(self.extension, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+        wc = self.initialize(wid, "A1", self.extension, command["payload"])
+        captured = self.capture(wid, wc, "C_WORK", self.extension)
+        blocker = {"question": "Use which implementation?", "why": "Two approaches remain.",
+                   "options": [{"optionId": "use-a", "label": "Approach A", "consequence": "Add one adapter."},
+                               {"optionId": "use-b", "label": "Approach B", "consequence": "Requires a migration."}],
+                   "recommendedOptionId": "use-a", "blockedScope": ["A1 implementation"], "partialWork": "MUST_PAUSE"}
+        rejected = dict(captured)
+        rejected["ownershipEpoch"] += 1
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "BLOCKER", blocker, rejected, self.extension)
+        raised = self.message(wid, "BLOCKER", blocker, captured, self.extension)
+        waiting = self.status(wid)
+        self.assertEqual(waiting["state"], "WAITING_FOR_USER")
+        self.assertEqual(waiting["pendingBlocker"]["scope"], "EXECUTION")
+        self.assertEqual(waiting["pendingBlocker"]["correlation"]["executionId"], started["assignments"][0]["executionId"])
+        desktop_cmd = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                           if c["kind"] == "USER_DECISION_REQUIRED")
+        self.assertEqual(desktop_cmd["payload"]["options"][0]["consequence"], "Add one adapter.")
+        self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
+                     "selectedOptionId": "use-a", "decision": "Proceed with Approach A"})
+        resumed = self.status(wid)
+        self.assertEqual(resumed["state"], "EXECUTING_TASKS")
+        decision_cmd = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                            if c["kind"] == "EXECUTION_DECISION")
+        self.assertEqual(decision_cmd["payload"]["correlation"]["executionId"], started["assignments"][0]["executionId"])
+        self.assertEqual(decision_cmd["payload"]["selectedOptionId"], "use-a")
+        self.assertEqual(decision_cmd["payload"]["continuationStage"], "D_FOLLOW_UP")
+        worker_decision = next(c for c in self.call(self.extension, "commands", {})["commands"]
+                               if c["kind"] == "WORKER_DECISION")
+        self.assertEqual(worker_decision["payload"]["continuationStage"], "D_FOLLOW_UP")
+        wc["blockerMessageId"] = raised["blockerMessageId"]
+        followup = self.capture(wid, wc, "D_FOLLOW_UP", self.extension)
+        owner_status = self.status(wid, self.extension)
+        worker_conversation = next(item for item in owner_status["ownedConversations"]
+                                   if item["conversationId"] == wc["conversationId"])
+        followup_view = next(item for item in worker_conversation["prompts"] if item["promptId"] == followup["promptId"])
+        self.assertEqual(followup_view["blockerMessageId"], raised["blockerMessageId"])
+        history = self.call(self.extension, "commands", {"includeAcknowledged": True})["commands"]
+        historical_decision = next(c for c in history if c["kind"] == "WORKER_DECISION")
+        self.assertFalse(historical_decision["dispatchAllowed"])
+        self.assertEqual(historical_decision["payload"]["blockerMessageId"], raised["blockerMessageId"])
+        result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A1", "agentId": wc["agentId"],
+            "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["resolved fixture"],
+            "remaining": [], "artifacts": [], "checks": [], "blockers": []}, followup, self.extension)
+        self.assertTrue(result["finishCommandQueued"])
+
+    def test_a0_initial_execution_blocker_continues_c_before_allocating_round(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        task = {"sourceTaskKey": "initial-blocker", "title": "Initial decision", "description": "Need user input",
+                "dependencies": [], "acceptanceCriteria": ["check"], "deliverables": ["file"],
+                "requiredCapabilities": []}
+        accepted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                    "tasks": [task]}, planning)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        preflight_prompt = self.capture(wid, a0, "C_WORK")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture preflight")
+        ready = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": evidence["ref"]}]},
+            preflight_prompt)
+        v2.verify_preflight(self.path, wid, ready["messageId"], ready["version"])
+        active = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(active["taskId"], accepted["taskIds"][0])
+        a0["taskId"] = active["taskId"]
+        first_c = self.capture(wid, a0, "C_WORK")
+        blocker = {"question": "Which scope?", "why": "A product choice is needed.",
+                   "options": [{"optionId": "narrow", "label": "Narrow", "consequence": "Less coverage."},
+                               {"optionId": "broad", "label": "Broad", "consequence": "More work."}],
+                   "recommendedOptionId": "narrow", "blockedScope": ["task"], "partialWork": "MUST_PAUSE"}
+        raised = self.message(wid, "BLOCKER", blocker, first_c)
+        waiting = self.status(wid)
+        self.assertEqual(waiting["state"], "WAITING_FOR_USER")
+        self.assertNotIn("roundId", waiting)
+        self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
+                     "selectedOptionId": "narrow", "decision": "Use narrow scope"})
+        decision = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                        if c["kind"] == "EXECUTION_DECISION")
+        self.assertEqual(decision["payload"]["continuationStage"], "C_WORK")
+        self.assertNotIn("roundId", self.status(wid))
+        a0["blockerMessageId"] = raised["blockerMessageId"]
+        continuation = self.capture(wid, a0, "C_WORK")
+        self.assertNotIn("roundId", self.status(wid))
+        round_id = self.mutate(wid, "reserve", kind="ROUND", taskId=active["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        result = self.message(wid, "EXECUTION_PLAN", {"taskId": active["taskId"], "roundId": round_id,
+            "strategy": "No worker needed", "assignments": assignments}, continuation)
+        self.assertEqual(result["roundId"], round_id)
+        self.assertEqual(self.status(wid)["roundId"], round_id)
+
+    def pending_closeout(self, wid):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_workflows SET state='WAITING_FOR_APPROVAL',resume_state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.execute("INSERT INTO v2_repository_closeout VALUES(?,?,?)", (wid, "closeout-fixture", v2.encoded({"verified": "by test operator"})))
+            db.commit()
+        return self.status(wid)["version"]
+
+    def test_closeout_retains_conversations_by_default_and_when_explicit(self):
+        for index, policy in enumerate((None, "RETAIN")):
+            with self.subTest(policy=policy):
+                wid = self.upload(repository=f"owner/retain-{index}", cleanup_policy=policy)["workflowId"]
+                self.planning(wid)
+                version = self.pending_closeout(wid)
+                result = v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+                self.assertEqual(result["state"], "COMPLETED")
+                self.assertEqual(result["cleanupOperationIds"], [])
+                self.assertEqual(result["operation"], "RETAIN")
+                self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                                     for command in self.call(self.desktop, "commands", {})["commands"]))
+
+    def test_delete_policy_stays_pending_without_queuing_archive(self):
+        wid = self.upload(cleanup_policy="DELETE_AFTER_CLOSEOUT")["workflowId"]
+        self.planning(wid)
+        version = self.pending_closeout(wid)
+        with self.assertRaisesRegex(v2.Rejected, "Deletion is unsupported"):
+            v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+        self.assertEqual(self.status(wid)["version"], version)
+        self.assertEqual(self.status(wid)["state"], "WAITING_FOR_APPROVAL")
+        self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                             for command in self.call(self.desktop, "commands", {})["commands"]))
+
+    def test_unknown_cleanup_policy_is_rejected_on_upload(self):
+        with self.assertRaisesRegex(v2.Rejected, "Unknown cleanup policy"):
+            self.upload(cleanup_policy="ARCHIVE")
+
+    def test_operator_gated_archive_cleanup(self):
+        wid = self.upload(cleanup_policy="ARCHIVE_AFTER_CLOSEOUT")["workflowId"]
+        corr = self.planning(wid)
+        version = self.pending_closeout(wid)
+        authorized = v2.authorize_cleanup(self.path, wid, "closeout-fixture", version)
+        self.assertEqual(authorized["state"], "CLEANUP_PENDING")
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["kind"] == "CLEANUP_CONVERSATION")
+        self.assertEqual(command["payload"]["operation"], "ARCHIVE")
+        self.assertNotEqual(command["payload"]["operation"], "DELETE")
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed planning chat archived")
+        intent_body = {"workflowId": wid, "cleanupOperationId": command["payload"]["cleanupOperationId"],
+                       "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                       "ownershipEpoch": corr["ownershipEpoch"], "evidenceRef": evidence["ref"],
+                       "idempotencyKey": self.key(), "expectedVersion": self.status(wid)["version"]}
+        # Reproduce an archive queued by the older server for a retain workflow.
+        with closing(sqlite3.connect(self.path)) as db:
+            original_context = db.execute("SELECT context FROM v2_workflows WHERE id=?", (wid,)).fetchone()[0]
+            db.execute("UPDATE v2_workflows SET context=? WHERE id=?",
+                       (v2.encoded({"policy": {"cleanupPolicy": "RETAIN"}}), wid))
+            db.commit()
+        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
+        with self.assertRaisesRegex(v2.Rejected, "Stored policy does not authorize archive"):
+            self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertEqual(self.status(wid)["version"], intent_body["expectedVersion"])
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_workflows SET context=? WHERE id=?", (original_context, wid))
+            db.commit()
+        intent = self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertTrue(intent["dispatchAllowed"])
+        replay = self.call(self.desktop, "cleanup_intent", intent_body)
+        self.assertFalse(replay["dispatchAllowed"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
+        result = self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": command["payload"]["cleanupOperationId"],
+            "conversationId": corr["conversationId"], "agentId": corr["agentId"],
+            "result": "UNCERTAIN", "evidenceRef": evidence["ref"]}, corr)
+        self.assertEqual(result["state"], "CLEANUP_PENDING")
+        self.assertTrue(result["intentRecorded"])
+        self.assertEqual(self.status(wid)["cleanup"][0]["state"], "UNCERTAIN")
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", evidence["ref"], "")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET epoch=epoch+1 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", evidence["ref"],
+                                 "I independently checked the exact conversation")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET epoch=1 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+            db.execute("INSERT INTO v2_records VALUES(?,?,?,?,?,?)",
+                        ("foreign-evidence", wid, self.other["clientId"], "EVIDENCE", "untrusted", v2.digest("untrusted")))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                 self.status(wid)["version"], "ARCHIVED", "foreign-evidence",
+                                 "I independently checked the exact conversation")
+        result = v2.reconcile_cleanup(self.path, wid, command["payload"]["cleanupOperationId"],
+                                      self.status(wid)["version"], "ARCHIVED", evidence["ref"],
+                                      "I independently checked the exact conversation")
+        self.assertEqual(result["state"], "COMPLETED")
+
+    def initialize(self, wid, slot, actor, execution=None):
+        agent = next(a for a in self.status(wid, actor)["agents"] if a["slot"] == slot)
+        corr = {k: agent[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+        ev = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Observed exact fixture " + slot)
+        self.mutate(wid, "conversation", actor, **corr, verifiedProviderReference="fixture:" + wid + ":" + slot,
+                    evidenceRef=ev["ref"])
+        if execution:
+            corr.update({k: execution[k] for k in ("taskId", "roundId", "executionId")})
+        pc = self.capture(wid, corr, "A_INITIALIZE", actor)
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc, actor)
+        pc = self.capture(wid, corr, "B_INSTRUCTIONS", actor)
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "instructionVersion": "1", "ready": True}, pc, actor)
+        return corr
+
+    def finish(self, wid, corr, actor):
+        pc = self.capture(wid, corr, "E_FINISH", actor)
+        result = self.message(wid, "FINISH_ACK", {"agentId": corr["agentId"], "executionId": corr["executionId"],
+            "scopeComplete": True, "completed": ["fixture work"], "remaining": [], "limitations": [], "blockers": []},
+            pc, actor)
+        return pc, result["messageId"]
+
+    def prepare_two_tasks(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        pc = self.ready_planning(wid)
+        first = {"sourceTaskKey": "first", "title": "First", "description": "First task", "dependencies": [],
+                 "acceptanceCriteria": ["check"], "deliverables": ["file"], "requiredCapabilities": []}
+        second = {**first, "sourceTaskKey": "second", "dependencies": ["first"]}
+        accepted = self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"],
+                                "tasks": [first, second]}, pc)
+        a0 = self.initialize(wid, "A0", self.desktop)
+        pc = self.capture(wid, a0, "C_WORK")
+        ev = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture repo preflight")
+        preflight = self.message(wid, "REPOSITORY_READY", {"repository": "owner/repo", "baseBranch": "main",
+            "baseCommit": "fixture", "checks": [{"name": "repo", "result": "PASS", "evidenceRef": ev["ref"]}]}, pc)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        v2.verify_preflight(self.path, wid, preflight["messageId"], preflight["version"])
+        task = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
+        self.assertEqual(task["taskId"], accepted["taskIds"][0])
+        a0["taskId"] = task["taskId"]
+        return wid, accepted, a0, task
+
+    def test_repository_closeout_report_waits_for_independent_operator(self):
+        wid, _, a0, _ = self.prepare_two_tasks()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
+            db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.commit()
+        a0.pop("taskId")
+        prompt = self.capture(wid, a0, "C_WORK")
+        record = self.mutate(wid, "record", kind="EVIDENCE", content="Captured A0 report; operator verification pending.")
+        report = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
+                  "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
+                  "checks": [{"name": "Build", "result": "PASS", "evidenceRef": record["ref"]}]}
+        with self.assertRaisesRegex(v2.Rejected, "Repository scope mismatch"):
+            self.message(wid, "REPOSITORY_CLOSEOUT", {**report, "repository": "owner/other"}, prompt)
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "REPOSITORY_CLOSEOUT", {**report, "merge": "MERGED"}, prompt)
+        result = self.message(wid, "REPOSITORY_CLOSEOUT", report, prompt)
+        self.assertEqual(result["state"], "WAITING_FOR_APPROVAL")
+        self.assertFalse(result["cleanupAuthorized"])
+        self.assertEqual(self.status(wid)["pendingVerification"],
+                         {"kind": "CLOSEOUT", "messageId": result["messageId"]})
+        self.assertFalse(any(command["kind"] == "CLEANUP_CONVERSATION"
+                             for command in self.call(self.desktop, "commands", {})["commands"]))
+        self.assertEqual(v2.authorize_cleanup(self.path, wid, result["messageId"], result["version"])["state"],
+                         "COMPLETED")
+
+    def test_task_failure_requires_review_and_does_not_advance_cursor(self):
+        wid, accepted, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        plan = self.message(wid, "EXECUTION_PLAN", {
+            "taskId": task["taskId"], "roundId": rid, "strategy": "Fixture review", "assignments": assignments}, pc)
+        a0.update(roundId=rid, executionId=plan["supervisorExecutionId"])
+        failure = {"taskId": task["taskId"], "reason": "Fixture failure", "remaining": ["check"], "blockers": []}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_FAILED", failure, pc)
+        review = self.capture(wid, a0, "D_FOLLOW_UP")
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_FAILED", {**failure, "taskId": accepted["taskIds"][1]}, review)
+        result = self.message(wid, "TASK_FAILED", failure, review)
+        self.assertEqual(result["state"], "FAILED")
+        self.assertEqual(self.status(wid)["cursor"], 0)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT state FROM v2_tasks WHERE workflow_id=? ORDER BY position",
+                                        (wid,)).fetchall(), [("FAILED",), ("PENDING",)])
+            self.assertEqual(db.execute("SELECT state FROM v2_rounds WHERE id=?", (rid,)).fetchone(), ("FAILED",))
+
+    def test_dependency_round_and_verified_ordered_cursor(self):
+        wid, accepted, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        worker = {"status": "ASSIGNED", "role": "dev", "scope": "fixture", "workPrompt": "work",
+                  "acceptanceCriteria": ["check"], "deliverables": ["file"]}
+        assignments = [
+            {**worker, "agentSlot": "A1", "branch": "worker-one", "allowedFiles": ["src/one.py"]},
+            {**worker, "agentSlot": "A2", "branch": "worker-two", "allowedFiles": ["src/two.py"], "dependencies": ["A1"]},
+            *[{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A3", "A4", "A5")]]
+        plan = {"taskId": task["taskId"], "roundId": rid, "strategy": "fixture", "assignments": assignments}
+        overlapping = [dict(a) for a in assignments]
+        overlapping[1]["allowedFiles"] = ["src"]
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "EXECUTION_PLAN", {**plan, "assignments": overlapping}, pc)
+        result = self.message(wid, "EXECUTION_PLAN", plan, pc)
+        a0.update(roundId=rid, executionId=result["supervisorExecutionId"])
+        finish_ids = []
+        for slot in ("A1", "A2"):
+            commands = self.call(self.extension, "commands", {})["commands"]
+            self.assertEqual([c["payload"]["assignment"]["agentSlot"] for c in commands], [slot])
+            packet = commands[0]["payload"]
+            wc = self.initialize(wid, slot, self.extension, packet)
+            pc = self.capture(wid, wc, "C_WORK", self.extension)
+            result = self.message(wid, "WORKER_RESULT", {"agentSlot": slot, "agentId": wc["agentId"],
+                "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture"],
+                "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+            self.assertTrue(result["finishCommandQueued"])
+            finish_command = next(c for c in self.call(self.extension, "commands", {})["commands"]
+                                  if c["kind"] == "WORKER_FINISH")
+            self.assertEqual(finish_command["payload"]["stage"], "E_FINISH")
+            self.assertEqual(finish_command["payload"]["executionId"], wc["executionId"])
+            _, ack = self.finish(wid, wc, self.extension)
+            finish_ids.append(ack)
+
+        # A1 finishes in round one and is not reassigned in round two. Its
+        # FINISH_ACK must remain available for the task-wide TASK_COMPLETE gate.
+        pc = self.capture(wid, a0, "D_FOLLOW_UP")
+        rid2 = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        followup_worker = {"status": "ASSIGNED", "role": "dev", "scope": "follow-up", "workPrompt": "follow-up work",
+                           "acceptanceCriteria": ["check"], "deliverables": ["file"]}
+        followup_assignments = [
+            {"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2")
+        ] + [{**followup_worker, "agentSlot": "A3", "branch": "worker-three",
+              "allowedFiles": ["src/three.py"]}] + [
+            {"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A4", "A5")
+        ]
+        followup_plan = {"taskId": task["taskId"], "roundId": rid2, "strategy": "follow-up",
+                         "assignments": followup_assignments}
+        followup = self.message(wid, "FOLLOW_UP_PLAN", {"taskId": task["taskId"], "previousRoundId": rid,
+                                  "nextRoundId": rid2, "plan": followup_plan}, pc)
+        a0.update(roundId=rid2, executionId=followup["supervisorExecutionId"])
+        packet = next(c["payload"] for c in self.call(self.extension, "commands", {})["commands"]
+                      if c["kind"] == "WORKER_ASSIGNMENT")
+        wc = self.initialize(wid, "A3", self.extension, packet)
+        pc = self.capture(wid, wc, "C_WORK", self.extension)
+        result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A3", "agentId": wc["agentId"],
+            "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture follow-up"],
+            "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+        self.assertTrue(result["finishCommandQueued"])
+        _, ack = self.finish(wid, wc, self.extension)
+        finish_ids.append(ack)
+        summary = self.call(self.desktop, "summary", {"workflowId": wid})
+        self.assertEqual(summary["round"]["state"], "REVIEW")
+        self.assertEqual([o["outcome"] for o in summary["round"]["outcomes"]],
+                         ["NOT_REQUIRED", "NOT_REQUIRED", "WORK_COMPLETE", "NOT_REQUIRED", "NOT_REQUIRED"])
+        finishes = {row["agentSlot"]: row for row in summary["workerFinishes"]}
+        self.assertEqual(set(finishes), {"A1", "A2", "A3"})
+        self.assertEqual(finishes["A1"]["roundId"], rid)
+        self.assertTrue(finishes["A1"]["agentId"])
+        self.assertEqual(finishes["A1"]["outcome"], "WORK_COMPLETE")
+        self.assertEqual(finishes["A1"]["finishMessageId"], finish_ids[0])
+        self.assertTrue(finishes["A1"]["resultMessageId"])
+        self.assertEqual(finishes["A1"]["scopeComplete"], True)
+        self.assertLessEqual(len(finishes["A1"]["sourceResponses"]), 5)
+        self.assertTrue(all(set(ref) == {"promptId", "responseRef", "stage"}
+                            for ref in finishes["A1"]["sourceResponses"]))
+        self.assertEqual({ref["stage"] for ref in finishes["A1"]["sourceResponses"]},
+                         {"A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK", "E_FINISH"})
+        self.assertTrue(all(ref["responseRef"] for ref in finishes["A1"]["sourceResponses"]))
+        self.assertEqual(finishes["A2"]["roundId"], rid)
+        self.assertEqual(finishes["A2"]["finishMessageId"], finish_ids[1])
+        self.assertEqual(finishes["A3"]["executionId"], wc["executionId"])
+        self.assertEqual(finishes["A3"]["roundId"], rid2)
+        self.assertEqual(finishes["A3"]["finishMessageId"], finish_ids[2])
+        self.assertTrue(finishes["A3"]["resultMessageId"])
+        pc, ack = self.finish(wid, a0, self.desktop)
+        finish_ids.append(ack)
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture acceptance evidence")
+        payload = {"taskId": task["taskId"], "acceptanceResults": [{"criterion": "check", "passed": True,
+                   "evidenceRef": evidence["ref"]}], "finishAckMessageIds": finish_ids, "evidenceRefs": [evidence["ref"]]}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_COMPLETE", {**payload, "finishAckMessageIds": finish_ids[:-1]}, pc)
+        report = self.message(wid, "TASK_COMPLETE", payload, pc)
+        self.assertEqual(self.status(wid)["cursor"], 0)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        v2.verify_task(self.path, wid, report["messageId"], report["version"])
+        self.assertEqual(self.status(wid)["cursor"], 1)
+        self.assertEqual(self.call(self.desktop, "active_task", {"workflowId": wid})["task"]["taskId"],
+                         accepted["taskIds"][1])
+
+
+if __name__ == "__main__":
+    unittest.main()
