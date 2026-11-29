@@ -31,9 +31,9 @@ export interface WorkflowView {
   state: string;
   stateVersion: number;
   activeTaskId?: string;
-  taskCount: number;
-  completedTaskCount: number;
-  blockers: {messageId: string; question: string; options: {id: string; label: string}[]}[];
+  taskCount?: number;
+  completedTaskCount?: number;
+  blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];
 }
 export interface Correlation {
   workflowId: string;
