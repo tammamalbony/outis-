@@ -22,6 +22,7 @@ public partial class MainWindow
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
     private TextBox? workflowCommands;
+    private Button? runWorkflowCommand;
     private PasswordBox? workflowEnrollment;
     private readonly List<Button> workflowActions = new();
     private bool updatingWorkflowSelector;
@@ -104,7 +105,8 @@ public partial class MainWindow
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
         workflowCommands.MaxHeight = 260;
-        Section("Owned command queue", Stack(Text("Read-only until the production command contract and UI execution adapter are verified. No delivery acknowledgment is sent here.", 12, Muted), workflowCommands));
+        runWorkflowCommand = Action("Run next supported command", async () => await RunSelectedProductionCommandAsync());
+        Section("Owned command queue", Stack(Text("Planning and A0 use a bounded production runner with exact-title checks and durable prompt journals. Worker assignments remain extension-owned; uncertain or unsupported operations pause without retry.", 12, Muted), workflowCommands, runWorkflowCommand));
         SetWorkflowActions(false);
         _ = RefreshWorkflowsAsync(true);
     }
@@ -249,6 +251,42 @@ public partial class MainWindow
         {
             await client.RetryControlAsync(id, workflowShutdown.Token);
             Feedback.Text = "Pending control acknowledged by server.";
+        });
+        await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task RunSelectedProductionCommandAsync()
+    {
+        if (workflowBusy || selectedWorkflowId is not { } selected) return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            var queued = await client.CommandsAsync(workflowShutdown.Token);
+            if (!queued.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
+                throw new IOException("Command list contract unavailable.");
+            var command = commands.EnumerateArray().FirstOrDefault(item =>
+                item.TryGetProperty("workflowId", out var workflow) && workflow.ValueKind == JsonValueKind.String && workflow.GetString() == selected &&
+                item.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True);
+            if (command.ValueKind != JsonValueKind.Object)
+            {
+                Feedback.Text = "No dispatchable Desktop planning/A0 command is available. Worker assignments are extension-owned.";
+                return;
+            }
+            if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "INITIALIZE_A0"))
+            {
+                Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
+                return;
+            }
+            var runner = new ProductionConversationRunner(client, async status =>
+            {
+                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
+                await Task.CompletedTask;
+            }, workflowShutdown.Token);
+            try { await runner.RunCommandAsync(command); }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Feedback.Text = $"Workflow paused safely: {error.Message}";
+            }
         });
         await RefreshWorkflowsAsync(true);
     }

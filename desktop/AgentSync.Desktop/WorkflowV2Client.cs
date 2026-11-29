@@ -22,6 +22,7 @@ internal sealed class WorkflowV2Client : IDisposable
     private Identity identity;
     internal string? ClientId => identity.ClientId;
     internal string JournalDirectory => Path.GetDirectoryName(identityPath)!;
+    internal string ServerOrigin => endpoint.GetLeftPart(UriPartial.Authority);
     internal bool Registered => !string.IsNullOrEmpty(identity.ClientId) && !string.IsNullOrEmpty(identity.Token);
 
     internal WorkflowV2Client(Uri endpoint)
@@ -64,11 +65,14 @@ internal sealed class WorkflowV2Client : IDisposable
     internal Task<JsonElement> WorkflowsAsync(CancellationToken ct) => CallAsync("workflows", new { }, ct);
     internal Task<JsonElement> StatusAsync(string workflowId, CancellationToken ct) =>
         CallAsync("status", new { workflowId }, ct);
-    internal Task<JsonElement> CommandsAsync(CancellationToken ct) => CallAsync("commands", new { limit = 10 }, ct);
+    internal Task<JsonElement> CommandsAsync(CancellationToken ct, bool includeAcknowledged = false) =>
+        CallAsync("commands", new { limit = 10, includeAcknowledged }, ct);
     internal Task<JsonElement> ActiveTaskAsync(string workflowId, CancellationToken ct) =>
         CallAsync("active_task", new { workflowId }, ct);
     internal Task<JsonElement> SummaryAsync(string workflowId, CancellationToken ct) =>
         CallAsync("summary", new { workflowId }, ct);
+    internal Task<JsonElement> ReadRecordAsync(string workflowId, string kind, string reference, int offset, CancellationToken ct) =>
+        CallAsync("read_record", new { workflowId, kind, @ref = reference, offset, limit = 4096 }, ct);
 
     private string ControlPath(string workflowId) => Path.Combine(Path.GetDirectoryName(identityPath)!,
         "control-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(workflowId))) + ".dpapi");

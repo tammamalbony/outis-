@@ -45,4 +45,16 @@ internal static class ProductionConversation
         return new(blank && idle, false, blank, false, idle, composer.Supported ? composer.Detail : null,
             chat?.LastMessage, chat?.LastResponse);
     }
+
+    internal static ProductionChatObservation ObserveNewDraft(string expectedDraft)
+    {
+        var snapshot = DesktopChat.Observe();
+        var chat = snapshot.Conversation;
+        var composer = DesktopChat.ReadCurrentComposer();
+        var newView = snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" &&
+            chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null };
+        var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
+        return new(newView && composer.Supported, false, newView, false, idle,
+            composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
+    }
 }

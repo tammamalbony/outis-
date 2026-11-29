@@ -7,7 +7,7 @@ Base: `a6f5e7bd41d01d8ad18e6a8e823b07dfc3550ea0`; branch: `agentsync2/desktop-or
 ## Implemented source slices
 
 - WorkflowV2Client.cs: per-origin installation registration and DPAPI credential storage, authenticated loopback v2 calls, heartbeat, workflow listing/status, command metadata, version-checked controls and durable exact-request control retry. Legacy bridge remains separate.
-- WorkflowDashboard.cs / MainWindow.xaml.cs: multi-workflow dashboard with registration, status, queue metadata, pause/resume/stop/recover and pending-control reconciliation. RECOVER is enabled only in server-supported states, asks for confirmation and explains that uncertain prompts must be reconciled before resuming. RESUME is offered from RECOVERING and the server enforces prompt and client-liveness prerequisites. Status is explicitly stale on refresh failure. Queue remains read-only and does not send delivery acknowledgment.
+- WorkflowDashboard.cs / MainWindow.xaml.cs: multi-workflow dashboard with registration, status, queue metadata, pause/resume/stop/recover, pending-control reconciliation, and a deliberate **Run next supported command** action for Desktop-owned planning/A0 commands. RECOVER follows server-supported state gates; uncertain prompts must be reconciled before resuming. Status is explicitly stale on refresh failure.
 - DesktopPromptJournal.cs: encrypted per-command/per-prompt checkpoints, ownership/epoch correlation, A–E stage labels, exact prompt identity and fingerprint, durable send intent and response observation reconciliation. No automatic repeat of uncertain send.
 - ProductionConversation.cs / DesktopChat.cs: separate production observation boundary, unique exact-title search, prior/current turn verification, draft preservation, empty-view observation. Legacy search default unchanged.
 - WorkflowPlanning.cs: v2 planning prompt builder and strict task-list/blocker JSON parsing, dependency and scope checks; no invocation of a verified production planning conversation yet.
@@ -19,9 +19,9 @@ Base: `a6f5e7bd41d01d8ad18e6a8e823b07dfc3550ea0`; branch: `agentsync2/desktop-or
 | Assignment | Checklist | Status |
 |---|---|---|
 | A Desktop inventory/API handoff | 3.3–3.5, 4.1–4.5, 5, 10.5–10.7, Desktop parts of 9/11 | Inventory and written requirements delivered; direct receipt unverified |
-| B planning/A0 | 3.3–3.5, 5 | Partial: transport, registration, planning validation, protocol adapter; production planner/A0 runner, preflight, summaries, blocker/decision UI and concurrent execution remain unfinished |
-| C conversation reliability | 4.1–4.5, 9 | Partial: journal and read-only observation; no active A–E runner, creation/rename, submission automation, full capture proof or restart/epoch recovery acceptance |
-| D dashboard/cleanup | 10.5–10.7, 11 | Partial dashboard; cleanup API is unavailable and no cleanup action is exposed |
+| B planning/A0 | 3.3–3.5, 5 | Guided runner covers planning A/B/C and structured task-list/blocker submission; A0 covers A/B, then pauses at repository preflight because trusted repository verification is unavailable |
+| C conversation reliability | 4.1–4.5, 9 | The prompt journal models A–E; the production runner currently executes A/B/C only and uses guarded draft/send/capture checks. Deterministic title must be set manually after initial response. Restarted uncertain sends are never repeated; live recovery/epoch acceptance remains pending |
+| D dashboard/cleanup | 10.5–10.7, 11 | Partial dashboard with blocker option dialog and recovery control. Cleanup API is unavailable and no cleanup action is exposed |
 | E handoff | All owned IDs | This report; no checklist acceptance boxes changed |
 
 ## Integration dependencies
@@ -37,8 +37,11 @@ Agent 4: build on Windows with .NET SDK, test DPAPI/registration and restart, se
 ## Continuation evidence (2026-11-28)
 
 - Reviewed Agent 1's published API mapping and `orchestrator.py` control handler in the sibling server branch. Desktop now follows the implemented RECOVER transition (`PREPARING_TASK_LIST`, `INITIALIZING_A0`, `REPOSITORY_PREFLIGHT`, `EXECUTING_TASKS`, or `REPOSITORY_CLOSEOUT` → `RECOVERING`) and exposes RESUME from `RECOVERING`; the server rejects resume while prompts are unresolved or either assigned client is stale/revoked.
-- `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj` succeeded with 0 warnings and 0 errors on the available Windows .NET SDK.
-- No live ChatGPT UI/provider recovery or cleanup was executed. Automatic planning/A0 and production A–E execution remain disconnected from the read-only production observation boundary. Cleanup remains unsupported by the mapped server API. This is not acceptance-tested and is not production-ready.
+- Added `ProductionConversationRunner.cs`, a separate production command path that consumes `PREPARE_TASK_LIST`, `PLANNING_DECISION`, and `INITIALIZE_A0`. It derives deterministic workflow/agent titles, journals server prompts and local send phases, uses guarded UIA draft/send primitives, checks unique exact-title identity and stable responses, handles planning JSON and blocker choice, and leaves unsupported/uncertain work paused. It can continue from server-confirmed submitted prompts without resending. The current runner executes A/B/C stages only; D/E rounds and worker chats are not Desktop-owned.
+- Planning can reach the server's task-list or blocker transition. A0 completes A/B initialization and then pauses: Desktop cannot independently verify repository state, and the mapped contract requires a trusted preflight verifier before task dispatch. Worker assignments remain extension-owned; Desktop does not drive worker chats, execute rounds, or verify closeout.
+- The ChatGPT provider exposes no verified rename action in this branch. After the initial identity response, the runner waits for an operator to rename the active chat to its deterministic exact title, then verifies that title by unique search. No cleanup operation is present in the current API.
+- `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj --no-restore` succeeded with 0 warnings and 0 errors. `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj --no-restore` passed, including focused production-runner state-transition checks and the existing UIA composer fixture.
+- No live ChatGPT UI/provider recovery or cleanup was executed. This remains unverified for acceptance and is not production-ready.
 
 ## Original handoff evidence and limitations
 

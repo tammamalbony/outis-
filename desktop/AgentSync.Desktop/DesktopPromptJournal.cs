@@ -95,7 +95,7 @@ internal sealed class DesktopPromptJournal
             command.ExpectedVersion < 0 || !Enum.IsDefined(command.Stage) ||
             new[] { command.CommandId, command.ClientId, command.WorkflowId, command.AgentId, command.ConversationId,
                 command.PromptId, command.ExactTitle, command.Body }.Any(string.IsNullOrWhiteSpace) ||
-            command.ExactTitle.Any(char.IsControl) || command.Body.Length > 20000 ||
+            command.ExactTitle.Any(char.IsControl) || Encoding.UTF8.GetByteCount(command.Body) > 300 * 1024 ||
             Fingerprint(command.Body) != command.Fingerprint)
             throw new InvalidOperationException("Invalid Desktop-owned prompt command.");
         if (command.Stage != DesktopPromptStage.A_INITIALIZE &&

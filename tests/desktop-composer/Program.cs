@@ -30,6 +30,7 @@ internal static class Program
             "The Codex new-task heading must be accepted.");
         Require(DesktopChat.NewChatEvidence("New task", true, false, false, true, true) is null,
             "A saved conversation with a generic title cannot be treated as new.");
+        CheckProductionRunnerDecisions();
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
@@ -188,6 +189,35 @@ internal static class Program
         Require(interrupted is { Ready: false, Result: "Waiting for reply" },
             "Stopping during a wait lost the last observation.");
         Console.WriteLine("PASS Auto-run: pauses, resumes, retries observations, stops after failures, and preserves evidence on cancel.");
+    }
+
+    private static void CheckProductionRunnerDecisions()
+    {
+        const string prompt = "current prompt";
+        const string previousPrompt = "previous prompt";
+        const string previousResponse = "previous response";
+        const string stableResponse = "stable response";
+        var command = new DesktopPromptCommand("command", "client", "workflow", "agent", "PLANNING",
+            "conversation", 1, 1, "prompt", DesktopPromptStage.C_WORK, "AgentSync2-title", prompt,
+            DesktopPromptJournal.Fingerprint(prompt), previousPrompt, previousResponse, null, null, null, null);
+        var checkpoint = new DesktopPromptCheckpoint(command, DesktopPromptPhase.DraftIntended, null, null, null, null);
+        var ownedReady = new ProductionChatObservation(true, true, false, false, true, "", previousPrompt, previousResponse);
+        Require(ProductionConversationRunner.Decide(checkpoint, ownedReady) == ProductionRunnerDecision.PrepareDraft,
+            "A verified idle chat with the previous turn should permit preparing a new draft.");
+        var ownedDraft = ownedReady with { Draft = prompt };
+        Require(ProductionConversationRunner.Decide(checkpoint, ownedDraft) == ProductionRunnerDecision.SubmitOnce,
+            "An exact durable draft should permit one submit attempt.");
+        var sending = checkpoint with { Phase = DesktopPromptPhase.SendIntended };
+        Require(ProductionConversationRunner.Decide(sending,
+            ownedReady with { LastPrompt = prompt, Draft = "", Generating = true, Idle = false }) == ProductionRunnerDecision.WaitForResponse,
+            "A generating response must wait without retrying Send.");
+        var submitted = checkpoint with { Phase = DesktopPromptPhase.Submitted };
+        var stable = ownedReady with { LastPrompt = prompt, LastResponse = stableResponse, Draft = "" };
+        Require(ProductionConversationRunner.Decide(submitted, stable, stable) == ProductionRunnerDecision.CaptureResponse,
+            "Two identical idle samples must allow response capture.");
+        Require(ProductionConversationRunner.Decide(submitted, stable with { ExactUniqueTitle = false }, stable) == ProductionRunnerDecision.Reconcile,
+            "A title mismatch must require reconciliation and never authorize a resend.");
+        Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
     }
 
     private static void RunFixture()
