@@ -87,13 +87,25 @@ export class WorkerExecutor {
       if(j && commandIdentity(j.command)!==commandIdentity(c)) throw new Error('Conflicting prompt replay; do not operate chat.');
       if(j?.phase==='ACKED') return;
       if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
+      // A following server command proves that the prior structured transition
+      // committed, even if the browser journal was interrupted before its ACK write.
+      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'){
+        for(const prior of await this.journal.list()){
+          const followsInit=c.stage==='B_INSTRUCTIONS'&&prior.command.conversationId===c.conversationId&&prior.command.stage==='A_INITIALIZE';
+          const followsWork=c.stage==='E_FINISH'&&prior.command.conversationId===c.conversationId&&prior.command.executionId===c.executionId&&
+            (prior.command.stage==='C_WORK'||prior.command.stage==='D_FOLLOW_UP');
+          if(!followsInit&&!followsWork||prior.phase==='ACKED')continue;
+          if(followsWork)await this.server.ackCommand(client,prior.command,prior.command.commandId+':ack');
+          prior.phase='ACKED';await this.journal.put(prior);
+        }
+      }
       const other=(await this.journal.list()).find(item=>item.command.conversationId===c.conversationId &&
         item.command.promptId!==c.promptId && item.phase!=='ACKED');
       if(other) throw new Error('Previous conversation command is unresolved.');
       if(!j){j={command:c,phase:'PREPARED'};await this.journal.put(j);}
       const save=async()=>{await this.journal.put(j!);};
       const authorize=async(action:'submit'|'observe')=>{
-        const g=await this.server.authorize(client,c);assertGrant(c,g,action);
+        const g=await this.server.authorize(client,c,action);assertGrant(c,g,action);
         if(j!.url&&j!.url!==home&&(!g.conversationUrl||exactConversation(g.conversationUrl)!==exactConversation(j!.url)))
           throw new Error('Server does not authorize the saved provider URL.');
         return g;
@@ -171,8 +183,12 @@ export class WorkerExecutor {
         j.phase='ACCEPTED';await save();
       }
       if(j.phase==='ACCEPTED'){
-        await this.server.ackCommand(client,c,c.promptId+':ack');
-        j.phase='ACKED';await save();
+        // A/B share one server delivery command. Keep it outstanding after A so
+        // the server-authorized B_INSTRUCTIONS stage can be delivered next.
+        if(c.stage!=='A_INITIALIZE'){
+          await this.server.ackCommand(client,c,c.commandId+':ack');
+          j.phase='ACKED';await save();
+        }
       }
     } finally {this.busy.delete(c.conversationId);}
   }

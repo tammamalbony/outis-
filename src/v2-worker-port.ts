@@ -56,6 +56,11 @@ export interface PromptCommand extends Correlation {
   promptFingerprint: string;
   conversationUrl?: string;
   instructionVersion?: string;
+  /** Canonical server assignment data. It is treated as untrusted task input. */
+  assignment?: Record<string, unknown>;
+  repository?: string;
+  baseBranch?: string;
+  dispatchAllowed?: boolean;
 }
 export interface DispatchGrant {
   commandId: string;
@@ -82,6 +87,8 @@ export interface SubmissionEvidence {
 export interface ResponseReceipt {
   responseRef: string;
   fingerprint: string;
+  capturedAt?: string;
+  providerMessageId?: string;
 }
 export interface RecoveryObservation {
   action: string;
@@ -114,7 +121,7 @@ export interface WorkerServerPort {
   uploadTodo(client: ClientIdentity, input: TodoInput): Promise<{workflowId: string; duplicate: boolean}>;
   listWorkflows(client: ClientIdentity): Promise<WorkflowView[]>;
   poll(client: ClientIdentity): Promise<PromptCommand[]>;
-  authorize(client: ClientIdentity, command: PromptCommand): Promise<DispatchGrant>;
+  authorize(client: ClientIdentity, command: PromptCommand, action: 'submit'|'observe'): Promise<DispatchGrant>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;
   storeResponse(client: ClientIdentity, command: PromptCommand, capture: RawCapture, key: string): Promise<ResponseReceipt>;

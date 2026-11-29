@@ -40,7 +40,7 @@ export class ExtensionWorkflowClient {
     if(this.identity)return this.identity;
     const operation=(async()=>{
       const values=await browser.storage.local.get([installationKey,clientKey]);
-      let installationId=values[installationKey];
+      let installationId: string|undefined=typeof values[installationKey]==='string'?values[installationKey] as string:undefined;
       if(typeof installationId!=='string'||!installationId){
         installationId=crypto.randomUUID();
         await browser.storage.local.set({[installationKey]:installationId});
@@ -122,13 +122,12 @@ export class ExtensionWorkflowClient {
     const existing=ordered.filter(c=>active.has(c.conversationId));
     const newCommands=ordered.filter(c=>!active.has(c.conversationId)).slice(0,Math.max(0,this.capacity-active.size));
     const selected=[...existing,...newCommands].slice(0,this.capacity);
-    const results=await Promise.allSettled(selected.map(c=>this.executor!.step(client,c)));
-    // Keep errors isolated; no client-side state advancement or retries of external actions.
-    for(let i=0;i<results.length;i++){
-      const result=results[i];
-      if(result.status==='rejected'){
-        const command=selected[i];
-        const reason=result.reason instanceof Error?result.reason.message:'Worker operation failed.';
+    // The server uses workflow-wide expectedVersion. Serialize commands so two
+    // workers in one workflow cannot race state transitions from this client.
+    for(const command of selected){
+      try{await this.executor.step(client,command);}
+      catch(error){
+        const reason=error instanceof Error?error.message:'Worker operation failed.';
         await this.server.reportRecovery(client,command,{
           action:'CLIENT_RECONCILIATION_REQUIRED',outcome:'BLOCKED',evidence:reason.slice(0,1000),retryAllowed:false,
         },command.promptId+':client-error:'+await fingerprint(reason)).catch(()=>{/* disconnected; journal remains */});
