@@ -1,3 +1,5 @@
+import {ExtensionWorkflowClient,type TodoContext} from '../src/v2-workflow-client';
+import {v2HttpPort,enrollV2} from '../src/v2-http-port';
 import { browser } from 'wxt/browser';
 import { db,queuePrompt,getPendingPrompt,confirmOrder,observeRegisteredChat,getBridgeObservation,getPendingBridgeUpdates,acknowledgeNotification,recordBridgePrompt,registerChat,importProtocolMessage,importProtocolBatch,isChatSetupRetryAuthorized,approveTeamPlan } from '../src/database';
 import { conversationUrl,event,standbyPrompt,initialPrompt } from '../src/core';
@@ -416,11 +418,38 @@ async function handleContinueA0Workflow(message:unknown,sender:BridgeSender){
   return {continued:true};
 }
 
+// V2 remains isolated from legacy Dexie teams and the legacy diagnostic token.
+const v2Client=new ExtensionWorkflowClient(v2HttpPort);
+async function handleV2Request(message:unknown,sender:BridgeSender){
+  if(sender.id!==browser.runtime.id||sender.tab?.id!==undefined)throw new Error('Untrusted v2 extension request.');
+  const request=message as {type:string;code?:unknown;files?:unknown;context?:unknown};
+  if(request.type==='AGENTSYNC_V2_ENROLL'){
+    if(typeof request.code!=='string')throw new Error('Enrollment code required.');
+    return {identity:await enrollV2(request.code)};
+  }
+  if(request.type==='AGENTSYNC_V2_UPLOAD'){
+    if(!Array.isArray(request.files)||request.files.length>20||
+      request.files.some(f=>!f||typeof f.name!=='string'||typeof f.content!=='string'))throw new Error('Invalid TODO file list.');
+    const context=request.context as TodoContext|undefined;
+    if(!context||typeof context.repository!=='string'||typeof context.baseBranch!=='string'||
+       typeof context.instructions!=='string'||![context.requirements,context.preferences,context.permissions]
+        .every(list=>Array.isArray(list)&&list.every(value=>typeof value==='string')))throw new Error('Invalid TODO context.');
+    return {receipts:await v2Client.upload(request.files,context)};
+  }
+  if(request.type==='AGENTSYNC_V2_STATUS'){
+    let error:string|undefined;
+    try{await v2Client.synchronize();}catch(cause){error=errorText(cause);}
+    return {views:await v2Client.cachedViews(),error};
+  }
+  throw new Error('Unsupported v2 extension request.');
+}
+
 export default defineBackground(() => {
   const heartbeatAlarm = 'agentsync-local-mcp-heartbeat';
   const pingLocalMcp = () => {
     // The local server may be stopped intentionally. The next alarm retries.
     void sendLocalMcpHeartbeat().catch(() => {});
+    void v2Client.synchronize().catch(() => {});
   };
   const ensureHeartbeatAlarm = async () => {
     if (!(await browser.alarms.get(heartbeatAlarm)))
@@ -446,6 +475,10 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener((message,sender,sendResponse)=>{
     if(!message||typeof message!=='object')return false;
     const type=(message as {type?:string}).type;
+    if(type==='AGENTSYNC_V2_ENROLL'||type==='AGENTSYNC_V2_UPLOAD'||type==='AGENTSYNC_V2_STATUS'){
+      void handleV2Request(message,sender).then(sendResponse,error=>sendResponse({error:errorText(error)}));
+      return true;
+    }
     if(type!=='AGENTSYNC_CHAT_SNAPSHOT'&&type!=='AGENTSYNC_START_APPROVED_TEAM'&&type!=='AGENTSYNC_START_A0_PLANNING_BATCH'&&type!=='AGENTSYNC_RETRY_PENDING_ORDER'&&type!=='AGENTSYNC_CONTINUE_A0_WORKFLOW')return false;
     const operation=type==='AGENTSYNC_CHAT_SNAPSHOT'?handleChatSnapshot(message,sender):type==='AGENTSYNC_START_APPROVED_TEAM'?handleStartApprovedTeam(message,sender):type==='AGENTSYNC_START_A0_PLANNING_BATCH'?handleStartA0PlanningBatch(message,sender):type==='AGENTSYNC_RETRY_PENDING_ORDER'?handleRetryPendingOrder(message,sender):handleContinueA0Workflow(message,sender);
     void operation.then(sendResponse,error=>sendResponse({error:errorText(error)}));
