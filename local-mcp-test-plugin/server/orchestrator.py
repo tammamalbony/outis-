@@ -1745,8 +1745,9 @@ def authorize_task_cleanup(db, w, task_id, conversation, operation):
 
 
 def start_task_closeout(db, w, client, reply):
-    need(cleanup_policy(w) == "DELETE_AFTER_CLOSEOUT", "policy.cleanupPolicy",
-         "This workflow has not authorized automatic chat deletion", "CONFLICT", 409)
+    policy = cleanup_policy(w)
+    need(policy in ("DELETE_AFTER_CLOSEOUT", "RETAIN", "ARCHIVE_AFTER_CLOSEOUT"),
+         "policy.cleanupPolicy", "Unsupported cleanup policy", "CONFLICT", 409)
     task = active_task_row(db, w)
     need(task and task["id"] == reply["taskId"] and no_active_prompts(db, w["id"]),
          "taskId", "Active task and settled prompts required", "CONFLICT", 409)
@@ -1755,11 +1756,8 @@ def start_task_closeout(db, w, client, reply):
     pending = db.execute("""SELECT 1 FROM v2_commands WHERE workflow_id=? AND acked=0
         AND kind IN ('WORKER_ASSIGNMENT','WORKER_FINISH','WORKER_DECISION')""", (w["id"],)).fetchone()
     need(not pending, "taskId", "Outstanding worker commands", "CONFLICT", 409)
-    executions = db.execute("SELECT * FROM v2_executions WHERE task_id=? AND slot IN ('A1','A2','A3','A4','A5')",
-                            (task["id"],))
-    need(all(result_outcome(row) == "WORK_COMPLETE" and row["finish_body"] and
-             json.loads(row["finish_body"])["scopeComplete"] for row in executions),
-         "taskId", "Worker completion evidence is missing", "CONFLICT", 409)
+    # A successful later execution supersedes the earlier result for that slot.
+    worker_finishes(db, task["id"])
     scoped = db.execute("""SELECT DISTINCT c.* FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.workflow_id=? AND c.client_id=? AND a.slot IN ('A0','A1','A2','A3','A4','A5')
         AND (c.id=? OR EXISTS (SELECT 1 FROM v2_executions x WHERE x.agent_id=a.id AND x.task_id=?)
@@ -1771,14 +1769,40 @@ def start_task_closeout(db, w, client, reply):
     for chat in scoped:
         if chat["provider_ref"]:
             need(re.fullmatch(r"https://chatgpt\.com/c/[A-Za-z0-9-]+", chat["provider_ref"]),
-                 "conversationId", "Unverified Chrome chat cannot be removed", "CONFLICT", 409)
-            authorize_task_cleanup(db, w, task["id"], chat, "DELETE")
+                 "conversationId", "Unverified Chrome chat cannot be finalized", "CONFLICT", 409)
+            if policy == "DELETE_AFTER_CLOSEOUT":
+                authorize_task_cleanup(db, w, task["id"], chat, "DELETE")
+            else:
+                # Retire only the role slot. Keep the conversation and its records
+                # for history and, when authorized, final workflow archive.
+                db.execute("UPDATE v2_agents SET slot=?,state='RETIRED' WHERE id=?",
+                           ("RETIRED:" + chat["agent_id"], chat["agent_id"]))
         else:
             need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=?", (chat["id"],)).fetchone(),
-                 "conversationId", "Resolve unbound chat before cleanup", "CONFLICT", 409)
-            db.execute("UPDATE v2_agents SET slot=? WHERE id=?", ("RETIRED:" + chat["agent_id"], chat["agent_id"]))
+                 "conversationId", "Resolve unbound chat before task advancement", "CONFLICT", 409)
+            db.execute("UPDATE v2_agents SET slot=?,state='RETIRED' WHERE id=?",
+                       ("RETIRED:" + chat["agent_id"], chat["agent_id"]))
     db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE id=?", (task["id"],))
-    update(db, w, client["id"], "CLEANUP_PENDING", "TASK_FINISH_CONFIRMED", {"taskId": task["id"]})
+    db.execute("UPDATE v2_rounds SET state='RESOLVED' WHERE task_id=?", (task["id"],))
+    w = update(db, w, client["id"], "CLEANUP_PENDING" if policy == "DELETE_AFTER_CLOSEOUT" else "EXECUTING_TASKS",
+               "TASK_FINISH_CONFIRMED", {"taskId": task["id"], "cleanupPolicy": policy})
+    if policy != "DELETE_AFTER_CLOSEOUT":
+        advance_coordinator_cursor(db, w, client, task["id"])
+
+
+def advance_coordinator_cursor(db, w, client, task_id):
+    """Release the next task only after the current task's policy gate."""
+    next_task = db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND position>?", (w["id"], w["cursor"])).fetchone()
+    if next_task:
+        db.execute("UPDATE v2_workflows SET cursor=cursor+1 WHERE id=?", (w["id"],))
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (w["id"],)).fetchone()
+        w = activate_cursor(db, w, client["id"])
+        setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (w["id"],)).fetchone()
+        summary = db.execute("SELECT summary FROM v2_task_closures WHERE task_id=?", (task_id,)).fetchone()
+        queue_chrome_task(db, w, json.loads(setup["body"]), summary["summary"])
+        return w
+    return update(db, w, client["id"], "WAITING_FOR_APPROVAL", "COORDINATOR_CLOSEOUT_APPROVAL_REQUIRED",
+                  {"taskId": task_id, "cleanupPolicy": cleanup_policy(w)}, "REPOSITORY_CLOSEOUT")
 
 
 def advance_task_cleanup(db, w, client, cleanup):
@@ -1790,23 +1814,60 @@ def advance_task_cleanup(db, w, client, cleanup):
         return w, remaining
     if cleanup["operation"] == "ARCHIVE":
         return update(db, w, client["id"], "COMPLETED", "WORKFLOW_COMPLETED", {"taskId": task_id}), 0
-    db.execute("""UPDATE v2_agents SET slot='RETIRED:' || id WHERE id IN (SELECT c.agent_id FROM v2_cleanup c
+    db.execute("""UPDATE v2_agents SET slot='RETIRED:' || id,state='RETIRED' WHERE id IN (SELECT c.agent_id FROM v2_cleanup c
         JOIN v2_task_cleanup t ON t.cleanup_id=c.id WHERE t.task_id=? AND c.operation='DELETE')""", (task_id,))
-    next_task = db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND position>?", (w["id"], w["cursor"])).fetchone()
-    if next_task:
-        db.execute("UPDATE v2_workflows SET cursor=cursor+1 WHERE id=?", (w["id"],))
-        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (w["id"],)).fetchone()
-        w = activate_cursor(db, w, client["id"])
-        setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (w["id"],)).fetchone()
-        summary = db.execute("SELECT summary FROM v2_task_closures WHERE task_id=?", (task_id,)).fetchone()
-        queue_chrome_task(db, w, json.loads(setup["body"]), summary["summary"])
-        return w, 0
-    coordinator = db.execute("""SELECT c.* FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
-        WHERE c.workflow_id=? AND a.slot='PLANNING' AND c.client_id=? AND c.provider_ref IS NOT NULL""",
-        (w["id"], w["desktop"])).fetchone()
-    need(coordinator, "conversationId", "Registered coordinator required for archive", "CONFLICT", 409)
-    authorize_task_cleanup(db, w, task_id, coordinator, "ARCHIVE")
-    return w, 1
+    return advance_coordinator_cursor(db, w, client, task_id), 0
+
+
+def approve_coordinator_closeout(path, workflow_id, task_id, expected_version, confirmation):
+    """Local-only gate: operator checks repository evidence, server rechecks the exact open PR."""
+    need(confirmation == "I independently verified the repository and task evidence", "confirmation",
+         "Explicit repository evidence attestation required", "FORBIDDEN", 403)
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
+        need(w, "workflowId", "Unknown workflow")
+        expected(w, {"expectedVersion": expected_version})
+        need(w["state"] == "WAITING_FOR_APPROVAL" and w["resume_state"] == "REPOSITORY_CLOSEOUT",
+             "workflowId", "Coordinator closeout is not awaiting approval", "CONFLICT", 409)
+        final = db.execute("SELECT id,state FROM v2_tasks WHERE workflow_id=? ORDER BY position DESC LIMIT 1",
+                           (workflow_id,)).fetchone()
+        setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (workflow_id,)).fetchone()
+        need(final and final["id"] == task_id and final["state"] == "COMPLETED" and setup and
+             not db.execute("""SELECT 1 FROM v2_tasks t LEFT JOIN v2_task_closures c ON c.task_id=t.id
+                  WHERE t.workflow_id=? AND (t.state<>'COMPLETED' OR c.task_id IS NULL)""", (workflow_id,)).fetchone(),
+             "taskId", "All coordinator task closures and the final task identity are required", "CONFLICT", 409)
+        need(no_active_prompts(db, workflow_id) and not db.execute(
+            "SELECT 1 FROM v2_blockers WHERE workflow_id=? AND decision IS NULL", (workflow_id,)).fetchone(),
+            "workflowId", "Unresolved prompt or blocker", "CONFLICT", 409)
+        need(not db.execute("""SELECT 1 FROM v2_cleanup WHERE workflow_id=? AND
+            ((operation='DELETE' AND state<>'DELETED') OR (operation='ARCHIVE' AND state<>'ARCHIVED'))""",
+                            (workflow_id,)).fetchone(), "workflowId", "Cleanup remains unresolved", "CONFLICT", 409)
+        need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
+        prior = json.loads(setup["body"])
+        verified = verify_coordinator_pull_request(w["repository"], w["base_branch"], prior["headBranch"], prior["pullRequestNumber"])
+        policy = cleanup_policy(w)
+        need(policy in ("RETAIN", "ARCHIVE_AFTER_CLOSEOUT", "DELETE_AFTER_CLOSEOUT"),
+             "policy.cleanupPolicy", "Unsupported cleanup policy")
+        event(db, w, "LOCAL_OPERATOR", "COORDINATOR_REPOSITORY_CLOSEOUT_VERIFIED",
+              {"taskId": task_id, "repository": verified, "confirmation": confirmation, "cleanupPolicy": policy})
+        if policy == "RETAIN":
+            w = update(db, w, "LOCAL_OPERATOR", "COMPLETED", "CLOSEOUT_VERIFIED_CONVERSATIONS_RETAINED",
+                       {"taskId": task_id})
+            return {**snapshot(w), "cleanupOperationIds": [], "operation": "RETAIN"}
+        chats = db.execute("""SELECT c.*,a.slot FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+            WHERE c.workflow_id=? AND c.provider_ref IS NOT NULL AND
+            NOT EXISTS(SELECT 1 FROM v2_cleanup x WHERE x.conversation_id=c.id)
+            ORDER BY a.slot""", (workflow_id,)).fetchall()
+        need(any(c["slot"] == "PLANNING" and c["client_id"] == w["desktop"] for c in chats),
+             "conversationId", "Registered coordinator required for archive", "CONFLICT", 409)
+        w = update(db, w, "LOCAL_OPERATOR", "CLEANUP_PENDING", "CLOSEOUT_VERIFIED_CLEANUP_AUTHORIZED",
+                   {"taskId": task_id, "operation": "ARCHIVE"})
+        for chat in chats:
+            need(chat["client_id"] in (w["desktop"], w["uploader"]) and
+                 (policy != "DELETE_AFTER_CLOSEOUT" or chat["slot"] == "PLANNING"),
+                 "conversationId", "Unexpected conversation in final archive scope", "CONFLICT", 409)
+            authorize_task_cleanup(db, w, task_id, chat, "ARCHIVE")
+        return {**snapshot(w), "operation": "ARCHIVE", "conversationCount": len(chats)}
 
 
 def accept_a0_report(db, client, body):
@@ -1888,7 +1949,7 @@ def coordinator_review(db, client, body):
                 review = json.loads(re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", summary.strip(), flags=re.I))
                 if isinstance(review, dict) and review.get("type") == "TASK_FINISH_REVIEW" and isinstance(review.get("summary"), str):
                     summary = string(review["summary"], "summary", 12000)
-                    finish_approved = review.get("ready") is True and cleanup_policy(w) == "DELETE_AFTER_CLOSEOUT"
+                    finish_approved = review.get("ready") is True
             except ValueError:
                 pass
         if not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
@@ -2300,6 +2361,11 @@ if __name__ == "__main__":
     cleanup.add_argument("workflow_id")
     cleanup.add_argument("message_id")
     cleanup.add_argument("expected_version", type=int)
+    coordinator_closeout = sub.add_parser("approve-coordinator-closeout")
+    coordinator_closeout.add_argument("workflow_id")
+    coordinator_closeout.add_argument("task_id")
+    coordinator_closeout.add_argument("expected_version", type=int)
+    coordinator_closeout.add_argument("--confirmation", required=True)
     reconcile = sub.add_parser("reconcile-cleanup")
     reconcile.add_argument("workflow_id")
     reconcile.add_argument("cleanup_operation_id")
@@ -2322,6 +2388,9 @@ if __name__ == "__main__":
         print(encoded(verify_preflight(args.db, args.workflow_id, args.message_id, args.expected_version)))
     elif args.action == "authorize-cleanup":
         print(encoded(authorize_cleanup(args.db, args.workflow_id, args.message_id, args.expected_version)))
+    elif args.action == "approve-coordinator-closeout":
+        print(encoded(approve_coordinator_closeout(args.db, args.workflow_id, args.task_id,
+                                                   args.expected_version, args.confirmation)))
     elif args.action == "reconcile-cleanup":
         print(encoded(reconcile_cleanup(args.db, args.workflow_id, args.cleanup_operation_id,
                                        args.expected_version, args.result, args.evidence_ref, args.confirmation)))

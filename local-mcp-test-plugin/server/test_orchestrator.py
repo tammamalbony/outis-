@@ -163,6 +163,15 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
 
     def test_paired_first_task_waits_for_verified_coordinator_repository_setup(self):
+        self.exercise_coordinator_policy("DELETE_AFTER_CLOSEOUT")
+
+    def test_coordinator_retains_task_chats_and_advances(self):
+        self.exercise_coordinator_policy("RETAIN")
+
+    def test_coordinator_archives_all_registered_chats_only_at_final_closeout(self):
+        self.exercise_coordinator_policy("ARCHIVE_AFTER_CLOSEOUT")
+
+    def exercise_coordinator_policy(self, policy):
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
             db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
@@ -171,7 +180,7 @@ class FoundationTests(unittest.TestCase):
             db.commit()
         paired = {**v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32),
                   "kind": "EXTENSION"}
-        uploaded = self.upload(actor=paired, cleanup_policy="DELETE_AFTER_CLOSEOUT")
+        uploaded = self.upload(actor=paired, cleanup_policy=policy)
         wid = uploaded["workflowId"]
         planning = self.ready_planning(wid)
         self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"], "tasks": [{
@@ -225,6 +234,7 @@ class FoundationTests(unittest.TestCase):
             return corr["conversationId"]
 
         prior_a0 = None
+        chrome_ids = []
         for pass_number in (1, 2):
             command = pending(paired, "A0_TASK_HANDOFF")
             handoff = command["payload"]
@@ -300,9 +310,30 @@ class FoundationTests(unittest.TestCase):
                 self.call(paired, "ack", {"commandId":reply["commandId"],"idempotencyKey":key})
                 if report_type == "A0_TO_COORDINATOR":
                     self.assertEqual(self.status(wid)["state"], "EXECUTING_TASKS")
+            chrome_ids.append(chrome["conversationId"])
+            if policy == "DELETE_AFTER_CLOSEOUT":
+                self.assertEqual(self.status(wid)["state"], "CLEANUP_PENDING")
+                self.assertEqual(cleanup(paired, "DELETE", "DELETED"), chrome["conversationId"])
+            else:
+                self.assertFalse(any(row["kind"] == "CLEANUP_CONVERSATION"
+                                     for row in self.call(paired, "commands", {})["commands"]))
+        waiting = self.status(wid)
+        self.assertEqual(waiting["state"], "WAITING_FOR_APPROVAL")
+        self.assertEqual(waiting["completedTaskCount"], 2)
+        confirmation = "I independently verified the repository and task evidence"
+        with self.assertRaises(v2.Rejected):
+            v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"], "unverified")
+        with patch.object(v2, "verify_coordinator_pull_request", side_effect=v2.Rejected("CONFLICT", "pullRequest", "Mismatch")):
+            with self.assertRaises(v2.Rejected):
+                v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"], confirmation)
+        self.assertEqual(self.status(wid)["state"], "WAITING_FOR_APPROVAL")
+        with patch.object(v2, "verify_coordinator_pull_request", return_value=verified):
+            v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"], confirmation)
+        if policy == "ARCHIVE_AFTER_CLOSEOUT":
+            self.assertEqual({cleanup(paired, "ARCHIVE", "ARCHIVED") for _ in chrome_ids}, set(chrome_ids))
+        if policy != "RETAIN":
             self.assertEqual(self.status(wid)["state"], "CLEANUP_PENDING")
-            self.assertEqual(cleanup(paired, "DELETE", "DELETED"), chrome["conversationId"])
-        self.assertEqual(cleanup(self.desktop, "ARCHIVE", "ARCHIVED"), owned["conversationId"])
+            self.assertEqual(cleanup(self.desktop, "ARCHIVE", "ARCHIVED"), owned["conversationId"])
         self.assertEqual(self.status(wid)["state"], "COMPLETED")
         self.assertEqual(self.status(wid)["completedTaskCount"], 2)
 
