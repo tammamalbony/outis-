@@ -65,6 +65,8 @@ public partial class MainWindow
             actions.Children.Add(button);
         }
 
+        var result = Text("", 12, Muted);
+        var controls = new StackPanel();
         Add(Action("Search exact name", async () =>
         {
             if (openingChat) return;
@@ -83,6 +85,31 @@ public partial class MainWindow
                 $"'{name}'. Verify access to tammamalbony/AgentSyncTest and its main branch. Then call " +
                 $"confirm_a0_repository_ready with chat_name '{name}' and a factual confirmation. " +
                 "Call get_a0_task again and perform only the returned task. Report the pushed commit SHA.";
+            Add(Action("Auto-run A0 setup", async () =>
+            {
+                if (openingChat || workflowBusy) return;
+                openingChat = true;
+                controls.IsEnabled = false;
+                try
+                {
+                    await RunRepositoryTestSetup(endpoint, batch, name, runPrompt, message =>
+                    {
+                        result.Text = message;
+                        Feedback.Text = message;
+                    });
+                    await reload();
+                }
+                catch (Exception error) when (IsConnectionError(error) || error is InvalidOperationException)
+                {
+                    result.Text = "A0 setup paused. " + error.Message;
+                    Feedback.Text = result.Text;
+                }
+                finally
+                {
+                    controls.IsEnabled = true;
+                    openingChat = false;
+                }
+            }, true));
             Add(Action("Copy A0 test instructions", () => Copy(runPrompt, "A0 test instructions copied. Send after recording initialization.")));
         }
 
@@ -92,8 +119,6 @@ public partial class MainWindow
             Foreground = Ink,
             Margin = new Thickness(0, 8, 0, 6)
         };
-        var result = Text("", 12, Muted);
-        var controls = new StackPanel();
         var confirm = Action("Record initialization", async () =>
         {
             controls.IsEnabled = false;

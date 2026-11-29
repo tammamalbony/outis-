@@ -148,7 +148,7 @@ public partial class MainWindow
 
     private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
     {
-        if (workflowBusy || workflowShutdown.IsCancellationRequested) return false;
+        if (workflowBusy || openingChat || workflowShutdown.IsCancellationRequested) return false;
         workflowBusy = true;
         if (workflowSelector is not null) workflowSelector.IsEnabled = false;
         SetWorkflowActions(false);
