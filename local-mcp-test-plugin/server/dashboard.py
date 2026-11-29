@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 import server as mcp_server
 import workflow
+import test_repository_run
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("LOCAL_MCP_DASHBOARD_PORT", "8765"))
@@ -445,6 +446,25 @@ class Handler(BaseHTTPRequestHandler):
                 registration = mcp_server.extension_registration(origin, payload) if heartbeat else None
                 if not token or not mcp_server.authorize_extension(token, heartbeat=heartbeat, registration=registration):
                     self.send_json(401, {"error": "extension is not paired"})
+                    return
+                if path == "/api/extension/workflow/repository-test":
+                    action = payload.get("action") if isinstance(payload, dict) else None
+                    run = payload.get("run") if isinstance(payload, dict) else None
+                    if action == "start":
+                        desktop = Handler.desktop_contact
+                        if desktop is None or datetime.now(timezone.utc) - desktop > timedelta(seconds=20):
+                            self.send_json(409, {"error": "Open AgentSync Desktop and wait for its server connection before starting the test."})
+                            return
+                        plugin = check_mcp_plugin()
+                        if not plugin.get("passed"):
+                            self.send_json(409, {"error": plugin["detail"]})
+                            return
+                        result = test_repository_run.start(DB, run)
+                    elif action in {"status", "verify"}:
+                        result = test_repository_run.status(DB, run, verify=action == "verify")
+                    else:
+                        raise ValueError("Unknown repository test action.")
+                    self.send_json(200, result)
                     return
                 if path == "/api/extension/workflow/batches":
                     self.send_json(200, workflow.import_batch(DB, payload))

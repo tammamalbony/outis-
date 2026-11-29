@@ -77,6 +77,15 @@ public partial class MainWindow
         Add(Action("Copy exact name", () => Copy(name, "Registered chat name copied.")));
         Add(Action("Copy initialization prompt", () => Copy(prompt, "Initialization prompt copied.")));
 
+        if (batch.Length == 32 && agent == "A0" && name == $"AgentSyncTest {batch} A0")
+        {
+            var runPrompt = $"This chat is registered as {name}. Use AgentSync MCP get_a0_task with chat_name " +
+                $"'{name}'. Verify access to tammamalbony/AgentSyncTest and its main branch. Then call " +
+                $"confirm_a0_repository_ready with chat_name '{name}' and a factual confirmation. " +
+                "Call get_a0_task again and perform only the returned task. Report the pushed commit SHA.";
+            Add(Action("Copy A0 test instructions", () => Copy(runPrompt, "A0 test instructions copied. Send after recording initialization.")));
+        }
+
         var confirmation = new CheckBox
         {
             Content = $"I verified the exact title and the reply AGENTSYNC READY {agent}.",

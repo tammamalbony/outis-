@@ -18,6 +18,7 @@ import PermissionsTab from './PermissionsTab';
 import TimingSettingsTab from './TimingSettingsTab';
 import GuideTab from './GuideTab';
 import GitHubTab from './GitHubTab';
+import RepositoryTestPanel from './RepositoryTestPanel';
 import LocalMcpPanel from './LocalMcpPanel';
 import ChatGPTTestWizard from './ChatGPTTestWizard';
 import StatusTab from './StatusTab';
@@ -49,6 +50,7 @@ export default function App(){
  <section className="panel"><h2>Execution controls</h2><p>Pause existing batches to stop new local prompt handoffs. This cannot stop generation already running in ChatGPT, revoke copied prompts, or block manually opened chats.</p><div className="buttons"><button disabled={busy||!data.batches.length} onClick={()=>{if(window.confirm('Pause every existing batch? Inspect already running chats manually.'))void run(()=>pauseAllBatches('EMERGENCY'),'Existing batches paused.');}}>Emergency pause</button><button disabled={busy||!data.batches.length} onClick={()=>{if(window.confirm('Report a ChatGPT usage limit and pause every existing batch? Resume only when permitted.'))void run(()=>pauseAllBatches('USAGE_LIMIT'),'Usage limit recorded; existing batches paused.');}}>Report usage limit</button></div></section>
  <div id="workflow-monitor"><ChatMonitor agents={data.agents} teams={data.teams} orders={data.orders} observations={data.bridgeObservations} onOpenChat={url=>void run(()=>chatAdapter.openExisting(url))}/></div>
  <A0BridgePanel teams={data.teams} agents={data.agents}/>
+ <RepositoryTestPanel disabled={busy}/>
  <section id="workflow-import">
   <label className="import">Choose task files (.md)
    <input type="file" multiple accept=".md,.markdown,text/markdown,text/plain" disabled={busy} onChange={event=>{
