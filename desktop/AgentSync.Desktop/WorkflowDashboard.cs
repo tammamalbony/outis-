@@ -15,6 +15,9 @@ public partial class MainWindow
     private bool workflowBusy;
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
+    private string? selectedWorkflowState;
+    private bool pendingWorkflowControl;
+    private Button? reconcileWorkflowControl;
     private TextBlock? workflowState;
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
@@ -86,9 +89,12 @@ public partial class MainWindow
         {
             var button = Action(label, async () => await ControlSelectedWorkflowAsync(operation));
             button.Margin = new Thickness(0, 4, 6, 0);
+            button.Tag = operation;
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
+        reconcileWorkflowControl = Action("Reconcile pending control", async () => await RetrySelectedControlAsync());
+        buttons.Children.Add(reconcileWorkflowControl);
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
@@ -106,7 +112,16 @@ public partial class MainWindow
 
     private void SetWorkflowActions(bool enabled)
     {
-        foreach (var button in workflowActions) button.IsEnabled = enabled && !workflowBusy;
+        foreach (var button in workflowActions)
+            button.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && ((string)button.Tag switch
+            {
+                "PAUSE" => selectedWorkflowState is "PREPARING_TASK_LIST" or "TASK_LIST_READY",
+                "RESUME" => selectedWorkflowState == "PAUSED",
+                "STOP" => selectedWorkflowState is not null and not ("COMPLETED" or "CANCELLED" or "FAILED"),
+                _ => false // RECOVER is proposed but not implemented by the server slice.
+            });
+        if (reconcileWorkflowControl is not null)
+            reconcileWorkflowControl.IsEnabled = enabled && !workflowBusy && pendingWorkflowControl;
     }
 
     private async Task RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
@@ -131,6 +146,9 @@ public partial class MainWindow
     {
         if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
         if (!visibleRefresh && current != "Dashboard" && workflowClient?.Registered != true) return;
+        selectedWorkflowVersion = null;
+        selectedWorkflowState = null;
+        pendingWorkflowControl = false;
         await RunWorkflowActionAsync(async client =>
         {
             if (!client.Registered)
@@ -174,7 +192,9 @@ public partial class MainWindow
                 if ((snapshot.TryGetProperty("version", out var v) || snapshot.TryGetProperty("stateVersion", out v)) &&
                     v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var version) && version >= 0)
                     selectedWorkflowVersion = version;
-                workflowDetail.Text = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
+                selectedWorkflowState = WorkflowV2Client.RequiredString(snapshot, "state");
+                pendingWorkflowControl = client.ReadPendingControl(idSelected) is not null;
+                workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
             var pending = await client.CommandsAsync(workflowShutdown.Token);
             if (current != "Dashboard") return;
@@ -182,7 +202,7 @@ public partial class MainWindow
                 throw new IOException("Command list contract unavailable.");
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
             workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
-                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "type" or "state" or "agentId" or "conversationId")
+                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId")
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
         });
@@ -195,11 +215,21 @@ public partial class MainWindow
         if (action == "STOP" && MessageBox.Show(this, "Stop only this workflow? In-flight and uncertain work remain recorded.",
             "Stop workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         selectedWorkflowVersion = null;
-        var requestId = Guid.NewGuid().ToString("N");
         await RunWorkflowActionAsync(async client =>
         {
-            await client.ControlAsync(id, action, version, requestId, workflowShutdown.Token);
+            await client.ControlAsync(id, action, version, workflowShutdown.Token);
             Feedback.Text = $"{action} accepted by server. Refreshing state.";
+        });
+        await RefreshWorkflowsAsync(true);
+    }
+    private async Task RetrySelectedControlAsync()
+    {
+        if (workflowBusy || selectedWorkflowId is not { } id || !pendingWorkflowControl) return;
+        selectedWorkflowVersion = null;
+        await RunWorkflowActionAsync(async client =>
+        {
+            await client.RetryControlAsync(id, workflowShutdown.Token);
+            Feedback.Text = "Pending control acknowledged by server.";
         });
         await RefreshWorkflowsAsync(true);
     }
