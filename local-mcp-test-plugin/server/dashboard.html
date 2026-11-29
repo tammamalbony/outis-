@@ -46,6 +46,7 @@
       <nav class="card sidebar" aria-label="Server navigation">
         <a href="#overview" aria-current="page">Overview</a>
         <a href="#pairing">Chrome pairing</a>
+        <a href="#workflows">Workflows</a>
         <a href="#extensions">Registered extensions</a>
         <a href="#activity-log">Activity</a>
         <a href="#data">Server data</a>
@@ -82,6 +83,15 @@
           <div class="button-row"><button type="button" class="btn" id="newPairCode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 2M4 16l2 2a7 7 0 0 0 12.4-3"/></svg>New code</button></div>
           <p class="hint">Use this code once to pair an installation. Remove pairings in AgentSync Desktop.</p>
         </article>
+    <section id="workflows" class="card panel view" hidden aria-labelledby="workflows-title">
+      <div class="panel-head">
+        <h3 class="panel-title" id="workflows-title">Workflows</h3>
+        <button id="refreshWorkflows" type="button" class="btn secondary">Refresh</button>
+      </div>
+      <p id="workflowStatus" role="status"></p>
+      <div id="workflowList" class="registration-list"></div>
+    </section>
+
     <section id="extensions" class="card panel view" hidden aria-labelledby="extensions-title">
       <div class="panel-head">
         <h3 class="panel-title" id="extensions-title">Registered extensions</h3>
@@ -104,6 +114,42 @@
     <footer class="footer"><span>AgentSync Desktop MCP · Monitor refreshes every 2 seconds</span><span>Bound to <strong>127.0.0.1</strong> on this computer</span></footer>
   </div>
   <script>
+    async function refreshWorkflows() {
+      const status = document.getElementById("workflowStatus");
+      const list = document.getElementById("workflowList");
+      try {
+        const response = await fetch("/api/local-workflows", {cache: "no-store"});
+        if (!response.ok) throw new Error("Workflow state unavailable");
+        const {workflows} = await response.json();
+        list.replaceChildren(...workflows.map(workflow => {
+          const card = document.createElement("article");
+          card.className = "card panel";
+          const heading = document.createElement("h4");
+          heading.textContent = workflow.name;
+          const metadata = document.createElement("p");
+          metadata.textContent = `${workflow.workflowId} · ${workflow.state} · ${workflow.progressPercent}%`;
+          const source = document.createElement("p");
+          source.textContent = `Chrome profile: ${workflow.chromeProfile ?? "Unknown"} · Installation: ${workflow.extensionInstallation ?? "Unknown"}`;
+          const coordinator = document.createElement("p");
+          coordinator.textContent = `Coordinator: ${workflow.coordinatorChat ?? "Awaiting chat registration"}`;
+          const tasks = document.createElement("ol");
+          tasks.replaceChildren(...workflow.tasks.map(task => {
+            const row = document.createElement("li");
+            row.textContent = `${task.title} · ${task.state}${task.taskId === workflow.activeTaskId ? " · Current task" : ""}`;
+            return row;
+          }));
+          card.append(heading, metadata, source, coordinator, tasks);
+          return card;
+        }));
+        status.textContent = workflows.length ? "" : "No workflows registered.";
+      } catch {
+        list.replaceChildren();
+        status.textContent = "Workflow state unavailable.";
+      }
+    }
+    document.getElementById("refreshWorkflows").addEventListener("click", refreshWorkflows);
+    window.addEventListener("hashchange", () => { if (location.hash === "#workflows") refreshWorkflows(); });
+    if (location.hash === "#workflows") refreshWorkflows();
     const routes = Array.from(document.querySelectorAll(".sidebar a"), link => ({
       link,
       view: document.querySelector(link.hash)

@@ -287,6 +287,16 @@ class Handler(BaseHTTPRequestHandler):
             items = [{"id": r[0], "kind": r[1], "name": r[2], "payload": json.loads(r[3]), "created_at": r[4]} for r in rows]
             self.send_json(200, {"items": items})
             return
+        if path == "/api/local-workflows":
+            origin = self.headers.get("Origin", "")
+            if not self.local_host() or (origin and origin != f"http://{self.headers.get('Host')}"):
+                self.send_json(403, {"error": "Workflows are available from the local dashboard only"})
+                return
+            try:
+                self.send_json(200, {"workflows": orchestrator.dashboard_workflows(DB)})
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Workflow state unavailable"})
+            return
         if path == "/api/extension-registrations":
             origin = self.headers.get("Origin", "")
             if not self.local_host() or (origin and origin != f"http://{self.headers.get('Host')}"):
@@ -365,7 +375,13 @@ class Handler(BaseHTTPRequestHandler):
                 return result
             payload = json.loads(raw, object_pairs_hook=unique_pairs)
             operation = path.removeprefix("/api/v2/")
-            result = orchestrator.dispatch(DB, operation, payload, self.extension_token())
+            if operation == "register_paired_extension":
+                if not self.is_extension_origin(origin):
+                    fail(403, "FORBIDDEN", "origin", "Chrome extension origin required")
+                    return
+                result = orchestrator.register_paired_extension(DB, payload, self.extension_token(), urlparse(origin).hostname)
+            else:
+                result = orchestrator.dispatch(DB, operation, payload, self.extension_token())
             self.send_json(200, result)
         except orchestrator.Rejected as error:
             self.send_json(error.status, {"ok": False, "error": error.error})

@@ -74,7 +74,7 @@ export class ExtensionWorkflowClient {
       // Include all policy and repository fields in the idempotency key. Raw TODO is
       // retained independently of task parsing; one workflow is submitted per file.
       const data={name:file.name,content:body,repository:context.repository,baseBranch:context.baseBranch,
-        instructions:context.instructions,requirements:[...context.requirements],preferences:[...context.preferences],
+        instructions:context.instructions,...(context.chromeProfile?{chromeProfile:context.chromeProfile}:{}),requirements:[...context.requirements],preferences:[...context.preferences],
         permissions:[...context.permissions],mergePolicy:context.mergePolicy,cleanupPolicy:context.cleanupPolicy};
       const requestId=await fingerprint(JSON.stringify([client.clientId,data]));
       const key=inputPrefix+requestId;
@@ -107,7 +107,7 @@ export class ExtensionWorkflowClient {
   }
   private async run():Promise<void>{
     const client=await this.register();
-    await this.server.heartbeat(client);
+    try{await this.server.heartbeat(client);}catch(error){this.identity=undefined;throw error;}
     const workflows=await this.server.listWorkflows(client);
     await browser.storage.local.set({[viewsKey]:{clientId:client.clientId,observedAt:new Date().toISOString(),workflows}});
     if(!this.executor){

@@ -27,4 +27,8 @@ Choose **Auto-run** to advance through automated checks. It waits briefly for a 
 
 ## AgentSync 2 workflow and repository smoke test
 
-Open **ChatGPT test → AgentSync 2 workflow** to manage AgentSync 2 workflows or select **Start repository test**. The Desktop smoke test generates a TODO from AgentSyncTest main, runs A0 setup, and checks GitHub for the expected test branch. It uses the local server and MCP. The AgentSync 2 production worker assignments still use the Chrome extension.
+Pair Chrome through **Local MCP bridge**. Then use **AgentSync 2 workflows** in the Chrome extension to enter the Chrome profile name and submit TODO files. Each file gets its own workflow. Files wait in the server queue when Desktop is unavailable or the same repository is already in use.
+
+Open **Dashboard** or **ChatGPT test > AgentSync 2 workflow** in Desktop to view workflow progress. The local server dashboard also shows workflows and tasks. To start coordinator planning in the current build, select the workflow and use **Run next supported command**. The bundled coordinator skill is added to the coordinator's instructions. The Python runtime used by Desktop needs the dependencies in the packaged `Server/requirements-v2.txt` for structured planning responses.
+
+The separate **ChatGPT test > Repository test** tab generates a TODO from AgentSyncTest main, runs A0 setup, and checks GitHub for the expected test branch.

@@ -8,7 +8,7 @@ async function rpc(message:Record<string,unknown>):Promise<Reply>{
   return value;
 }
 export default function V2WorkflowPanel(){
-  const [files,setFiles]=useState<File[]>([]),[code,setCode]=useState(''),[repo,setRepo]=useState(''),[branch,setBranch]=useState('main');
+  const [files,setFiles]=useState<File[]>([]),[profile,setProfile]=useState(''),[repo,setRepo]=useState(''),[branch,setBranch]=useState('main');
   const [instructions,setInstructions]=useState(''),[requirements,setRequirements]=useState(''),[preferences,setPreferences]=useState(''),[permissions,setPermissions]=useState('');
   const [merge,setMerge]=useState<TodoContext['mergePolicy']>('NEVER'),[cleanup,setCleanup]=useState<TodoContext['cleanupPolicy']>('RETAIN');
   const [views,setViews]=useState<CachedWorkflowViews>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
@@ -24,15 +24,10 @@ export default function V2WorkflowPanel(){
   }
   return <section className="panel" role="tabpanel" id="panel-v2" aria-labelledby="tab-v2">
     <h2>AgentSync 2 · server workflows</h2>
-    <p>Independent enrollment and raw TODO intake. This path does not import legacy teams or start A0 in Chrome. Worker dispatch is disabled until the server worker contract is implemented.</p>
-    <label>One-time extension enrollment code<input type="password" autoComplete="off" value={code} disabled={busy} onChange={e=>setCode(e.target.value)}/></label>
-    <div className="buttons"><button disabled={busy||!code.trim()} onClick={()=>void run(async()=>{
-      const secret=code;setCode('');
-      const response=await rpc({type:'AGENTSYNC_V2_ENROLL',code:secret});
-      if(response.error||!response.identity)throw new Error(response.error||'Enrollment not confirmed.');
-      setNotice('Independent client enrolled.');await refresh();
-    })}>Enroll this profile</button><button disabled={busy} onClick={()=>void run(refresh)}>Refresh status</button></div>
+    <p>Pair this Chrome installation in Local MCP, then submit a TODO file for each workflow.</p>
+    <div className="buttons"><button disabled={busy} onClick={()=>void run(refresh)}>Refresh status</button></div>
     <h2>Upload TODO files</h2>
+    <label>Chrome profile name<input value={profile} maxLength={120} onChange={e=>setProfile(e.target.value)} disabled={busy}/></label>
     <label>Repository (owner/name)<input value={repo} onChange={e=>setRepo(e.target.value)} disabled={busy}/></label>
     <label>Base branch<input value={branch} onChange={e=>setBranch(e.target.value)} disabled={busy}/></label>
     <label>Instructions<textarea value={instructions} onChange={e=>setInstructions(e.target.value)} disabled={busy}/></label>
@@ -43,8 +38,8 @@ export default function V2WorkflowPanel(){
     <label>Cleanup policy<select value={cleanup} onChange={e=>setCleanup(e.target.value as TodoContext['cleanupPolicy'])} disabled={busy}><option value="RETAIN">Retain conversations</option><option value="ARCHIVE_AFTER_CLOSEOUT">Archive after verified closeout</option></select></label>
     <label>Choose raw TODO files<input type="file" multiple accept=".md,.markdown,.txt,text/plain,text/markdown" disabled={busy} onChange={e=>{setFiles(Array.from(e.currentTarget.files??[]));e.currentTarget.value='';}}/></label>
     <p>{files.map(f=>f.name).join(', ')||'No files selected'}</p>
-    <button disabled={busy||!files.length||!repo.trim()||!branch.trim()} onClick={()=>void run(async()=>{
-      const context:TodoContext={repository:repo.trim(),baseBranch:branch.trim(),instructions,requirements:lines(requirements),preferences:lines(preferences),permissions:lines(permissions),mergePolicy:merge,cleanupPolicy:cleanup};
+    <button disabled={busy||!files.length||!profile.trim()||!repo.trim()||!branch.trim()} onClick={()=>void run(async()=>{
+      const context:TodoContext={repository:repo.trim(),chromeProfile:profile.trim(),baseBranch:branch.trim(),instructions,requirements:lines(requirements),preferences:lines(preferences),permissions:lines(permissions),mergePolicy:merge,cleanupPolicy:cleanup};
       const response=await rpc({type:'AGENTSYNC_V2_UPLOAD',context,files:await Promise.all(files.map(async f=>({name:f.name,content:await f.text()})))});
       if(response.error||!response.receipts||response.receipts.length!==files.length)throw new Error(response.error||'Not all uploads acknowledged; retry identical files/context.');
       setNotice('Server acknowledged '+response.receipts.length+' workflow(s).');setFiles([]);await refresh();
@@ -53,7 +48,7 @@ export default function V2WorkflowPanel(){
     <h2>Server workflow state</h2>
     {views?<><p>Last observed: {new Date(views.observedAt).toLocaleString()} · Client {views.clientId}</p>
       {!views.workflows.length&&<p>No server workflows returned.</p>}
-      {views.workflows.map(w=><div className="local-mcp-item" key={w.workflowId}><strong>{w.name}</strong><p>{w.state} · v{w.stateVersion}</p><small>{w.workflowId}</small>
+      {views.workflows.map(w=><div className="local-mcp-item" key={w.workflowId}><strong>{w.name}</strong><p>{w.state} · v{w.stateVersion}{w.progressPercent===undefined?'':' · '+w.progressPercent+'%'}</p><small>{w.workflowId}</small>
         <p>{w.taskCount===undefined||w.completedTaskCount===undefined?'Task counts not supplied by server':w.completedTaskCount+' / '+w.taskCount+' tasks complete'}</p>
         {w.activeTaskId&&<p>Active task: {w.activeTaskId}</p>}
         {w.blockers===undefined?<p>Blocker details not supplied by server.</p>:w.blockers.map(b=><p key={b.messageId}>{b.question}</p>)}

@@ -23,6 +23,7 @@ public partial class MainWindow
     private TextBlock? workflowState;
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
+    private TextBlock? workflowTracking;
     private TextBox? workflowCommands;
     private Button? runWorkflowCommand;
     private Button? runA0ActiveTask;
@@ -103,7 +104,9 @@ public partial class MainWindow
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
-        Section(target, "Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Approved Desktop archive commands appear in the owned command queue.", 12, Muted), workflowSelector, buttons, workflowDetail),
+        workflowTracking = Text("", 13, Ink);
+        var serverDetails = new Expander { Header = "Server details", Content = workflowDetail, Foreground = Ink };
+        Section(target, "Workflows", Stack(workflowSelector, workflowTracking, buttons, serverDetails),
             Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
@@ -182,7 +185,8 @@ public partial class MainWindow
             {
                 var id = WorkflowV2Client.RequiredString(row, "workflowId");
                 var state = row.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : "Unknown";
-                choices.Add(new(id, $"{id} · {state}"));
+                var title = ReadText(row, "name") ?? id;
+                choices.Add(new(id, $"{title} · {state}"));
             }
             updatingWorkflowSelector = true;
             try
@@ -195,6 +199,7 @@ public partial class MainWindow
             finally { updatingWorkflowSelector = false; }
             selectedWorkflowVersion = null;
             workflowDetail!.Text = "No workflow selected.";
+            workflowTracking!.Text = "";
             if (selectedWorkflowId is { } idSelected)
             {
                 var status = await client.StatusAsync(idSelected, workflowShutdown.Token);
@@ -207,6 +212,7 @@ public partial class MainWindow
                     selectedWorkflowVersion = version;
                 selectedWorkflowState = WorkflowV2Client.RequiredString(snapshot, "state");
                 pendingWorkflowControl = client.ReadPendingControl(idSelected) is not null;
+                workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
                 workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
             var pending = await client.CommandsAsync(workflowShutdown.Token);
@@ -257,6 +263,33 @@ public partial class MainWindow
             Feedback.Text = "Pending control acknowledged by server.";
         });
         await RefreshWorkflowsAsync(true);
+    }
+
+    private static string FormatWorkflowTracking(string id, JsonElement snapshot)
+    {
+        var active = ReadText(snapshot, "activeTaskId");
+        var title = ReadText(snapshot, "name") ?? id;
+        var percent = snapshot.TryGetProperty("progressPercent", out var value) && value.TryGetInt32(out var progress)
+            ? $"{progress}% complete" : "Progress unavailable";
+        var lines = new List<string>
+        {
+            $"{title} | {percent}",
+            $"Workflow ID  {id}",
+            $"Chrome profile  {ReadText(snapshot, "chromeProfile") ?? "Unknown"}",
+            $"Extension installation  {ReadText(snapshot, "extensionInstallation") ?? "Unknown"}",
+            $"Coordinator  {ReadText(snapshot, "coordinatorChat") ?? "Awaiting chat registration"}"
+        };
+        if (snapshot.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
+        {
+            var position = 0;
+            foreach (var task in tasks.EnumerateArray())
+            {
+                var current = ReadText(task, "taskId") == active ? " (current)" : "";
+                lines.Add($"{++position}. {ReadText(task, "title")} | {ReadText(task, "state")}{current}");
+            }
+            if (position == 0) lines.Add("Awaiting task list");
+        }
+        return string.Join(Environment.NewLine, lines);
     }
 
     private async Task RunSelectedProductionCommandAsync()

@@ -17,6 +17,7 @@ export interface TodoInput {
   name: string;
   content: string;
   repository: string;
+  chromeProfile?: string;
   baseBranch: string;
   instructions: string;
   requirements: string[];
@@ -33,6 +34,7 @@ export interface WorkflowView {
   activeTaskId?: string;
   taskCount?: number;
   completedTaskCount?: number;
+  progressPercent?: number;
   blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];
 }
 export interface Correlation {

@@ -60,6 +60,7 @@ def limit(name, default):
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS v2_schema (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_paired_extensions (client_id TEXT PRIMARY KEY, pairing_installation TEXT NOT NULL UNIQUE, pairing_hash TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_enrollment (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, expires REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_clients (id TEXT PRIMARY KEY, kind TEXT NOT NULL, installation TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, seen REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, UNIQUE(kind,installation))",
     "CREATE TABLE IF NOT EXISTS v2_workflows (id TEXT PRIMARY KEY, uploader TEXT NOT NULL, desktop TEXT NOT NULL, input_ref TEXT NOT NULL UNIQUE, repository TEXT NOT NULL, base_branch TEXT NOT NULL, context TEXT NOT NULL, state TEXT NOT NULL, resume_state TEXT, version INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0)",
@@ -169,12 +170,50 @@ def register(db, body):
     return {"clientId": client, "token": token}
 
 
+def register_paired_extension(path, body, token, extension_id):
+    fields(body, ("installationId",))
+    installation = string(body["installationId"], "installationId")
+    need(isinstance(token, str) and 0 < len(token) <= 256, "authorization",
+         "Pair this Chrome profile first", "UNAUTHENTICATED", 401)
+    pairing_hash = digest(token)
+    credential = digest("agentsync:v2:paired-extension:" + token)
+    with transaction(path) as db:
+        pairing = db.execute("""SELECT s.installation_id FROM extension_sessions s
+            JOIN extension_registrations r USING (installation_id)
+            WHERE s.token_hash=? AND r.extension_id=?""", (pairing_hash, extension_id)).fetchone()
+        need(pairing, "authorization", "Paired Chrome installation required", "UNAUTHENTICATED", 401)
+        client = db.execute("""SELECT c.* FROM v2_clients c JOIN v2_paired_extensions p ON c.id=p.client_id
+            WHERE p.pairing_installation=?""", (pairing["installation_id"],)).fetchone()
+        if client:
+            need(not client["revoked"] and client["installation"] == installation, "installationId",
+                 "Existing Chrome workflow identity does not match", "CONFLICT", 409)
+            client_id = client["id"]
+            db.execute("UPDATE v2_clients SET token_hash=?,seen=? WHERE id=?",
+                       (digest(credential), time.time(), client_id))
+            db.execute("UPDATE v2_paired_extensions SET pairing_hash=? WHERE client_id=?", (pairing_hash, client_id))
+        else:
+            existing = db.execute("SELECT 1 FROM v2_clients WHERE kind='EXTENSION' AND installation=?",
+                                  (installation,)).fetchone()
+            need(not existing, "installationId", "Existing Chrome workflow identity requires its saved credential", "CONFLICT", 409)
+            client_id = uid()
+            db.execute("INSERT INTO v2_clients VALUES(?,?,?,?,?,0)",
+                       (client_id, "EXTENSION", installation, digest(credential), time.time()))
+            db.execute("INSERT INTO v2_paired_extensions VALUES(?,?,?)",
+                       (client_id, pairing["installation_id"], pairing_hash))
+        return {"ok": True, "clientId": client_id, "token": credential}
+
+
 def auth(db, token):
     need(isinstance(token, str) and 0 < len(token) <= 256, "authorization",
          "Bearer credential required", "UNAUTHENTICATED", 401)
     client = db.execute("SELECT * FROM v2_clients WHERE token_hash=? AND revoked=0",
                         (digest(token),)).fetchone()
     need(client, "authorization", "Invalid credential", "UNAUTHENTICATED", 401)
+    pairing = db.execute("SELECT * FROM v2_paired_extensions WHERE client_id=?", (client["id"],)).fetchone()
+    if pairing:
+        need(db.execute("SELECT 1 FROM extension_sessions WHERE installation_id=? AND token_hash=?",
+                        (pairing["pairing_installation"], pairing["pairing_hash"])).fetchone(),
+             "authorization", "Chrome pairing is no longer active", "UNAUTHENTICATED", 401)
     return client
 
 
@@ -730,6 +769,49 @@ def store_record(db, client, w, body):
     return {"ref": ref, "fingerprint": fingerprint, "version": w["version"]}
 
 
+ACTIVE_WORKFLOWS = "state NOT IN ('QUEUED','COMPLETED','CANCELLED','FAILED')"
+
+
+def available_desktop(db, uploader, repository):
+    if db.execute("SELECT count(*) FROM v2_workflows WHERE " + ACTIVE_WORKFLOWS).fetchone()[0] >= limit("MAX_WORKFLOWS", 4):
+        return None
+    if db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND " + ACTIVE_WORKFLOWS,
+                  (uploader,)).fetchone()[0] >= limit("MAX_PER_CLIENT", 2):
+        return None
+    if db.execute("SELECT 1 FROM v2_workflows WHERE lower(repository)=lower(?) AND " + ACTIVE_WORKFLOWS,
+                  (repository,)).fetchone():
+        return None
+    candidates = db.execute("SELECT id FROM v2_clients WHERE kind='DESKTOP' AND revoked=0 AND seen>=? ORDER BY id",
+                            (time.time() - limit("STALE_SECONDS", 60),))
+    return next((c["id"] for c in candidates if db.execute(
+        "SELECT count(*) FROM v2_workflows WHERE desktop=? AND " + ACTIVE_WORKFLOWS, (c["id"],)
+    ).fetchone()[0] < limit("MAX_PER_CLIENT", 2)), None)
+
+
+def enqueue_coordinator(db, w, todo, context):
+    wid = w["id"]
+    planning = create_agent(db, wid, w["desktop"], "PLANNING")
+    enqueue(db, w["desktop"], wid, "PREPARE_TASK_LIST",
+            {"workflowId": wid, "originalInputRef": w["input_ref"], "todo": todo, **planning,
+             "repository": w["repository"], "baseBranch": w["base_branch"], **context,
+             "promptProtocol": prompt_protocol(wid, "PLANNING", "Prepare the ordered task list as Desktop coordinator")})
+
+
+def promote_queued_workflows(db):
+    rows = db.execute("""SELECT w.*, i.body AS todo FROM v2_workflows w
+        JOIN v2_inputs i ON i.workflow_id=w.id
+        JOIN v2_paired_extensions p ON p.client_id=w.uploader
+        JOIN extension_sessions s ON s.installation_id=p.pairing_installation AND s.token_hash=p.pairing_hash
+        JOIN v2_clients c ON c.id=w.uploader AND c.revoked=0
+        WHERE w.state='QUEUED' ORDER BY w.rowid""").fetchall()
+    for pending in rows:
+        desktop = available_desktop(db, pending["uploader"], pending["repository"])
+        if desktop:
+            db.execute("UPDATE v2_workflows SET desktop=? WHERE id=?", (desktop, pending["id"]))
+            w = update(db, pending, desktop, "PREPARING_TASK_LIST", "DESKTOP_COORDINATOR_ASSIGNED", {})
+            enqueue_coordinator(db, w, json.loads(pending["todo"]), json.loads(pending["context"]))
+
+
 def upload(db, client, body):
     fields(body, ("idempotencyKey", "todo", "repository", "baseBranch", "instructions", "policy"))
     need(client["kind"] == "EXTENSION", "actor", "Extension required", "FORBIDDEN", 403)
@@ -742,36 +824,28 @@ def upload(db, client, body):
          "instructions", "Expected bounded string")
     # Policy is stored as untrusted context; it never authorizes external actions.
     need(isinstance(body["policy"], dict), "policy", "Expected policy object")
+    if "chromeProfile" in body["policy"]:
+        string(body["policy"]["chromeProfile"], "policy.chromeProfile", 120)
     need(body["policy"].get("cleanupPolicy", "RETAIN") in
          ("RETAIN", "ARCHIVE_AFTER_CLOSEOUT", "DELETE_AFTER_CLOSEOUT"),
          "policy.cleanupPolicy", "Unknown cleanup policy")
-    active = "state NOT IN ('COMPLETED','CANCELLED','FAILED')"
-    need(db.execute("SELECT count(*) FROM v2_workflows WHERE " + active).fetchone()[0]
-         < limit("MAX_WORKFLOWS", 4), "workflow", "Server capacity reached", "CAPACITY", 429)
-    need(db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND " + active,
-                    (client["id"],)).fetchone()[0] < limit("MAX_PER_CLIENT", 2),
-         "workflow", "Client capacity reached", "CAPACITY", 429)
-    need(not db.execute("SELECT 1 FROM v2_workflows WHERE lower(repository)=lower(?) AND " + active,
-                        (repository,)).fetchone(), "repository", "Repository already active", "CAPACITY", 429)
-    candidates = db.execute("SELECT * FROM v2_clients WHERE kind='DESKTOP' AND revoked=0 AND seen>=? ORDER BY id",
-                            (time.time() - limit("STALE_SECONDS", 60),)).fetchall()
-    desktop = next((c for c in candidates if db.execute(
-        "SELECT count(*) FROM v2_workflows WHERE desktop=? AND " + active, (c["id"],)
-    ).fetchone()[0] < limit("MAX_PER_CLIENT", 2)), None)
-    need(desktop, "desktop", "No available Desktop; retry upload after heartbeat", "CAPACITY", 429)
+    paired = db.execute("SELECT 1 FROM v2_paired_extensions WHERE client_id=?", (client["id"],)).fetchone()
+    if paired:
+        promote_queued_workflows(db)
+        need(db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND state='QUEUED'",
+                        (client["id"],)).fetchone()[0] < 100, "workflow", "Workflow queue is full", "CAPACITY", 429)
+    desktop = available_desktop(db, client["id"], repository)
+    need(desktop or paired, "desktop", "No available Desktop or repository capacity", "CAPACITY", 429)
     wid, ref = uid(), uid()
     context = {k: body[k] for k in ("instructions", "policy")}
     db.execute("INSERT INTO v2_workflows VALUES(?,?,?,?,?,?,?,?,?,1,0)",
-               (wid, client["id"], desktop["id"], ref, repository, branch, encoded(context),
-                "PREPARING_TASK_LIST", None))
+               (wid, client["id"], desktop or "", ref, repository, branch, encoded(context),
+                "PREPARING_TASK_LIST" if desktop else "QUEUED", None))
     db.execute("INSERT INTO v2_inputs VALUES(?,?,?)", (ref, wid, encoded(body["todo"])))
     w = member(db, client, wid)
     event(db, w, client["id"], "TODO_UPLOADED", {"originalInputRef": ref})
-    planning = create_agent(db, wid, desktop["id"], "PLANNING")
-    enqueue(db, desktop["id"], wid, "PREPARE_TASK_LIST",
-            {"workflowId": wid, "originalInputRef": ref, "todo": body["todo"], **planning,
-             "repository": repository, "baseBranch": branch, **context,
-             "promptProtocol": prompt_protocol(wid, "PLANNING", "Create ordered task list; report blockers as structured options")})
+    if desktop:
+        enqueue_coordinator(db, w, body["todo"], context)
     return {"workflowId": wid, "originalInputRef": ref, "version": 1}
 
 
@@ -1348,6 +1422,32 @@ def snapshot(w):
             "cursor": w["cursor"], "repository": w["repository"], "baseBranch": w["base_branch"]}
 
 
+def tracking_view(db, w):
+    workflow_id = w["id"]
+    original = db.execute("SELECT body FROM v2_inputs WHERE workflow_id=?", (workflow_id,)).fetchone()
+    uploader = db.execute("SELECT installation FROM v2_clients WHERE id=?", (w["uploader"],)).fetchone()
+    pairing = db.execute("SELECT pairing_installation FROM v2_paired_extensions WHERE client_id=?", (w["uploader"],)).fetchone()
+    coordinator = db.execute("""SELECT c.id,c.provider_ref FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+        WHERE a.workflow_id=? AND a.slot='PLANNING'""", (workflow_id,)).fetchone()
+    tasks = [{"taskId": t["id"], "title": json.loads(t["body"])["title"], "state": t["state"]}
+             for t in db.execute("SELECT * FROM v2_tasks WHERE workflow_id=? ORDER BY position", (workflow_id,))]
+    complete = sum(t["state"] == "COMPLETED" for t in tasks)
+    current = active_task_row(db, w)
+    return {**snapshot(w), "name": json.loads(original["body"])["name"] if original else w["repository"],
+            "extensionInstallation": pairing["pairing_installation"] if pairing else uploader["installation"] if uploader else None,
+            "chromeProfile": json.loads(w["context"]).get("policy", {}).get("chromeProfile"),
+            "coordinatorConversationId": coordinator["id"] if coordinator else None,
+            "coordinatorChat": coordinator["provider_ref"] if coordinator else None,
+            "tasks": tasks, "taskCount": len(tasks), "completedTaskCount": complete,
+            "progressPercent": complete * 100 // len(tasks) if tasks else 0,
+            "activeTaskId": current["id"] if current else None}
+
+
+def dashboard_workflows(path):
+    with transaction(path) as db:
+        return [tracking_view(db, w) for w in db.execute("SELECT * FROM v2_workflows ORDER BY rowid DESC LIMIT 100")]
+
+
 def blocker_view(db, blocker):
     result = {"blockerMessageId": blocker["id"], **json.loads(blocker["body"])}
     context = db.execute("SELECT * FROM v2_blocker_context WHERE blocker_id=?", (blocker["id"],)).fetchone()
@@ -1422,14 +1522,16 @@ def run(db, client, operation, body):
     if operation == "heartbeat":
         fields(body, ())
         db.execute("UPDATE v2_clients SET seen=? WHERE id=?", (time.time(), client["id"]))
+        if client["kind"] == "DESKTOP" and db.execute("SELECT 1 FROM v2_workflows WHERE state='QUEUED'").fetchone():
+            promote_queued_workflows(db)
         return {"clientId": client["id"], "connectivity": "ONLINE"}
     if operation == "workflows":
         fields(body, ())
-        rows = db.execute("SELECT * FROM v2_workflows WHERE uploader=? OR desktop=? ORDER BY rowid DESC LIMIT 100",
-                          (client["id"], client["id"]))
+        rows = db.execute("SELECT * FROM v2_workflows WHERE uploader=? OR desktop=? OR (? AND state='QUEUED') ORDER BY rowid DESC LIMIT 100",
+                          (client["id"], client["id"], client["kind"] == "DESKTOP"))
         workflows = []
         for w in rows:
-            item = snapshot(w)
+            item = tracking_view(db, w)
             blocker = db.execute("SELECT id,body FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1",
                                  (w["id"],)).fetchone()
             if blocker:
@@ -1522,14 +1624,18 @@ def run(db, client, operation, body):
         return read_record(db, client, body)
     if operation in ("status", "active_task", "summary"):
         fields(body, ("workflowId",))
+        if operation == "status" and client["kind"] == "DESKTOP":
+            queued = db.execute("SELECT * FROM v2_workflows WHERE id=? AND state='QUEUED'",
+                                (body["workflowId"],)).fetchone()
+            if queued:
+                return {**tracking_view(db, queued), "agents": []}
         w = member(db, client, body["workflowId"], desktop=operation != "status")
         if operation == "status":
             agents = db.execute("""SELECT a.id,a.slot,a.state,c.id AS conversation_id,c.epoch,c.expires
                 FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id WHERE a.workflow_id=?""", (w["id"],))
-            result = {**snapshot(w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
+            result = {**tracking_view(db, w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
                     "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
-                    "leaseExpired": a["expires"] < time.time()} for a in agents],
-                    "taskCount": db.execute("SELECT count(*) FROM v2_tasks WHERE workflow_id=?", (w["id"],)).fetchone()[0]}
+                    "leaseExpired": a["expires"] < time.time()} for a in agents]}
             task = active_task_row(db, w)
             if task:
                 result["activeTaskId"] = task["id"]

@@ -1,5 +1,5 @@
 import {ExtensionWorkflowClient,type TodoContext} from '../src/v2-workflow-client';
-import {v2HttpPort,enrollV2} from '../src/v2-http-port';
+import {v2HttpPort} from '../src/v2-http-port';
 import { browser } from 'wxt/browser';
 import { db,queuePrompt,getPendingPrompt,confirmOrder,observeRegisteredChat,getBridgeObservation,getPendingBridgeUpdates,acknowledgeNotification,recordBridgePrompt,registerChat,importProtocolMessage,importProtocolBatch,isChatSetupRetryAuthorized,approveTeamPlan } from '../src/database';
 import { conversationUrl,event,standbyPrompt,initialPrompt } from '../src/core';
@@ -418,21 +418,18 @@ async function handleContinueA0Workflow(message:unknown,sender:BridgeSender){
   return {continued:true};
 }
 
-// V2 remains isolated from legacy Dexie teams and the legacy diagnostic token.
+// V2 workflow state is separate from local Dexie teams.
 const v2Client=new ExtensionWorkflowClient(v2HttpPort);
 async function handleV2Request(message:unknown,sender:BridgeSender){
   if(sender.id!==browser.runtime.id||sender.tab?.id!==undefined)throw new Error('Untrusted v2 extension request.');
-  const request=message as {type:string;code?:unknown;files?:unknown;context?:unknown};
-  if(request.type==='AGENTSYNC_V2_ENROLL'){
-    if(typeof request.code!=='string')throw new Error('Enrollment code required.');
-    return {identity:await enrollV2(request.code)};
-  }
+  const request=message as {type:string;files?:unknown;context?:unknown};
   if(request.type==='AGENTSYNC_V2_UPLOAD'){
     if(!Array.isArray(request.files)||request.files.length>20||
       request.files.some(f=>!f||typeof f.name!=='string'||typeof f.content!=='string'))throw new Error('Invalid TODO file list.');
     const context=request.context as TodoContext|undefined;
     if(!context||typeof context.repository!=='string'||typeof context.baseBranch!=='string'||
-       typeof context.instructions!=='string'||![context.requirements,context.preferences,context.permissions]
+       typeof context.instructions!=='string'||(context.chromeProfile!==undefined&&
+         (typeof context.chromeProfile!=='string'||!context.chromeProfile.trim()||context.chromeProfile.length>120))||![context.requirements,context.preferences,context.permissions]
         .every(list=>Array.isArray(list)&&list.every(value=>typeof value==='string')))throw new Error('Invalid TODO context.');
     return {receipts:await v2Client.upload(request.files,context)};
   }
@@ -475,7 +472,7 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener((message,sender,sendResponse)=>{
     if(!message||typeof message!=='object')return false;
     const type=(message as {type?:string}).type;
-    if(type==='AGENTSYNC_V2_ENROLL'||type==='AGENTSYNC_V2_UPLOAD'||type==='AGENTSYNC_V2_STATUS'){
+    if(type==='AGENTSYNC_V2_UPLOAD'||type==='AGENTSYNC_V2_STATUS'){
       void handleV2Request(message,sender).then(sendResponse,error=>sendResponse({error:errorText(error)}));
       return true;
     }

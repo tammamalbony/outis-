@@ -108,6 +108,60 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 401)
         self.assertTrue(self.call(self.extension, "heartbeat", {})["ok"])
 
+    def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
+        legacy_token = "fixture-pairing-token"
+        extension_id = "a" * 32
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+            db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
+            db.execute("INSERT INTO extension_sessions VALUES (?,?)", ("profile-installation", v2.digest(legacy_token)))
+            db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("profile-installation", extension_id))
+            db.commit()
+        body = {"installationId": "workflow-client-installation"}
+        with self.assertRaises(v2.Rejected):
+            v2.register_paired_extension(self.path, body, legacy_token, "b" * 32)
+        paired = v2.register_paired_extension(self.path, body, legacy_token, extension_id)
+        self.assertEqual(paired, v2.register_paired_extension(self.path, body, legacy_token, extension_id))
+        def submit(name):
+            return self.call(paired, "upload", {
+                "idempotencyKey": self.key(), "todo": {"name": name, "content": "TODO"},
+                "repository": "owner/paired", "baseBranch": "main", "instructions": "",
+                "policy": {"chromeProfile": "Work"}
+            })["workflowId"]
+
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_clients SET seen=0 WHERE kind='DESKTOP'")
+        workflow_id = submit("paired.md")
+        second = submit("second.md")
+        self.assertEqual(self.status(workflow_id)["state"], "QUEUED")
+        self.assertEqual(self.status(second)["state"], "QUEUED")
+        self.call(self.desktop, "heartbeat", {})
+        self.assertEqual(self.status(workflow_id)["state"], "PREPARING_TASK_LIST")
+        self.assertEqual(self.status(second)["state"], "QUEUED")
+        self.assertEqual([row["workflowId"] for row in self.call(self.desktop, "commands", {})["commands"]], [workflow_id])
+        self.planning(workflow_id)
+        with v2.transaction(self.path) as db:
+            for position, state in enumerate(("COMPLETED", "ACTIVE", "PENDING")):
+                db.execute("INSERT INTO v2_tasks VALUES(?,?,?,?,?,?)",
+                           (str(position), workflow_id, position, str(position), v2.encoded({"title": state}), state))
+            db.execute("UPDATE v2_workflows SET cursor=1 WHERE id=?", (workflow_id,))
+        status = self.status(workflow_id)
+        self.assertEqual(status["name"], "paired.md")
+        self.assertEqual(status["extensionInstallation"], "profile-installation")
+        self.assertEqual(status["chromeProfile"], "Work")
+        self.assertEqual(status["coordinatorChat"], "fixture:" + workflow_id)
+        self.assertEqual(status["activeTaskId"], "1")
+        self.assertEqual(status["progressPercent"], 33)
+        self.assertEqual([task["state"] for task in status["tasks"]], ["COMPLETED", "ACTIVE", "PENDING"])
+        self.assertEqual({row["workflowId"]: row for row in v2.dashboard_workflows(self.path)}[workflow_id]["activeTaskId"], "1")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DELETE FROM extension_sessions")
+            db.commit()
+        with self.assertRaises(v2.Rejected) as revoked:
+            self.call(paired, "heartbeat", {})
+        self.assertEqual(revoked.exception.status, 401)
+        self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
+
     def test_duplicate_upload_restart_and_cross_client(self):
         key = self.key()
         first = self.upload(key=key)
