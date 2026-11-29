@@ -91,7 +91,7 @@ internal sealed class ProductionConversationRunner
     }
 
     internal static bool HasExactTaskFinishSet(int roundPosition, bool taskWideFinishSummaryAvailable) =>
-        roundPosition == 1 || taskWideFinishSummaryAvailable;
+        roundPosition >= 1 && taskWideFinishSummaryAvailable;
 
     internal async Task RunCommandAsync(JsonElement command)
     {
@@ -205,11 +205,12 @@ internal sealed class ProductionConversationRunner
             throw new IOException("A0 round position is outside the server's configured bound.");
         if (summary.TryGetProperty("truncated", out var summaryTruncated) && summaryTruncated.ValueKind == JsonValueKind.True)
             throw new IOException("Server summary is truncated; A0 cannot verify exact worker evidence.");
-        var workerRecords = await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round);
-        var stage = SelectRoundReviewStage(workerRecords.Select(worker =>
+        await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round);
+        var taskWorkerRecords = await VerifyTaskLatestWorkerEvidenceAsync(workflowId, taskId, summary);
+        var stage = SelectRoundReviewStage(taskWorkerRecords.Select(worker =>
             (worker.Outcome, worker.FinishMessageId, worker.FinishScopeComplete)).ToArray());
-        if (stage == DesktopPromptStage.E_FINISH && !HasExactTaskFinishSet(roundPosition, taskWideFinishSummaryAvailable: false))
-            throw new IOException("A0 task completion is paused after round 1: server summary omits prior-round worker finish IDs required by TASK_COMPLETE.");
+        if (stage == DesktopPromptStage.E_FINISH && !HasExactTaskFinishSet(roundPosition, taskWideFinishSummaryAvailable: true))
+            throw new IOException("Task-wide worker finish summary is incomplete; A0 completion remains paused.");
         if (stage == DesktopPromptStage.D_FOLLOW_UP && roundPosition >= 10)
             throw new IOException("Server round limit reached; no D_FOLLOW_UP prompt or new round will be created.");
 
@@ -226,7 +227,7 @@ internal sealed class ProductionConversationRunner
         var previousResponse = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(prior, "responseRef"));
         if (previousResponse.Length == 0) throw new IOException("A0 previous response record is empty.");
         var supervisorExecutionId = WorkflowV2Client.RequiredString(round, "supervisorExecutionId");
-        var body = BuildA0RoundReviewPrompt(workflowId, task, summary, workerRecords, stage);
+        var body = BuildA0RoundReviewPrompt(workflowId, task, summary, taskWorkerRecords, stage);
         await report(stage == DesktopPromptStage.E_FINISH
             ? "All participating workers have durable successful finishes. A0 is preparing its evidence-bound task review."
             : "The round is reviewed with incomplete worker outcomes. A0 is preparing a bounded follow-up plan.");
@@ -238,7 +239,7 @@ internal sealed class ProductionConversationRunner
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
             throw new IOException("A0 review response was not durably captured.");
         if (stage == DesktopPromptStage.E_FINISH)
-            await SubmitA0TaskCompletionAsync(checkpoint, owned, task, round, roundId, supervisorExecutionId, workerRecords);
+            await SubmitA0TaskCompletionAsync(checkpoint, owned, task, round, roundId, supervisorExecutionId, taskWorkerRecords);
         else
             await SubmitA0FollowUpPlanAsync(checkpoint, owned, task, status, round, roundId, supervisorExecutionId);
     }
@@ -327,7 +328,8 @@ internal sealed class ProductionConversationRunner
         }
         else
         {
-            var workerRecords = await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round!.Value);
+            await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round!.Value);
+            var workerRecords = await VerifyTaskLatestWorkerEvidenceAsync(workflowId, taskId, summary);
             var body = BuildA0RoundReviewPrompt(workflowId, task, summary, workerRecords, stage) + continuationContext +
                 " If the blocker is resolved, return FOLLOW_UP_PLAN; otherwise return BLOCKER.";
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
@@ -481,6 +483,101 @@ internal sealed class ProductionConversationRunner
             return verified;
         }
         throw new IOException("Server summary truncated the round; A0 cannot verify exact worker result and finish IDs.");
+    }
+
+    private async Task<IReadOnlyList<A0WorkerEvidence>> VerifyTaskLatestWorkerEvidenceAsync(string workflowId,
+        string taskId, JsonElement summary)
+    {
+        if (!summary.TryGetProperty("workerFinishes", out var rows) || rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 5)
+            throw new IOException("The server's bounded task-wide worker finish summary is unavailable.");
+        var slots = new HashSet<string>(StringComparer.Ordinal);
+        var verified = new List<A0WorkerEvidence>(rows.GetArrayLength());
+        foreach (var item in rows.EnumerateArray())
+        {
+            var slot = WorkflowV2Client.RequiredString(item, "agentSlot");
+            if (slot is not ("A1" or "A2" or "A3" or "A4" or "A5") || !slots.Add(slot))
+                throw new IOException("Task-wide worker summary has an unknown or duplicate slot.");
+            var agentId = WorkflowV2Client.RequiredString(item, "agentId");
+            var executionId = WorkflowV2Client.RequiredString(item, "executionId");
+            var roundId = WorkflowV2Client.RequiredString(item, "roundId");
+            var outcome = WorkflowV2Client.RequiredString(item, "outcome");
+            if (outcome is not ("WORK_COMPLETE" or "FOLLOW_UP_REQUIRED" or "BLOCKED" or "FAILED" or "CANCELLED" or "PENDING"))
+                throw new IOException($"Task-wide summary has an unsupported {slot} outcome.");
+            if (!item.TryGetProperty("sourceResponses", out var sourceResponses) ||
+                sourceResponses.ValueKind != JsonValueKind.Array || sourceResponses.GetArrayLength() > 5)
+                throw new IOException($"Task-wide summary omitted bounded source responses for {slot}.");
+
+            JsonElement? resultEnvelope = null;
+            var evidenceRefs = new HashSet<string>(StringComparer.Ordinal);
+            string? resultId = null;
+            JsonElement? resultCorrelation = null;
+            if (item.TryGetProperty("resultMessageId", out var resultField) && resultField.ValueKind == JsonValueKind.String)
+            {
+                resultId = resultField.GetString();
+                if (string.IsNullOrWhiteSpace(resultId)) throw new IOException($"Task-wide {slot} result ID is empty.");
+                var envelope = await ReadMessageAsync(workflowId, resultId);
+                if (WorkflowV2Client.RequiredString(envelope, "messageId") != resultId)
+                    throw new IOException($"Task-wide {slot} result ID does not match its durable message.");
+                resultCorrelation = ValidateExecutionEnvelope(envelope, workflowId, "WORKER_RESULT", taskId,
+                    roundId, executionId, agentId);
+                await VerifySourceResponseAsync(workflowId, sourceResponses, resultCorrelation.Value, allowWorkStage: true);
+                var payload = envelope.GetProperty("payload");
+                if (WorkflowV2Client.RequiredString(payload, "agentSlot") != slot ||
+                    WorkflowV2Client.RequiredString(payload, "outcome") != outcome)
+                    throw new IOException($"Task-wide {slot} result packet disagrees with the summary.");
+                foreach (var reference in EvidenceReferences(payload)) evidenceRefs.Add(reference);
+                resultEnvelope = envelope.Clone();
+            }
+            else if (outcome != "PENDING")
+            {
+                throw new IOException($"Task-wide {slot} has a reported outcome without its durable result message.");
+            }
+
+            string? finishId = null;
+            JsonElement? finishEnvelope = null;
+            var scopeComplete = false;
+            if (item.TryGetProperty("finishMessageId", out var finishField) && finishField.ValueKind == JsonValueKind.String)
+            {
+                finishId = finishField.GetString();
+                if (string.IsNullOrWhiteSpace(finishId) || resultCorrelation is null)
+                    throw new IOException($"Task-wide {slot} finish reference lacks its result correlation.");
+                var envelope = await ReadMessageAsync(workflowId, finishId);
+                if (WorkflowV2Client.RequiredString(envelope, "messageId") != finishId)
+                    throw new IOException($"Task-wide {slot} finish ID does not match its durable message.");
+                var finishCorrelation = ValidateExecutionEnvelope(envelope, workflowId, "FINISH_ACK", taskId,
+                    roundId, executionId, agentId);
+                await VerifySourceResponseAsync(workflowId, sourceResponses, finishCorrelation, allowWorkStage: false);
+                var finishPayload = envelope.GetProperty("payload");
+                if (WorkflowV2Client.RequiredString(finishPayload, "executionId") != executionId ||
+                    WorkflowV2Client.RequiredString(finishPayload, "agentId") != agentId ||
+                    !finishPayload.TryGetProperty("scopeComplete", out var complete) ||
+                    complete.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new IOException($"Task-wide {slot} finish packet does not match its execution.");
+                scopeComplete = complete.GetBoolean();
+                if (!item.TryGetProperty("scopeComplete", out var summaryComplete) ||
+                    summaryComplete.ValueKind != JsonValueKind.True && summaryComplete.ValueKind != JsonValueKind.False ||
+                    summaryComplete.GetBoolean() != scopeComplete)
+                    throw new IOException($"Task-wide {slot} finish status disagrees with the server summary.");
+                foreach (var reference in EvidenceReferences(finishPayload)) evidenceRefs.Add(reference);
+                finishEnvelope = envelope.Clone();
+            }
+            else
+            {
+                if (outcome == "WORK_COMPLETE")
+                    throw new IOException($"Task-wide WORK_COMPLETE worker {slot} is missing its finish acknowledgment.");
+                if (item.TryGetProperty("scopeComplete", out var summaryComplete) && summaryComplete.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                    throw new IOException($"Task-wide {slot} has a finish status without a finish message.");
+            }
+
+            foreach (var reference in evidenceRefs)
+            {
+                var record = await ReadWholeRecordAsync(workflowId, "EVIDENCE", reference);
+                if (string.IsNullOrWhiteSpace(record)) throw new IOException($"Task-wide evidence record {reference} is empty.");
+            }
+            verified.Add(new(slot, outcome, executionId, resultId, finishId, scopeComplete,
+                resultEnvelope, finishEnvelope, evidenceRefs.ToArray()));
+        }
+        return verified;
     }
 
     private async Task<JsonElement> ReadMessageAsync(string workflowId, string messageId)
