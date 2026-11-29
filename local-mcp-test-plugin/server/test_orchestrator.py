@@ -171,11 +171,15 @@ class FoundationTests(unittest.TestCase):
             db.commit()
         paired = {**v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32),
                   "kind": "EXTENSION"}
-        uploaded = self.upload(actor=paired)
+        uploaded = self.upload(actor=paired, cleanup_policy="DELETE_AFTER_CLOSEOUT")
         wid = uploaded["workflowId"]
         planning = self.ready_planning(wid)
         self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"], "tasks": [{
             "sourceTaskKey": "one", "title": "First", "description": "First task", "dependencies": [],
+            "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": [],
+            "repositoryContext": {"repository": "owner/repo", "baseBranch": "main"}
+        }, {
+            "sourceTaskKey": "two", "title": "Second", "description": "Second task", "dependencies": ["one"],
             "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": [],
             "repositoryContext": {"repository": "owner/repo", "baseBranch": "main"}
         }]}, planning)
@@ -202,40 +206,85 @@ class FoundationTests(unittest.TestCase):
             self.call(self.desktop, "coordinator_repository_setup", request)
             self.call(self.desktop, "coordinator_repository_setup", request)
             verify.assert_called_once_with("owner/repo", "main", f"agentsync/{wid}", 42)
-        handoffs = self.call(paired, "commands", {})["commands"]
-        self.assertEqual([item["kind"] for item in handoffs], ["A0_TASK_HANDOFF"])
-        handoff = handoffs[0]["payload"]
-        self.assertEqual(handoff["repositorySetup"], verified)
-        self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
-        chrome = {name: handoff[name] for name in ("agentId", "conversationId", "ownershipEpoch", "taskId")}
-        chrome_place = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Verified Chrome A0 URL")
-        self.mutate(wid, "conversation", paired, **{k:v for k,v in chrome.items() if k != "taskId"},
-                    verifiedProviderReference="https://chatgpt.com/c/verified-a0", evidenceRef=chrome_place["ref"])
-        init = self.capture(wid, chrome, "A_INITIALIZE", paired)
-        self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
-                     "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
-        instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
-        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
-                     "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
-        self.capture(wid, chrome, "C_WORK", paired)
-        self.assertEqual(self.status(wid)["agentTracking"][1]["state"], "READY")
-        report = {"type": "A0_FINISH", "workflowId": wid, "taskId": handoff["taskId"],
-                  "agentId": handoff["agentId"], "summary": "Awaiting review"}
-        self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
-        self.assertEqual(self.status(wid)["a0Inbox"][0]["type"], "A0_FINISH")
-        self.assertEqual(self.status(wid)["state"], "EXECUTING_TASKS")
+        def pending(actor, kind):
+            return next(row for row in self.call(actor, "commands", {})["commands"] if row["kind"] == kind)
 
-        command = next(row for row in self.call(self.desktop, "commands", {})["commands"]
-                       if row["kind"] == "COORDINATOR_A0_REPORT")
-        self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": command["commandId"],
-                  "idempotencyKey": self.key()})
-        review = self.capture(wid, {**owned, "taskId": handoff["taskId"]}, "C_WORK")
-        with v2.transaction(self.path) as db:
-            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
-        self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": command["commandId"],
-                  "responseRef": ref, "idempotencyKey": self.key()})
-        self.assertEqual(self.call(paired, "workflows", {})["workflows"][0]["coordinatorReplies"][0]["summary"],
-                         "Captured C_WORK")
+        def cleanup(actor, operation, result):
+            command = pending(actor, "CLEANUP_CONVERSATION")
+            payload = command["payload"]
+            self.assertEqual(payload["operation"], operation)
+            corr = {k:payload[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+            observed = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Exact chat observed idle")
+            self.mutate(wid, "cleanup_intent", actor, cleanupOperationId=payload["cleanupOperationId"],
+                        evidenceRef=observed["ref"], **corr)
+            outcome = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Provider confirmed action")
+            self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": payload["cleanupOperationId"],
+                         "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                         "result": result, "evidenceRef": outcome["ref"]}, corr, actor)
+            self.call(actor, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+            return corr["conversationId"]
+
+        prior_a0 = None
+        for pass_number in (1, 2):
+            command = pending(paired, "A0_TASK_HANDOFF")
+            handoff = command["payload"]
+            self.assertEqual(handoff["repositorySetup"], verified)
+            self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
+            self.assertNotEqual(handoff["agentId"], prior_a0)
+            if pass_number == 2:
+                self.assertEqual(handoff["previousTaskSummary"], "Verified summary 1")
+            prior_a0 = handoff["agentId"]
+            chrome = {name:handoff[name] for name in ("agentId", "conversationId", "ownershipEpoch", "taskId")}
+            place = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Verified Chrome A0 URL")
+            self.mutate(wid, "conversation", paired, **{k:v for k,v in chrome.items() if k != "taskId"},
+                        verifiedProviderReference=f"https://chatgpt.com/c/verified-a0-{pass_number}", evidenceRef=place["ref"])
+            init = self.capture(wid, chrome, "A_INITIALIZE", paired)
+            self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                         "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+            instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
+            self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                         "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
+            self.capture(wid, chrome, "C_WORK", paired)
+            self.call(paired, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
+
+            report = {"type": "A0_FINISH", "workflowId": wid, "taskId": handoff["taskId"],
+                      "agentId": handoff["agentId"], "summary": "Awaiting review"}
+            self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
+            review = pending(self.desktop, "COORDINATOR_A0_REPORT")
+            self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"], "idempotencyKey": self.key()})
+            prompt, sent = self.prepare(wid, {**owned, "taskId": handoff["taskId"]}, "C_WORK")
+            self.message(wid, "PROMPT_SUBMISSION", sent, prompt)
+            self.message(wid, "PROMPT_SUBMISSION", {**sent, "submissionState": "CONFIRMED"}, prompt)
+            summary = v2.encoded({"type": "TASK_FINISH_REVIEW", "ready": True, "summary": f"Verified summary {pass_number}"})
+            recorded = self.mutate(wid, "record", kind="RESPONSE", content=summary, correlation=prompt)
+            self.message(wid, "AGENT_RESPONSE", {"promptId": prompt["promptId"], "agentId": owned["agentId"],
+                         "conversationId": owned["conversationId"], "responseRef": recorded["ref"],
+                         "responseFingerprint": recorded["fingerprint"], "complete": True, "capturedAt": v2.now()}, prompt)
+            self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"],
+                      "responseRef": recorded["ref"], "idempotencyKey": self.key()})
+            reply = pending(paired, "A0_COORDINATOR_REPLY")
+            self.assertEqual(reply["payload"]["conversationId"], chrome["conversationId"])
+            with self.assertRaises(v2.Rejected):
+                self.call(paired, "ack", {"commandId": reply["commandId"], "idempotencyKey": self.key()})
+            delivery = self.mutate(wid, "record", paired, kind="PROMPT", content=summary, stage="D_FOLLOW_UP",
+                                   correlation=chrome, replyCommandId=reply["commandId"])
+            delivery_ref = {**chrome, "promptId": delivery["ref"]}
+            send = {"promptId":delivery["ref"],"agentId":chrome["agentId"],"conversationId":chrome["conversationId"],
+                    "stage":"D_FOLLOW_UP","promptFingerprint":delivery["fingerprint"],"submissionState":"INTENDED"}
+            self.message(wid, "PROMPT_SUBMISSION", send, delivery_ref, paired)
+            self.message(wid, "PROMPT_SUBMISSION", {**send,"submissionState":"CONFIRMED"}, delivery_ref, paired)
+            ack = self.mutate(wid, "record", paired, kind="RESPONSE", content="Acknowledged", correlation=delivery_ref)
+            self.message(wid, "AGENT_RESPONSE", {"promptId":delivery["ref"],"agentId":chrome["agentId"],
+                         "conversationId":chrome["conversationId"],"responseRef":ack["ref"],
+                         "responseFingerprint":ack["fingerprint"],"complete":True,"capturedAt":v2.now()}, delivery_ref, paired)
+            key = self.key()
+            self.call(paired, "ack", {"commandId":reply["commandId"],"idempotencyKey":key})
+            self.call(paired, "ack", {"commandId":reply["commandId"],"idempotencyKey":key})
+            self.assertEqual(self.status(wid)["state"], "CLEANUP_PENDING")
+            self.assertEqual(cleanup(paired, "DELETE", "DELETED"), chrome["conversationId"])
+        self.assertEqual(cleanup(self.desktop, "ARCHIVE", "ARCHIVED"), owned["conversationId"])
+        self.assertEqual(self.status(wid)["state"], "COMPLETED")
+        self.assertEqual(self.status(wid)["completedTaskCount"], 2)
 
     def test_global_pause_and_owned_chat_recovery(self):
         workflow = self.upload()["workflowId"]

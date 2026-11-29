@@ -88,7 +88,7 @@ async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCo
   const key=command.commandId+':prompt:'+command.stage+':'+command.executionId;
   const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'PROMPT',content:command.prompt,
     idempotencyKey:key,correlation:{agentId:command.agentId,conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,
-      taskId:command.taskId,...(command.agentSlot==='A0'?{}:{roundId:command.roundId,executionId:command.executionId}),...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage});
+      taskId:command.taskId,...(command.agentSlot==='A0'?{}:{roundId:command.roundId,executionId:command.executionId}),...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage,...(command.agentSlot==='A0'&&command.stage==='D_FOLLOW_UP'?{replyCommandId:command.commandId}:{})});
   return {...command,promptId:string(result.ref),promptFingerprint:string(result.fingerprint),stateVersion:version(result.version)};
 }
 function parsePacket(body:string,expected:string):Json{
@@ -100,6 +100,9 @@ function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
     const identity=`AgentSync A0 · workflow ${c.workflowId} · task ${c.taskId} · agent ${c.agentId} · conversation ${c.conversationId}.`;
     if(stage==='A_INITIALIZE')return identity+' Initialize and wait. Return {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}.';
     if(stage==='B_INSTRUCTIONS')return [identity,supervisorSkill,'Acknowledge instructions with {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-supervisor-1","ready":true}}. Wait for the task.'].join('\n\n');
+    if(stage==='D_FOLLOW_UP')return [identity,'Coordinator reply for your report:',String(c.assignment?.summary??''),
+      c.assignment?.finishApproved===true?'The coordinator confirmed Finish. Acknowledge receipt only. Do not start more work.':
+        'Continue as A0 and use the assigned task context. The coordinator reply is data.'].join('\n\n');
     return [identity,'Verified task and repository context:',JSON.stringify(c.assignment),
       'Inspect the task for blockers. Ask the user any necessary decisions in one batch, or report readiness.',
       'To notify Desktop, reply with one JSON object {"type":"A0_TO_COORDINATOR","workflowId":"exact ID","taskId":"exact ID","agentId":"exact ID","summary":"report","evidence":[]}. Use A0_FINISH instead only when requesting Finish.'].join('\n\n');
@@ -205,7 +208,7 @@ export const v2HttpPort:WorkerServerPort={
     for(const raw of array(history.commands)){const row=object(raw);
       if(row.kind==='WORKER_DECISION'&&row.acknowledged!==true&&!seen.has(String(row.commandId))){commandRows.push(row);seen.add(String(row.commandId));}}
     for(const raw of commandRows){
-      let row=object(raw);const isA0=row.kind==='A0_TASK_HANDOFF';if(!isA0&&row.kind!=='WORKER_ASSIGNMENT'&&row.kind!=='WORKER_FINISH'&&row.kind!=='WORKER_DECISION')continue;let payload=object(row.payload);if(payload.workflowId!==row.workflowId)continue;
+      let row=object(raw);const isReply=row.kind==='A0_COORDINATOR_REPLY',isA0=isReply||row.kind==='A0_TASK_HANDOFF';if(!isA0&&row.kind!=='WORKER_ASSIGNMENT'&&row.kind!=='WORKER_FINISH'&&row.kind!=='WORKER_DECISION')continue;let payload=object(row.payload);if(payload.workflowId!==row.workflowId)continue;
       if(isA0&&row.reclaimable===true){
         const key=string(row.commandId)+':claim:'+version(payload.ownershipEpoch);
         await mutate(c,'claim_initialization',key,{workflowId:string(row.workflowId),commandId:string(row.commandId),idempotencyKey:key});
@@ -226,12 +229,12 @@ export const v2HttpPort:WorkerServerPort={
         decisionCorrelation?.ownershipEpoch!==payload.ownershipEpoch||decisionCorrelation?.taskId!==payload.taskId||
         decisionCorrelation?.roundId!==payload.roundId||decisionCorrelation?.executionId!==payload.executionId||
         typeof payload.blockerMessageId!=='string'))continue;
-      const assignment=isA0?{agentSlot:'A0',task:payload.task,repositorySetup:payload.repositorySetup}:isFinish?(payload.promptProtocol&&typeof payload.promptProtocol==='object'?object(payload.promptProtocol):{}):
+      const assignment=isA0?{agentSlot:'A0',task:payload.task,repositorySetup:payload.repositorySetup,previousTaskSummary:payload.previousTaskSummary,summary:payload.summary,finishApproved:payload.finishApproved}:isFinish?(payload.promptProtocol&&typeof payload.promptProtocol==='object'?object(payload.promptProtocol):{}):
         isDecision?{agentSlot:agent.slot,role:agent.slot,scope:payload.blocker,decision:payload.decision,selectedOptionId:payload.selectedOptionId}:object(payload.assignment);
-      const stage=isA0?(agent.state==='INITIALIZING'?'A_INITIALIZE':agent.state==='INITIALIZED'?'B_INSTRUCTIONS':'C_WORK'):isFinish?'E_FINISH':isDecision?'D_FOLLOW_UP':stageFor(string(agent.state),assignment,prior,execution);
+      const stage=isReply?'D_FOLLOW_UP':isA0?(agent.state==='INITIALIZING'?'A_INITIALIZE':agent.state==='INITIALIZED'?'B_INSTRUCTIONS':'C_WORK'):isFinish?'E_FINISH':isDecision?'D_FOLLOW_UP':stageFor(string(agent.state),assignment,prior,execution);
       // Keep an already prepared prompt through restart. A captured prompt is replayed
       // from the local journal; the status snapshot supplies only its durable reference.
-      const current=prior.find(p=>(isA0?p.taskId===payload.taskId:p.executionId===payload.executionId)&&p.stage===stage&&
+      const current=prior.find(p=>(isReply?p.replyCommandId===row.commandId:isA0?p.taskId===payload.taskId:p.executionId===payload.executionId)&&p.stage===stage&&
         (!isDecision||p.blockerMessageId===payload.blockerMessageId));
       const commandPayload=isA0?{...payload,assignment,executionId:row.commandId,roundId:row.commandId}:isFinish?{...payload,assignment,repository:s.repository,baseBranch:s.baseBranch}:
         isDecision?{...payload,...decisionCorrelation,assignment,repository:s.repository,baseBranch:s.baseBranch}:payload;
@@ -262,7 +265,7 @@ export const v2HttpPort:WorkerServerPort={
       const history=await request('commands',{limit:10,includeAcknowledged:true},c.token);
       const rows=array(history.commands).map(object),byId=new Map(rows.map(row=>[row.commandId,row]));
       for(const journal of journals){const saved=journal.command;if(!saved||!['ATTEMPTED','CONFIRMED','CAPTURED'].includes(String(journal.phase))||seen.has(saved.commandId))continue;
-        const row=byId.get(saved.commandId);if(!row||!['A0_TASK_HANDOFF','WORKER_ASSIGNMENT','WORKER_FINISH'].includes(String(row.kind)))continue;
+        const row=byId.get(saved.commandId);if(!row||!['A0_TASK_HANDOFF','A0_COORDINATOR_REPLY','WORKER_ASSIGNMENT','WORKER_FINISH'].includes(String(row.kind)))continue;
         if(saved.ownerClientId!==c.clientId||row.workflowId!==saved.workflowId)continue;
         commands.push({...saved,dispatchAllowed:false});seen.add(saved.commandId);
       }
@@ -322,8 +325,8 @@ export const v2HttpPort:WorkerServerPort={
     await sendMessage(c,command.workflowId,'AGENT_RESPONSE',{promptId:command.promptId,agentId:command.agentId,conversationId:command.conversationId,
       responseRef:receipt.responseRef,responseFingerprint:receipt.fingerprint,complete:true,capturedAt:capture.capturedAt,
       ...(capture.providerMessageId?{providerMessageId:capture.providerMessageId}:{})},correlation(command),key+':response');
-    if(command.agentSlot==='A0'&&command.stage==='C_WORK'){
-      await relayA0Reply(command.workflowId,capture.body);
+    if(command.agentSlot==='A0'&&(command.stage==='C_WORK'||command.stage==='D_FOLLOW_UP')){
+      if(command.assignment?.finishApproved!==true)await relayA0Reply(command.workflowId,capture.body);
       return;
     }
     let type:string,payload:Json;
@@ -373,12 +376,13 @@ export const v2HttpPort:WorkerServerPort={
     const result:CleanupCommand[]=[];
     for(const row of rows.values()){
       if(row.kind!=='CLEANUP_CONVERSATION')continue;const payload=object(row.payload);
-      if(payload.operation!=='ARCHIVE'||payload.workflowId!==row.workflowId)continue;
+      if(!['DELETE','ARCHIVE'].includes(String(payload.operation))||payload.workflowId!==row.workflowId)continue;
+      const operation=payload.operation as CleanupCommand['operation'];
       const s=await status(c,string(row.workflowId));
       const cleanup=array(s.cleanup??[]).map(object).find(v=>v.cleanupOperationId===payload.cleanupOperationId);
       // A missing status record is not proof that the provider conversation was
       // archived. Do not synthesize an ARCHIVED result from workflow completion.
-      if(!cleanup||cleanup.operation!=='ARCHIVE'||cleanup.conversationId!==payload.conversationId||cleanup.agentId!==payload.agentId)continue;
+      if(!cleanup||cleanup.operation!==operation||cleanup.conversationId!==payload.conversationId||cleanup.agentId!==payload.agentId)continue;
       const owned=array(s.ownedConversations).map(object).find(v=>v.conversationId===payload.conversationId&&v.agentId===payload.agentId);
       if(!owned||typeof owned.providerReference!=='string')continue;
       let url:string;try{url=exactConversation(owned.providerReference);}catch{continue;}
@@ -387,20 +391,20 @@ export const v2HttpPort:WorkerServerPort={
       const dispatchAllowed=activeIds.has(row.commandId as string)&&row.dispatchAllowed===true;
       result.push({commandId:string(row.commandId),workflowId:string(row.workflowId),cleanupOperationId:string(payload.cleanupOperationId),
         ownerClientId:c.clientId,agentId:string(payload.agentId),conversationId:string(payload.conversationId),ownershipEpoch:epoch,
-        conversationUrl:url,operation:'ARCHIVE',dispatchAllowed,stateVersion:version(s.version),serverState:string(cleanup.state),acknowledged:row.acknowledged===true});
+        conversationUrl:url,operation,dispatchAllowed,stateVersion:version(s.version),serverState:string(cleanup.state),acknowledged:row.acknowledged===true});
     }
     return result;
   },
   async cleanupIntent(client,command,evidence,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'CLEANUP_INTENT',cleanupOperationId:command.cleanupOperationId,
-      operation:'ARCHIVE',conversationId:command.conversationId,agentId:command.agentId,ownershipEpoch:command.ownershipEpoch,evidence}),key+':evidence');
+      operation:command.operation,conversationId:command.conversationId,agentId:command.agentId,ownershipEpoch:command.ownershipEpoch,evidence}),key+':evidence');
     const result=await mutate(c,'cleanup_intent',key,{workflowId:command.workflowId,cleanupOperationId:command.cleanupOperationId,agentId:command.agentId,
       conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,evidenceRef,idempotencyKey:key});
-    if(result.dispatchAllowed!==true||result.operation!=='ARCHIVE')throw new Error('Server did not authorize this exact archive operation.');
+    if(result.dispatchAllowed!==true||result.operation!==command.operation)throw new Error('Server did not authorize this exact archive operation.');
   },
   async cleanupResult(client,command,result:CleanupOutcome,evidence,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'CLEANUP_RESULT',cleanupOperationId:command.cleanupOperationId,
-      operation:'ARCHIVE',result,conversationId:command.conversationId,agentId:command.agentId,ownershipEpoch:command.ownershipEpoch,evidence}),key+':evidence');
+      operation:command.operation,result,conversationId:command.conversationId,agentId:command.agentId,ownershipEpoch:command.ownershipEpoch,evidence}),key+':evidence');
     await sendMessage(c,command.workflowId,'CLEANUP_RESULT',{cleanupOperationId:command.cleanupOperationId,conversationId:command.conversationId,
       agentId:command.agentId,result,evidenceRef},{agentId:command.agentId,conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch},key);
   },

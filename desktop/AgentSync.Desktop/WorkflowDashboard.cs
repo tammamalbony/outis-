@@ -411,6 +411,9 @@ public partial class MainWindow
         if (snapshot.TryGetProperty("a0Inbox", out var inbox) && inbox.ValueKind == JsonValueKind.Array)
             foreach (var message in inbox.EnumerateArray())
                 lines.Add($"A0 inbox  {ReadText(message, "type")} | {ReadText(message, "summary")}");
+        if (snapshot.TryGetProperty("cleanup", out var cleanup) && cleanup.ValueKind == JsonValueKind.Array)
+            foreach (var item in cleanup.EnumerateArray())
+                lines.Add($"Chat cleanup  {DashboardStateLabel(ReadText(item, "operation"))} | {DashboardStateLabel(ReadText(item, "state"))} | {ReadText(item, "conversationId")}");
         if (snapshot.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
         {
             var position = 0;
@@ -455,7 +458,9 @@ public partial class MainWindow
     private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
     {
         var command = commands.EnumerateArray().FirstOrDefault(item =>
-            ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT") &&
+            (ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT") ||
+             ReadText(item, "kind") == "CLEANUP_CONVERSATION" && item.TryGetProperty("payload", out var cleanup) &&
+             ReadText(cleanup, "taskId") is not null && ReadText(cleanup, "operation") == "ARCHIVE") &&
             ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
             (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
         if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)

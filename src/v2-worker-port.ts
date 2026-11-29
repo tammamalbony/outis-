@@ -103,10 +103,10 @@ export interface RecoveryObservation {
   evidence: string;
   retryAllowed: false;
 }
-export type CleanupOutcome='ARCHIVED'|'PRESENT'|'FAILED'|'UNCERTAIN';
+export type CleanupOutcome='DELETED'|'ARCHIVED'|'PRESENT'|'FAILED'|'UNCERTAIN';
 export interface CleanupCommand {
   commandId:string;workflowId:string;cleanupOperationId:string;ownerClientId:string;
-  agentId:string;conversationId:string;ownershipEpoch:number;conversationUrl:string;operation:'ARCHIVE';
+  agentId:string;conversationId:string;ownershipEpoch:number;conversationUrl:string;operation:'ARCHIVE'|'DELETE';
   dispatchAllowed:boolean;stateVersion:number;serverState:string;acknowledged:boolean;
 }
 export interface CleanupObservation {state:'READY'|'PRESENT'|'UNCERTAIN';tabId?:number;conversationUrl:string;evidence:string;}

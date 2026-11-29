@@ -10,7 +10,7 @@ async function rpc(message:Record<string,unknown>):Promise<Reply>{
 export default function V2WorkflowPanel(){
   const [files,setFiles]=useState<File[]>([]),[profile,setProfile]=useState(''),[repo,setRepo]=useState(''),[branch,setBranch]=useState('main');
   const [instructions,setInstructions]=useState(''),[requirements,setRequirements]=useState(''),[preferences,setPreferences]=useState(''),[permissions,setPermissions]=useState('');
-  const [merge,setMerge]=useState<TodoContext['mergePolicy']>('NEVER'),[cleanup,setCleanup]=useState<TodoContext['cleanupPolicy']>('RETAIN');
+  const [merge,setMerge]=useState<TodoContext['mergePolicy']>('NEVER'),[cleanup,setCleanup]=useState<TodoContext['cleanupPolicy']>('DELETE_AFTER_CLOSEOUT');
   const [syncError,setSyncError]=useState('');
   const [reports,setReports]=useState<Record<string,string>>({});
   const [views,setViews]=useState<CachedWorkflowViews>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
@@ -57,7 +57,7 @@ export default function V2WorkflowPanel(){
     <label>Preferences (one per line)<textarea value={preferences} onChange={e=>setPreferences(e.target.value)} disabled={busy}/></label>
     <label>Permissions / constraints (one per line)<textarea value={permissions} onChange={e=>setPermissions(e.target.value)} disabled={busy}/></label>
     <label>Merge policy<select value={merge} onChange={e=>setMerge(e.target.value as TodoContext['mergePolicy'])} disabled={busy}><option value="NEVER">Never merge</option><option value="EXPLICIT_APPROVAL">Explicit approval required</option></select></label>
-    <label>Cleanup policy<select value={cleanup} onChange={e=>setCleanup(e.target.value as TodoContext['cleanupPolicy'])} disabled={busy}><option value="RETAIN">Retain conversations</option><option value="ARCHIVE_AFTER_CLOSEOUT">Archive after verified closeout</option></select></label>
+    <label>Cleanup policy<select value={cleanup} onChange={e=>setCleanup(e.target.value as TodoContext['cleanupPolicy'])} disabled={busy}><option value="DELETE_AFTER_CLOSEOUT">Delete task chats and archive coordinator</option><option value="RETAIN">Retain conversations</option><option value="ARCHIVE_AFTER_CLOSEOUT">Archive after verified closeout</option></select></label>
     <label>Choose raw TODO files<input type="file" multiple accept=".md,.markdown,.txt,text/plain,text/markdown" disabled={busy} onChange={e=>{setFiles(Array.from(e.currentTarget.files??[]));e.currentTarget.value='';}}/></label>
     <p>{files.map(f=>f.name).join(', ')||'No files selected'}</p>
     <button disabled={busy||!files.length||!profile.trim()||!repo.trim()||!branch.trim()} onClick={()=>void run(async()=>{

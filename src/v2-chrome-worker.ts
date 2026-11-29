@@ -113,8 +113,8 @@ async function openExact(url:string):Promise<number>{
   }
   throw new Error('Owned conversation did not load.');
 }
-async function archiveExactPage(tabId:number,expectedUrl:string):Promise<{result:'ARCHIVED'|'PRESENT'|'UNCERTAIN';evidence:string}>{
-  const result=await browser.scripting.executeScript({target:{tabId},func:async(expected:string)=>{
+async function cleanExactPage(tabId:number,expectedUrl:string,operation:'ARCHIVE'|'DELETE'):Promise<{result:'DELETED'|'ARCHIVED'|'PRESENT'|'UNCERTAIN';evidence:string}>{
+  const result=await browser.scripting.executeScript({target:{tabId},func:async(expected:string,operation:string)=>{
     const canonical=()=>location.origin==='https://chatgpt.com'&&!location.search&&!location.hash
       ?location.origin+(location.pathname==='/'?'/':location.pathname.replace(/\/$/,'')):'';
     const visible=(e:Element|null)=>!!e&&e.getClientRects().length>0;
@@ -138,11 +138,43 @@ async function archiveExactPage(tabId:number,expectedUrl:string):Promise<{result
     const deadline=Date.now()+4000;let menuItems:HTMLElement[]=[];
     while(Date.now()<deadline){
       const controlled=menuButton.getAttribute('aria-controls');const linked=controlled?document.getElementById(controlled):null;
-      const menu=linked?.matches('[role="menu"]')?linked:Array.from(document.querySelectorAll<HTMLElement>('[role="menu"]')).find(visible);
-      menuItems=Array.from((menu||document).querySelectorAll<HTMLElement>('[role="menuitem"]')).filter(visible);
+      const visibleMenus=Array.from(document.querySelectorAll<HTMLElement>('[role="menu"]')).filter(visible);
+      const menu=linked?.matches('[role="menu"]')&&visible(linked)?linked:visibleMenus.length===1?visibleMenus[0]:null;
+      menuItems=menu?Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"]')).filter(visible):[];
       if(menuItems.length)break;await new Promise<void>(resolve=>setTimeout(resolve,100));
     }
     if(!identity()||!ready())return {result:'PRESENT' as const,evidence:evidence('conversation-changed-or-became-active-before-archive')};
+    if(operation==='DELETE'){
+      const items=menuItems.filter(item=>/^delete(?: chat| conversation)?$/i.test(label(item))&&enabled(item));
+      if(items.length!==1)return {result:'PRESENT' as const,evidence:evidence('unique-delete-action-unavailable')};
+      items[0].click();
+      const confirmDeadline=Date.now()+4000;
+      while(Date.now()<confirmDeadline){
+        if(!identity()||stopping())return {result:'UNCERTAIN' as const,evidence:evidence('chat-changed-before-delete-confirmation')};
+        const dialogs=Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"],[role="alertdialog"]')).filter(visible);
+        if(dialogs.length===1&&/^delete (?:chat|conversation)/i.test(label(dialogs[0]))){
+          const confirm=Array.from(dialogs[0].querySelectorAll<HTMLButtonElement>('button'))
+            .filter(button=>enabled(button)&&/^delete(?: chat| conversation)?$/i.test(label(button)));
+          if(confirm.length===1){
+            const notices=()=>Array.from(document.querySelectorAll<HTMLElement>('[role="status"],[role="alert"]')).filter(visible).map(label).join(' ');
+            const previousNotices=notices();
+            confirm[0].click();
+            const resultDeadline=Date.now()+5000;
+            while(Date.now()<resultDeadline){
+              const observedNotice=notices();
+              if(observedNotice!==previousNotices&&/\bdeleted\b.{0,40}\b(chat|conversation)\b|\b(chat|conversation)\b.{0,40}\bdeleted\b/i.test(observedNotice))
+                return {result:'DELETED' as const,evidence:evidence('provider-delete-confirmation')};
+              if(canonical()==='https://chatgpt.com/'&&!dialogs[0].isConnected)
+                return {result:'DELETED' as const,evidence:evidence('confirmed-delete-returned-to-new-chat')};
+              await new Promise<void>(resolve=>setTimeout(resolve,100));
+            }
+            return {result:'UNCERTAIN' as const,evidence:evidence('delete-result-unverified')};
+          }
+        }
+        await new Promise<void>(resolve=>setTimeout(resolve,100));
+      }
+      return {result:'UNCERTAIN' as const,evidence:evidence('delete-confirmation-unverified')};
+    }
     const unarchive=menuItems.filter(item=>/^unarchive(?: chat| conversation)?$/i.test(label(item)));
     if(unarchive.length===1)return {result:'ARCHIVED' as const,evidence:evidence('provider-menu-shows-unarchive')};
     const archive=menuItems.filter(item=>/^archive(?: chat| conversation)?$/i.test(label(item)));
@@ -159,11 +191,11 @@ async function archiveExactPage(tabId:number,expectedUrl:string):Promise<{result
       await new Promise<void>(resolve=>setTimeout(resolve,100));
     }
     return {result:'UNCERTAIN' as const,evidence:evidence('archive-clicked-without-verifiable-final-state')};
-  },args:[expectedUrl]});
+  },args:[expectedUrl,operation]});
   const value=result[0]?.result as {result?:unknown;evidence?:unknown}|undefined;
-  if(!value||!['ARCHIVED','PRESENT','UNCERTAIN'].includes(String(value.result))||typeof value.evidence!=='string')
+  if(!value||!['DELETED','ARCHIVED','PRESENT','UNCERTAIN'].includes(String(value.result))||typeof value.evidence!=='string')
     throw new Error('ChatGPT archive result could not be verified.');
-  return {result:value.result as 'ARCHIVED'|'PRESENT'|'UNCERTAIN',evidence:value.evidence};
+  return {result:value.result as 'DELETED'|'ARCHIVED'|'PRESENT'|'UNCERTAIN',evidence:value.evidence};
 }
 export async function openChatRecoveryDraft(prompt:string):Promise<void>{
   await requireAccess();
@@ -267,6 +299,6 @@ export const v2ChromeCleanupPort:CleanupBrowserPort={
     await requireAccess();const url=exactConversation(command.conversationUrl);const tab=await browser.tabs.get(tabId);
     if(tab.incognito||tab.pendingUrl||!matchesConversation(tab,url))return {result:'UNCERTAIN',evidence:'Authorized tab identity changed before archive.'};
     await checkLegacy(url);
-    return archiveExactPage(tabId,url);
+    return cleanExactPage(tabId,url,command.operation);
   },
 };

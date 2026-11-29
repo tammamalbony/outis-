@@ -43,4 +43,6 @@ Chrome uses the installed supervisor instructions and sends the verified task af
 
 Desktop's **All workflow and agent status** shows the coordinator, A0 and A1–A5 for each server workflow, with contact state, prompt state and current execution results when available. It refreshes independently of the running coordinator command.
 
-Chrome automatically forwards recognized A0 report JSON to Desktop, which posts it into the linked coordinator chat and exposes the captured reply in the Chrome workflow. **Send A0 report** remains available for manual recovery. Finish requests go through the same review path. They do not trigger task advancement or chat deletion in this build.
+Chrome forwards recognized A0 report JSON to the linked Desktop coordinator and delivers the captured reply back to the exact registered A0 chat. **Send A0 report** is also available for manual recovery.
+
+New workflows default to **Delete task chats and archive coordinator**. For this policy, a coordinator-approved Finish advances only after Chrome confirms deletion of the registered task chats. The next task reuses the same coordinator and starts a fresh A0 with the previous summary. After the final task, Desktop archives the coordinator. Ambiguous cleanup leaves the workflow waiting for reconciliation. Earlier workflows keep their saved cleanup policy.

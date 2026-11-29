@@ -151,7 +151,7 @@ export class ExtensionWorkflowClient {
       journal.phase='ACKED';await save();
     };
     try{
-      if(command.serverState==='ARCHIVED'||command.serverState==='PRESENT'||command.serverState==='FAILED'||command.serverState==='UNCERTAIN'){
+      if(command.serverState==='DELETED'||command.serverState==='ARCHIVED'||command.serverState==='PRESENT'||command.serverState==='FAILED'||command.serverState==='UNCERTAIN'){
         if(!command.acknowledged)await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');
         journal={command,phase:'ACKED',result:command.serverState,evidence:'Server already has a durable cleanup result.'};await save();return;
       }
@@ -161,24 +161,22 @@ export class ExtensionWorkflowClient {
         await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');journal.command=command;journal.phase='ACKED';await save();return;
       }
       if(journal&&(journal.phase==='INTENDED'||journal.phase==='ATTEMPTED')){
-        await finish('UNCERTAIN','A prior archive intent exists without a durable confirmed result. The archive action will not be retried.');return;
+        await finish('UNCERTAIN','A prior cleanup intent exists without a durable confirmed result. The cleanup action will not be retried.');return;
       }
-      if(!command.dispatchAllowed||command.serverState!=='AUTHORIZED'){
-        await finish('UNCERTAIN','Server cleanup command is not dispatchable; no archive action was attempted by this pass.');return;
-      }
+      if(!command.dispatchAllowed||command.serverState!=='AUTHORIZED')return;
       const observation=await v2ChromeCleanupPort.inspect(command);
       if(observation.conversationUrl!==command.conversationUrl){await finish('UNCERTAIN','Observed conversation URL did not match the exact server-authorized reference.');return;}
       journal={command,phase:'PREPARED',tabId:observation.tabId,evidence:observation.evidence};await save();
-      if(observation.state==='PRESENT'){await finish('PRESENT',observation.evidence);return;}
+      if(observation.state==='PRESENT')return;
       if(observation.state!=='READY'||observation.tabId===undefined){await finish('UNCERTAIN',observation.evidence);return;}
       if(!journal.evidence)journal.evidence=observation.evidence;
       await this.server.cleanupIntent(client,command,observation.evidence,command.cleanupOperationId+':intent');
       journal.phase='INTENDED';await save();
-      // Persist the no-retry boundary before the sole Archive click.
+      // Persist the no-retry boundary before the sole cleanup attempt.
       journal.phase='ATTEMPTED';await save();
       let outcome:{result:NonNullable<CleanupJournal['result']>;evidence:string};
       try{outcome=await v2ChromeCleanupPort.archive(command,observation.tabId);}
-      catch(error){outcome={result:'UNCERTAIN',evidence:error instanceof Error?error.message:'Archive action outcome is uncertain.'};}
+      catch(error){outcome={result:'UNCERTAIN',evidence:error instanceof Error?error.message:'Cleanup action outcome is uncertain.'};}
       await finish(outcome.result,outcome.evidence);
     }catch(error){
       if(journal?.phase==='RESULT')return;
