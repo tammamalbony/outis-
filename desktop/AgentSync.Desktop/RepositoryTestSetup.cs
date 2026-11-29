@@ -5,7 +5,7 @@ namespace AgentSync.Desktop;
 
 public partial class MainWindow
 {
-    private async Task RunRepositoryTestSetup(Uri endpoint, string batch, string title, string instructions, Action<string> report)
+    private async Task RunRepositoryTestSetup(Uri endpoint, string batch, string title, string instructions, Action<int, bool, string> report)
     {
         const string acknowledgment = "AGENTSYNC READY A0";
         var initialization = $"This is the AgentSync repository integration test. Name this conversation exactly: {title}. " +
@@ -18,11 +18,11 @@ public partial class MainWindow
         var registered = Path.Combine(intentDirectory, "registered");
         var instructionIntent = Path.Combine(intentDirectory, "instructions.intent");
 
-        async Task RequireCheck(Func<(bool Ready, string Result)> check, int seconds, string message)
+        async Task RequireCheck(int step, Func<(bool Ready, string Result)> check, int seconds, string message)
         {
-            report(message);
+            report(step, false, message);
             var checkedState = await DesktopChatService.Check(check, TimeSpan.FromSeconds(seconds),
-                TimeSpan.FromMilliseconds(750), null, cancellation);
+                TimeSpan.FromMilliseconds(750), detail => report(step, false, detail), cancellation);
             cancellation.ThrowIfCancellationRequested();
             if (checkedState is not { Ready: true }) throw new IOException(checkedState?.Result ?? message);
         }
@@ -31,6 +31,7 @@ public partial class MainWindow
             DesktopChatAdapter.DraftMatches(snapshot.Conversation?.LastMessage, initialization) &&
             DesktopChatAdapter.DraftMatches(snapshot.Conversation?.LastResponse, acknowledgment);
 
+        report(0, false, "Checking the live Desktop queue for the exact run and A0 chat.");
         if (endpoint != ServerEndpoint()) throw new IOException("The server address changed. Refresh the queue.");
         var pending = await serverConnection.PendingDesktopChats(endpoint);
         var isPending = pending.GetProperty("commands").EnumerateArray().Any(command =>
@@ -38,11 +39,17 @@ public partial class MainWindow
         if (!isPending && !File.Exists(registered))
             throw new IOException("This A0 chat is no longer pending. Refresh the queue.");
 
+        report(0, true, isPending ? "Found the exact run ID, A0 slot, and chat name in the pending queue." :
+            "Registration was already confirmed on this Desktop.");
+        report(1, false, "Inspecting the active chat and composer.");
         var snapshot = await Task.Run(DesktopChatAdapter.Observe, cancellation);
         if (!isPending && snapshot.Conversation?.Title == title &&
             DesktopChatAdapter.DraftMatches(snapshot.Conversation.LastMessage, instructions))
         {
-            report("A0 initialization and instruction delivery are already confirmed.");
+            report(1, true, "Reopened the exact chat containing the instructions.");
+            report(2, true, "Recovered initialization from the prior verified registration.");
+            report(3, true, "Registration had already been confirmed by the server.");
+            report(4, true, "The exact instructions are visible as the latest submitted turn.");
             return;
         }
 
@@ -62,18 +69,25 @@ public partial class MainWindow
             {
                 if (composer.Detail != "")
                     throw new IOException("The active chat contains a draft. Open a fresh chat before retrying.");
-                report("Opening a fresh chat for this repository test.");
+                report(1, false, "Opening a fresh chat for this repository test.");
                 var opened = await Task.Run(DesktopChatAdapter.OpenNewChat, cancellation);
                 if (!opened.StartsWith("New Chat requested", StringComparison.Ordinal)) throw new IOException(opened);
             }
             if (!DesktopChatAdapter.DraftMatches(composer.Detail, initialization))
-                await RequireCheck(() => DesktopChatService.CheckNewView(requireKnownWorkspace: false), 10,
+                await RequireCheck(1, () => DesktopChatService.CheckNewView(requireKnownWorkspace: false), 10,
                     "Verifying the new chat and empty composer.");
+            report(1, true, "Verified a fresh chat with either an empty composer or this run's exact draft.");
             await SendRepositoryTestPrompt(initialization, initialIntent, current =>
-                DesktopChatService.IsFreshConversation(current.Conversation), report, cancellation);
+                DesktopChatService.IsFreshConversation(current.Conversation), message => report(2, false, message), cancellation);
+            report(2, true, "The draft matched and Send was activated. Transcript verification follows.");
+        }
+        else
+        {
+            report(1, true, "Recovered the active conversation from its exact initialization prompt.");
+            report(2, true, "The exact initialization prompt is already present in the transcript.");
         }
 
-        await RequireCheck(() =>
+        await RequireCheck(3, () =>
         {
             var current = DesktopChatAdapter.Observe();
             if (current.Controls.GetValueOrDefault("Stop") != "Not detected" || !HasInitialization(current))
@@ -84,6 +98,7 @@ public partial class MainWindow
 
         if (endpoint != ServerEndpoint() || cancellation.IsCancellationRequested)
             throw new IOException("The Desktop connection changed. Refresh the queue.");
+        report(3, false, "Exact title and reply verified. Checking server registration.");
         if (isPending)
         {
             var registration = await serverConnection.ConfirmDesktopChat(endpoint, batch, "A0", title);
@@ -92,16 +107,18 @@ public partial class MainWindow
             using (File.Open(registered, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None)) { }
         }
 
+        report(3, true, "Verified the exact title, prompt, and reply. The server confirmed registration.");
         if (!File.Exists(instructionIntent))
             await SendRepositoryTestPrompt(instructions, instructionIntent,
-                current => current.Conversation?.Title == title && HasInitialization(current), report, cancellation);
-        await RequireCheck(() =>
+                current => current.Conversation?.Title == title && HasInitialization(current),
+                message => report(4, false, message), cancellation);
+        await RequireCheck(4, () =>
         {
             var current = DesktopChatAdapter.ReadCurrentConversation();
             return (current?.Title == title && DesktopChatAdapter.DraftMatches(current.LastMessage, instructions),
                 "Could not confirm delivery of the A0 test instructions. Check the active A0 chat before sending anything again.");
         }, 10, "Verifying that ChatGPT received the A0 test instructions.");
-        report("A0 initialization recorded and test instructions submitted. The extension is tracking the run.");
+        report(4, true, "The exact test instructions are visible in the verified chat. The extension is tracking the run.");
     }
 
     private static async Task SendRepositoryTestPrompt(string prompt, string intent, Func<DesktopChatAdapter.DesktopSignals, bool> matches,

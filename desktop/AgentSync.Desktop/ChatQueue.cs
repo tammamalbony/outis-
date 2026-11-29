@@ -50,6 +50,9 @@ public partial class MainWindow
             finally { refresh.IsEnabled = true; }
         }
 
+        repositorySetupReportView = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        RenderRepositorySetupReport();
+        Page.Children.Add(repositorySetupReportView);
         Section("Pending initialization", Stack(status, pending), refresh);
         _ = LoadQueue();
     }
@@ -90,17 +93,26 @@ public partial class MainWindow
                 if (openingChat || workflowBusy) return;
                 openingChat = true;
                 controls.IsEnabled = false;
+                var report = StartRepositorySetupReport(batch, name, endpoint);
                 try
                 {
-                    await RunRepositoryTestSetup(endpoint, batch, name, runPrompt, message =>
+                    await RunRepositoryTestSetup(endpoint, batch, name, runPrompt, (step, confirmed, message) =>
                     {
+                        if (!report.Record(step, confirmed ? "Confirmed" : "Running", message)) return;
+                        RenderRepositorySetupReport();
                         result.Text = message;
                         Feedback.Text = message;
                     });
                     await reload();
                 }
-                catch (Exception error) when (IsConnectionError(error) || error is InvalidOperationException)
+                catch (OperationCanceledException) when (workflowShutdown.IsCancellationRequested)
                 {
+                    report.Record(report.CurrentStep, "Paused", "Desktop closed during A0 setup.");
+                }
+                catch (Exception error) when (IsConnectionError(error) || error is InvalidOperationException or JsonException or KeyNotFoundException)
+                {
+                    report.Record(report.CurrentStep, "Paused", error.Message);
+                    RenderRepositorySetupReport();
                     result.Text = "A0 setup paused. " + error.Message;
                     Feedback.Text = result.Text;
                 }
