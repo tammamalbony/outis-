@@ -284,6 +284,16 @@ class FoundationTests(unittest.TestCase):
                     with self.assertRaisesRegex(v2.Rejected, "must match the review prompt"):
                         self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"],
                                   "responseRef": prior_review_ref, "idempotencyKey": self.key()})
+                if pass_number == 1 and report_type == "A0_TO_COORDINATOR":
+                    with v2.transaction(self.path) as db:
+                        db.execute("UPDATE v2_conversations SET provider_ref=NULL WHERE id=?", (chrome["conversationId"],))
+                    with self.assertRaisesRegex(v2.Rejected, "Registered Chrome A0 required"):
+                        self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"],
+                                  "responseRef": recorded["ref"], "idempotencyKey": self.key()})
+                    self.assertEqual(pending(self.desktop, "COORDINATOR_A0_REPORT")["commandId"], review["commandId"])
+                    with v2.transaction(self.path) as db:
+                        db.execute("UPDATE v2_conversations SET provider_ref=? WHERE id=?",
+                                   ("https://chatgpt.com/c/verified-a0-1", chrome["conversationId"]))
                 self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": review["commandId"],
                           "responseRef": recorded["ref"], "idempotencyKey": self.key()})
                 prior_review_ref = recorded["ref"]

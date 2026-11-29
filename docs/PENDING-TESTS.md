@@ -1,6 +1,6 @@
 # AgentSync 2 — pending tests and acceptance handoff
 
-**Status: NOT RUN on this implementation branch.** Do not interpret authored tests or source review as passing tests. This file is the operator's checklist; keep it until the evidence is recorded. Do not run destructive cases against production chats or repositories.
+**Status: local automated checks run; live acceptance remains pending.** This file is the operator's checklist; keep it until the evidence is recorded. Do not run destructive cases against production chats or repositories.
 
 ## 1. Local automated checks
 
@@ -69,7 +69,10 @@ Do not enter the confirmation unless the independent inspection was actually per
 
 | Date | Tested commit | Check ID | PASS / FAIL / BLOCKED | Command / evidence / first failure |
 |---|---|---|---|---|
-| | | | NOT RUN | |
+| 2026-11-29 | `4fcd1e22ae065c0a52300afa5b65bef67fc93789` plus coordinator reply guard | Server, protocol, worker recovery | PASS | Python 3.13.5: orchestrator (21 tests), protocol and foundation (18 tests); Node 22.17.0: worker recovery (8 tests). Fixture-based, not live acceptance. |
+| 2026-11-29 | `4fcd1e22ae065c0a52300afa5b65bef67fc93789` | Extension | PASS | Frozen pnpm install, `pnpm test` (84), parser (6), database integration (11), typecheck and build. Build warns of a chunk over 500 kB. |
+| 2026-11-29 | `4fcd1e22ae065c0a52300afa5b65bef67fc93789` | Desktop | PASS | .NET SDK 10.0.404: Desktop build and desktop-composer fixtures. |
+| 2026-11-29 | — | R01–R12 | NOT RUN | Controlled live acceptance and destructive cleanup are still pending. |
 
 **Known implementation gaps still open:** complete automatic repository closeout and merge authorization, trusted Desktop final approval UI, independently verified task artifacts and checks, MCP conversation-bound identity, full provider and crash recovery, and end-to-end acceptance. Existing in-flight reviews from before the correlation change can require manual reconciliation. The historical workflow docs and older acceptance checklist need reconciliation with the coordinator architecture. Do not mark the full checklist complete merely because this branch is pushed.
 

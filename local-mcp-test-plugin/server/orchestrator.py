@@ -1956,6 +1956,7 @@ def coordinator_review(db, client, body):
     a0 = db.execute("""SELECT c.* FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.workflow_id=? AND a.slot='A0' AND c.client_id=? AND c.provider_ref IS NOT NULL""",
         (w["id"], w["uploader"])).fetchone()
+    need(a0, "conversationId", "Registered Chrome A0 required to deliver coordinator reply", "CONFLICT", 409)
     if a0:
         summary, finish_approved = response["body"][:12000], False
         if payload["packet"]["type"] == "A0_FINISH":
