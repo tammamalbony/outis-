@@ -89,7 +89,7 @@ Codex integrated the four component branches on the separate `agentsync2/integra
 | Desktop | `agentsync2/desktop-orchestration` | `ac52f317e991894b061ec91a804886c782b96975` |
 | QA test authoring | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` (QA-only commit before Codex integration merges) |
 
-Integrated review branch head after the final evidence update: `897b666a99cbf2d640399448f1f0ae78b03c1056`.
+The combined implementation and final verification report are maintained on `agentsync2/integration-qa`; no merge to `main` was made.
 
 The following checks passed on the integrated tree unless otherwise noted:
 
