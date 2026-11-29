@@ -96,6 +96,7 @@ export class WorkerExecutor {
         const g=await this.server.authorize(client,c);assertGrant(c,g,action);
         if(j!.url&&j!.url!==home&&(!g.conversationUrl||exactConversation(g.conversationUrl)!==exactConversation(j!.url)))
           throw new Error('Server does not authorize the saved provider URL.');
+        return g;
       };
       const report=async(reason:string)=>{
         await this.server.reportRecovery(client,c,{action:'RECONCILE_WITHOUT_RESEND',outcome:'UNCERTAIN',
@@ -117,6 +118,7 @@ export class WorkerExecutor {
       if(j.phase==='INTENDED'){
         await authorize('submit');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
+        j.tabId=page.tabId;await save();
         if(page.draft || page.state!==(c.stage==='A_INITIALIZE'?'NEW':'IDLE') ||
           (c.stage==='A_INITIALIZE'?(page.url!==home||!!page.latestUserId):exactConversation(page.url)!==j.url)){
           await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
@@ -125,14 +127,15 @@ export class WorkerExecutor {
         j.baselineUserId=page.latestUserId;
         // Save before any click; after a crash we never automatically resend.
         j.phase='ATTEMPTED';await save();
-        await authorize('submit');
-        try {await this.browser.submit(c,j.tabId!,j.url!);}
+        const grant=await authorize('submit');
+        try {await this.browser.submit({...c,leaseExpiresAt:grant.leaseExpiresAt},j.tabId!,j.url!);}
         catch {await report('External submission result is uncertain; inspect exact last user message.');}
         return;
       }
       if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){
         await authorize('observe');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
+        j.tabId=page.tabId;await save();
         if(!sameText(page.latestUser,c.prompt)||!page.latestUserId||page.latestUserId===j.baselineUserId){
           if(page.state==='GENERATING') return; // provisional stop-control evidence, not a confirmed send
           await report('Latest user message does not prove the recorded prompt was submitted.');return;
