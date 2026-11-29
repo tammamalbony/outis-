@@ -672,6 +672,7 @@ def store_record(db, client, w, body):
             expected_stage = {"INITIALIZING": "A_INITIALIZE", "INITIALIZED": "B_INSTRUCTIONS", "READY": "C_WORK"}.get(a["state"])
             task_id, execution = None, None
             continuation = None
+            coordinator_command = None
             if w["state"] == "EXECUTING_TASKS":
                 active = active_task_row(db, w)
                 need(active and corr.get("taskId") == active["id"], "correlation.taskId", "Active task required")
@@ -702,9 +703,18 @@ def store_record(db, client, w, body):
                              "correlation", "Initial supervisor work precedes round allocation")
                         expected_stage = "C_WORK"
                 elif a["slot"] == "PLANNING":
-                    need(client["kind"] == "DESKTOP" and not set(corr) & {"roundId", "executionId"} and
-                         db.execute("SELECT 1 FROM v2_commands WHERE workflow_id=? AND kind='COORDINATOR_A0_REPORT' AND acked=0",
-                                    (w["id"],)).fetchone(), "agentId", "No coordinator report is queued")
+                    need(client["kind"] == "DESKTOP" and not set(corr) & {"roundId", "executionId"},
+                         "agentId", "Coordinator ownership required")
+                    pending_reviews = db.execute("""SELECT id,body FROM v2_commands WHERE workflow_id=?
+                        AND client_id=? AND kind='COORDINATOR_A0_REPORT' AND acked=0""",
+                                                 (w["id"], client["id"])).fetchall()
+                    need(len(pending_reviews) == 1, "agentId", "Exactly one coordinator report must be queued", "CONFLICT", 409)
+                    coordinator_command = pending_reviews[0]
+                    review = json.loads(coordinator_command["body"])
+                    need(review.get("priorPromptId") and not review.get("reviewPromptId") and
+                         review["conversationId"] == c["id"] and review["agentId"] == a["id"] and
+                         review["taskId"] == task_id and review["ownershipEpoch"] == c["epoch"],
+                         "prompt", "Prepared coordinator review required; reconcile any existing review prompt", "CONFLICT", 409)
                     expected_stage = "C_WORK"
                 elif a["slot"] in WORKER_SLOTS:
                     execution = execution_for(db, w, a, corr)
@@ -744,6 +754,8 @@ def store_record(db, client, w, body):
                 expected_stage = expected_continuation
             if reply_id is not None:
                 need(a["slot"] == "A0" and w["state"] == "EXECUTING_TASKS", "replyCommandId", "A0 reply required")
+                need(not db.execute("SELECT 1 FROM v2_reply_deliveries WHERE command_id=?", (reply_id,)).fetchone(),
+                     "replyCommandId", "Reply already has a prompt; reconcile it instead of resending", "CONFLICT", 409)
                 db.execute("INSERT INTO v2_reply_deliveries VALUES(?,?)", (reply_id, ref))
             need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
             if execution:
@@ -751,7 +763,7 @@ def store_record(db, client, w, body):
                     WHERE l.execution_id=? AND p.stage=? AND p.state='RESPONSE_CAPTURED'""",
                                     (execution["id"], stage)).fetchone(), "stage",
                      "Captured stage requires a structured result or next round, not resend", "CONFLICT", 409)
-            elif task_id and not continuation:
+            elif task_id and not continuation and not coordinator_command and reply_id is None:
                 need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND task_id=? AND stage=? AND state='RESPONSE_CAPTURED'",
                                     (c["id"], task_id, stage)).fetchone(), "stage",
                      "Initial task response already captured", "CONFLICT", 409)
@@ -765,6 +777,10 @@ def store_record(db, client, w, body):
             need(stage == "A_INITIALIZE" or c["provider_ref"], "conversationId", "Verified conversation required")
             db.execute("INSERT INTO v2_prompts VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)",
                        (ref, w["id"], c["id"], task_id, stage, content, fingerprint))
+            if coordinator_command:
+                review = json.loads(coordinator_command["body"])
+                review["reviewPromptId"] = ref
+                db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(review), coordinator_command["id"]))
             if execution:
                 db.execute("INSERT INTO v2_prompt_links VALUES(?,?,?)", (ref, execution["round_id"], execution["id"]))
             if continuation:
@@ -1811,12 +1827,16 @@ def accept_a0_report(db, client, body):
     need(isinstance(entries, list) and len(entries) <= 20, "packet.evidence", "Expected up to 20 evidence strings")
     for entry in entries:
         string(entry, "packet.evidence", 1000)
-    report_id = uid()
-    db.execute("INSERT INTO v2_a0_inbox VALUES(?,?,?,?)", (report_id, w["id"], task["id"], encoded(packet)))
-    event(db, w, client["id"], "A0_REPORT_RECEIVED", {"reportId": report_id, "type": packet["type"]})
+    need(not db.execute("""SELECT 1 FROM v2_commands WHERE workflow_id=? AND acked=0
+        AND kind IN ('COORDINATOR_A0_REPORT','A0_COORDINATOR_REPLY')""", (w["id"],)).fetchone(),
+         "packet", "Previous coordinator review or A0 reply is still pending", "CONFLICT", 409)
     coordinator = db.execute("""SELECT c.id,c.agent_id,c.epoch,c.expires FROM v2_conversations c
         JOIN v2_agents a ON a.id=c.agent_id WHERE c.workflow_id=? AND a.slot='PLANNING' AND c.provider_ref IS NOT NULL""",
         (w["id"],)).fetchone()
+    need(coordinator, "conversationId", "Registered Desktop coordinator required", "CONFLICT", 409)
+    report_id = uid()
+    db.execute("INSERT INTO v2_a0_inbox VALUES(?,?,?,?)", (report_id, w["id"], task["id"], encoded(packet)))
+    event(db, w, client["id"], "A0_REPORT_RECEIVED", {"reportId": report_id, "type": packet["type"]})
     if coordinator:
         enqueue(db, w["desktop"], w["id"], "COORDINATOR_A0_REPORT", {
             "workflowId": w["id"], "taskId": task["id"], "reportId": report_id, "packet": packet,
@@ -1850,10 +1870,13 @@ def coordinator_review(db, client, body):
             payload.update(priorPromptId=prior["id"], priorResponseRef=prior["response_ref"])
             db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(payload), body["commandId"]))
         return {"priorPromptId": payload["priorPromptId"], "priorResponseRef": payload["priorResponseRef"]}
+    need(payload.get("priorPromptId") and payload.get("reviewPromptId"),
+         "responseRef", "Prepared coordinator review prompt required", "CONFLICT", 409)
     response = db.execute("""SELECT r.id,r.body FROM v2_responses r JOIN v2_prompts p ON p.id=r.prompt_id
-        WHERE r.id=? AND r.client_id=? AND p.conversation_id=? AND p.task_id=? AND p.state='RESPONSE_CAPTURED' AND p.id<>?""",
-        (body["responseRef"], client["id"], conv["id"], task["id"], payload.get("priorPromptId", ""))).fetchone()
-    need(response, "responseRef", "Captured coordinator reply required", "CONFLICT", 409)
+        WHERE r.id=? AND r.client_id=? AND p.conversation_id=? AND p.task_id=? AND p.stage='C_WORK'
+        AND p.state='RESPONSE_CAPTURED' AND p.id=? AND p.response_ref=r.id""",
+        (body["responseRef"], client["id"], conv["id"], task["id"], payload["reviewPromptId"])).fetchone()
+    need(response, "responseRef", "Captured coordinator reply must match the review prompt", "CONFLICT", 409)
     db.execute("INSERT OR IGNORE INTO v2_coordinator_replies VALUES(?,?,?)", (payload["reportId"], w["id"], response["id"]))
     a0 = db.execute("""SELECT c.* FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.workflow_id=? AND a.slot='A0' AND c.client_id=? AND c.provider_ref IS NOT NULL""",
@@ -2062,6 +2085,8 @@ def run(db, client, operation, body):
         row = db.execute("SELECT * FROM v2_commands WHERE id=? AND client_id=?",
                          (body["commandId"], client["id"])).fetchone()
         need(row, "commandId", "Command access denied", "FORBIDDEN", 403)
+        need(row["kind"] != "COORDINATOR_A0_REPORT" or row["acked"],
+             "commandId", "Complete coordinator_review before acknowledging the report", "CONFLICT", 409)
         if row["kind"] == "A0_COORDINATOR_REPLY" and not row["acked"]:
             reply = json.loads(row["body"])
             delivered = db.execute("""SELECT 1 FROM v2_reply_deliveries d JOIN v2_prompts p ON p.id=d.prompt_id
