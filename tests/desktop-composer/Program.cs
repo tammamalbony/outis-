@@ -29,6 +29,9 @@ internal static class Program
                 "Workflow data must default to the normal local application data directory.");
         }
         finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", previousDataRoot); }
+        Require(DesktopChatAdapter.CanTypeDraftSafely("single line"), "Single-line keyboard input should remain available.");
+        Require(!DesktopChatAdapter.CanTypeDraftSafely("first\nsecond") && !DesktopChatAdapter.CanTypeDraftSafely("first\rsecond"),
+            "Multiline keyboard fallback must be blocked to avoid provider-specific submit behavior.");
 
         Require(DesktopChatAdapter.NewChatEvidence(null, false, false, false, true) is not null,
             "A fresh composer must be detected without a welcome phrase or chat toolbar.");

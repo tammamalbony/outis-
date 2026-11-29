@@ -378,6 +378,8 @@ internal static partial class DesktopChatAdapter
     internal static (bool Supported, string Detail) EditDraft(string prompt, bool clear) =>
         UseTestControl("Composer", (control, window) => ChangeDraft(control, window, prompt, clear));
 
+    internal static bool CanTypeDraftSafely(string prompt) => !prompt.Contains('\r') && !prompt.Contains('\n');
+
     internal static (bool Supported, string Detail) ChangeDraft(
         AutomationElement control, AutomationElement window, string prompt, bool clear)
     {
@@ -403,6 +405,11 @@ internal static partial class DesktopChatAdapter
             if (!DraftMatches(ReadComposer(control), expected))
                 return (false, "The composer changed unexpectedly. Check it before retrying.");
         }
+
+        // Unicode keyboard input can turn newline characters into provider-specific
+        // actions, including submission. Only use the keyboard fallback for one line.
+        if (!clear && !CanTypeDraftSafely(prompt))
+            return (false, "Multiline draft insertion could not be verified through the accessible value. No keyboard fallback was attempted; reconcile before retrying.");
 
         var handle = new IntPtr(window.Current.NativeWindowHandle);
         SetForegroundWindow(handle);
