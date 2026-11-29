@@ -17,7 +17,8 @@ internal sealed class WorkflowV2Client : IDisposable
     {
         Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024
     };
-    private sealed record Identity(string InstallationId, string? ClientId, string? Token, string RegistrationKey);
+    private sealed record Identity(string InstallationId, string? ClientId, string? Token);
+    internal sealed record PendingControl(string WorkflowId, string Action, long ExpectedVersion, string IdempotencyKey);
     private Identity identity;
     internal string? ClientId => identity.ClientId;
     internal bool Registered => !string.IsNullOrEmpty(identity.ClientId) && !string.IsNullOrEmpty(identity.Token);
@@ -40,7 +41,7 @@ internal sealed class WorkflowV2Client : IDisposable
         }
         else
         {
-            identity = new(Guid.NewGuid().ToString("N"), null, null, Guid.NewGuid().ToString("N"));
+            identity = new(Guid.NewGuid().ToString("N"), null, null);
             DesktopSecretFile.Write(identityPath, JsonSerializer.SerializeToUtf8Bytes(identity), replace: false);
         }
     }
@@ -50,7 +51,7 @@ internal sealed class WorkflowV2Client : IDisposable
         if (Registered) throw new InvalidOperationException("Desktop is already registered for this server.");
         if (string.IsNullOrWhiteSpace(enrollmentCode)) throw new ArgumentException("Enter a trusted enrollment code.");
         var reply = await CallAsync("register", new { kind = "DESKTOP", installationId = identity.InstallationId,
-            enrollmentCode, idempotencyKey = identity.RegistrationKey }, cancellationToken, authenticated: false);
+            code = enrollmentCode }, cancellationToken, authenticated: false);
         var clientId = RequiredString(reply, "clientId");
         var token = RequiredString(reply, "token");
         var updated = identity with { ClientId = clientId, Token = token };
@@ -62,21 +63,45 @@ internal sealed class WorkflowV2Client : IDisposable
     internal Task<JsonElement> WorkflowsAsync(CancellationToken ct) => CallAsync("workflows", new { }, ct);
     internal Task<JsonElement> StatusAsync(string workflowId, CancellationToken ct) =>
         CallAsync("status", new { workflowId }, ct);
-    internal Task<JsonElement> CommandsAsync(CancellationToken ct) => CallAsync("commands", new { limit = 20 }, ct);
+    internal Task<JsonElement> CommandsAsync(CancellationToken ct) => CallAsync("commands", new { limit = 10 }, ct);
     internal Task<JsonElement> ActiveTaskAsync(string workflowId, CancellationToken ct) =>
         CallAsync("active_task", new { workflowId }, ct);
     internal Task<JsonElement> SummaryAsync(string workflowId, CancellationToken ct) =>
         CallAsync("summary", new { workflowId }, ct);
 
-    // The caller supplies a durable key and exact expected version. Transport never retries mutations.
-    internal Task<JsonElement> ControlAsync(string workflowId, string action, long expectedVersion,
-        string idempotencyKey, CancellationToken ct)
+    private string ControlPath(string workflowId) => Path.Combine(Path.GetDirectoryName(identityPath)!,
+        "control-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(workflowId))) + ".dpapi");
+
+    internal PendingControl? ReadPendingControl(string workflowId)
     {
-        if (action is not ("PAUSE" or "RESUME" or "STOP" or "RECOVER"))
-            throw new ArgumentException("Unsupported v2 control.");
-        if (expectedVersion < 0 || string.IsNullOrWhiteSpace(idempotencyKey))
-            throw new ArgumentException("Missing control version or request key.");
-        return CallAsync("control", new { workflowId, action, expectedVersion, idempotencyKey }, ct);
+        var path = ControlPath(workflowId);
+        if (!File.Exists(path)) return null;
+        var pending = JsonSerializer.Deserialize<PendingControl>(DesktopSecretFile.Read(path))
+            ?? throw new IOException("Invalid pending control journal.");
+        if (pending.WorkflowId != workflowId) throw new IOException("Pending control correlation mismatch.");
+        return pending;
+    }
+
+    // Save the immutable request before network I/O. Only explicit reconciliation retries it,
+    // using the original key and version, even after a process restart.
+    internal async Task<JsonElement> ControlAsync(string workflowId, string action, long expectedVersion, CancellationToken ct)
+    {
+        if (action is not ("PAUSE" or "RESUME" or "STOP" or "RECOVER") || expectedVersion < 0)
+            throw new ArgumentException("Invalid v2 control.");
+        if (ReadPendingControl(workflowId) is not null)
+            throw new InvalidOperationException("Reconcile the prior control before issuing another.");
+        var pending = new PendingControl(workflowId, action, expectedVersion, Guid.NewGuid().ToString("N"));
+        DesktopSecretFile.Write(ControlPath(workflowId), JsonSerializer.SerializeToUtf8Bytes(pending), replace: false);
+        return await RetryControlAsync(workflowId, ct);
+    }
+
+    internal async Task<JsonElement> RetryControlAsync(string workflowId, CancellationToken ct)
+    {
+        var pending = ReadPendingControl(workflowId) ?? throw new InvalidOperationException("No pending control.");
+        var result = await CallAsync("control", new { workflowId = pending.WorkflowId, action = pending.Action,
+            expectedVersion = pending.ExpectedVersion, idempotencyKey = pending.IdempotencyKey }, ct);
+        File.Delete(ControlPath(workflowId));
+        return result;
     }
 
     internal async Task<JsonElement> CallAsync(string operation, object arguments, CancellationToken ct, bool authenticated = true)
