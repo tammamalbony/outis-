@@ -25,7 +25,7 @@
 ## Phase 1 — Architecture, contracts, and migration plan
 
 - [x] 1.1 Define component boundaries: MCP server owns workflow state; Desktop owns planning/A0 UI control; extension owns assigned browser conversations; MCP plugin is the communication interface.
-- [ ] 1.2 Define workflow/entity identifiers, ownership rules, state machines, event types, and state transitions.
+- [x] 1.2 Define workflow/entity identifiers, ownership rules, state machines, event types, and state transitions.
 - [ ] 1.3 Define versioned JSON schemas for plans, worker results, blockers, user decisions, task completion, closeout, cleanup, and recovery.
 - [ ] 1.4 Map existing MCP tools/protocols to required capabilities; specify compatibility adapters instead of duplicating tools.
 - [ ] 1.5 Define durable data model, transaction boundaries, idempotency keys, event history, and migration/backward-compatibility approach.
@@ -199,4 +199,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Next checklist item
 
-Phase 0 is complete. Continue one checklist item at a time, beginning with **Phase 1.2**: define workflow/entity identifiers, ownership rules, state machines, events, and transitions.
+Phase 0 is complete. Continue one checklist item at a time, beginning with **Phase 1.3**: define workflow/entity identifiers, ownership rules, state machines, events, and transitions.

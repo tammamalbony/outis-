@@ -66,3 +66,7 @@ sequenceDiagram
 6. **Steps 16–17:** After all tasks finish, record A0's actual commit, sync, and merge outcomes. Once repository closeout succeeds, have each owning client delete its registered batch chats and report each outcome. Keep unresolved deletions visible until confirmed.
 
 Record each command, acknowledgment, reply, and failure against its batch, task, agent, and client so a restart can resume at the correct stage.
+
+## Identifier and state contract
+
+See [AGENTSYNC-2-STATE-MODEL.md](AGENTSYNC-2-STATE-MODEL.md) for the selected identifiers, ownership rules, entity state machines, event families, and transition invariants. That document is the design contract; the current source implementation remains separately assessed in [the Phase 0 gap report](AGENTSYNC-2-PHASE-0-GAP-REPORT.md).
