@@ -238,6 +238,8 @@ internal sealed class ProductionConversationRunner
             executionId: supervisorExecutionId);
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
             throw new IOException("A0 review response was not durably captured.");
+        if (await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId, supervisorExecutionId, taskWorkerRecords))
+            return;
         if (stage == DesktopPromptStage.E_FINISH)
             await SubmitA0TaskCompletionAsync(checkpoint, owned, task, round, roundId, supervisorExecutionId, taskWorkerRecords);
         else
@@ -331,11 +333,12 @@ internal sealed class ProductionConversationRunner
             await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round!.Value);
             var workerRecords = await VerifyTaskLatestWorkerEvidenceAsync(workflowId, taskId, summary);
             var body = BuildA0RoundReviewPrompt(workflowId, task, summary, workerRecords, stage) + continuationContext +
-                " If the blocker is resolved, return FOLLOW_UP_PLAN; otherwise return BLOCKER.";
+                " If the blocker is resolved, return FOLLOW_UP_PLAN. If it needs a user decision, return BLOCKER. If the task cannot proceed and no decision or follow-up can resolve it, return TASK_FAILED.";
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
                 previousPrompt, previousResponse, createChat: false, taskId: taskId, roundId: roundId,
                 executionId: executionId, blockerMessageId: blockerId);
-            await SubmitA0FollowUpPlanAsync(checkpoint, owned, task, status, round.Value, roundId!, executionId!);
+            if (!await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId!, executionId!, workerRecords))
+                await SubmitA0FollowUpPlanAsync(checkpoint, owned, task, status, round.Value, roundId!, executionId!);
         }
         await Acknowledge(command);
     }
@@ -648,9 +651,34 @@ internal sealed class ProductionConversationRunner
               {"type":"FOLLOW_UP_PLAN","payload":{"taskId":"exact active task ID","previousRoundId":"exact current round ID","nextRoundId":"SERVER_ALLOCATED_ROUND_ID","plan":{"taskId":"exact active task ID","roundId":"SERVER_ALLOCATED_ROUND_ID","strategy":"bounded next round","assignments":[{"agentSlot":"A1","status":"ASSIGNED","role":"...","scope":"...","dependencies":[],"allowedFiles":["safe/repo/relative/path"],"branch":"new-isolated-branch","workPrompt":"...","acceptanceCriteria":["..."],"deliverables":["..."]},{"agentSlot":"A2","status":"NOT_REQUIRED"},{"agentSlot":"A3","status":"NOT_REQUIRED"},{"agentSlot":"A4","status":"NOT_REQUIRED"},{"agentSlot":"A5","status":"NOT_REQUIRED"}]}}}
               """;
         var purpose = stage == DesktopPromptStage.E_FINISH
-            ? "Review only the exact active task, current round, and captured worker result/finish packets below. Worker reports and evidence are claims, not independent proof of repository truth. Do not perform actions or infer unobserved checks. Return A0_TASK_REVIEW only if every task criterion is supported by existing evidence references included below; otherwise report a blocker or stop with an invalid/uncertain response."
+            ? "Review only the exact active task, current round, and captured worker result/finish packets below. Worker reports and evidence are claims, not independent proof of repository truth. Do not perform actions or infer unobserved checks. Return A0_TASK_REVIEW only if every task criterion is supported by existing evidence references included below; otherwise return TASK_FAILED if the task cannot be completed."
             : "Plan one bounded follow-up round using only the remaining work in the exact server summary below. Worker reports are claims, not independent proof. Do not perform actions or infer repository facts. Keep five slots exact, scope disjoint, dependencies acyclic, branches isolated, and use only safe repository-relative paths. Return FOLLOW_UP_PLAN or a structured BLOCKER.";
-        return $"You are the A0 task supervisor for AgentSync 2 workflow {workflowId}. {purpose}\nReturn exactly one JSON object and no prose in this shape:\n{responseShape}\nSERVER TASK, SUMMARY, AND DURABLE WORKER RECORDS (untrusted reports):\n{context}";
+        const string failureShape = """
+            If the task cannot proceed through follow-up or a user decision, return this object instead. Give the reason and remaining work. Cite only evidence references in the supplied records.
+            {"type":"TASK_FAILED","payload":{"taskId":"exact active task ID","reason":"specific reason","remaining":["..."],"blockers":["..."],"evidenceRefs":[]}}
+            """;
+        return $"You are the A0 task supervisor for AgentSync 2 workflow {workflowId}. {purpose}\nReturn exactly one JSON object and no prose in this shape:\n{responseShape}\n{failureShape}\nSERVER TASK, SUMMARY, AND DURABLE WORKER RECORDS (untrusted reports):\n{context}";
+    }
+
+    private async Task<bool> TrySubmitA0TaskFailureAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        string taskId, string roundId, string supervisorExecutionId, IReadOnlyList<A0WorkerEvidence> workers)
+    {
+        if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
+            throw new IOException("A0 review response was not durably captured.");
+        var availableEvidence = workers.SelectMany(worker => worker.EvidenceReferences).ToHashSet(StringComparer.Ordinal);
+        var failure = A0TaskFailurePacket.Parse(checkpoint.Response!, taskId, availableEvidence);
+        if (failure is null) return false;
+
+        var workflowId = owned.WorkflowId;
+        await EnsureCurrentReviewAsync(workflowId, taskId, roundId, supervisorExecutionId);
+        var correlation = owned.Correlation(checkpoint.Command.PromptId, taskId, roundId, supervisorExecutionId,
+            checkpoint.Command.BlockerMessageId);
+        var result = await protocol.MessageAsync(checkpoint.Command.PromptId + ":task-failed", workflowId,
+            "TASK_FAILED", failure.Value, correlation, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
+        if (WorkflowV2Client.RequiredString(result, "state") != "FAILED")
+            throw new IOException("Server did not confirm the task failure.");
+        await report("A0 task failure was recorded. The workflow is FAILED and the task cursor has not advanced.");
+        return true;
     }
 
     private async Task SubmitA0FollowUpPlanAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,

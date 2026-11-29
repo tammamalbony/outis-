@@ -388,6 +388,35 @@ internal static class A0FollowUpPlan
     }
 }
 
+internal static class A0TaskFailurePacket
+{
+    internal static JsonElement? Parse(string raw, string taskId, IReadOnlySet<string> availableEvidence)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 review response too large.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        WorkflowPlanning.RejectDuplicateFieldsForExecution(root);
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String || type.GetString() != "TASK_FAILED") return null;
+
+        WorkflowPlanning.FieldsForExecution(root, ["type", "payload"]);
+        var payload = root.GetProperty("payload");
+        WorkflowPlanning.FieldsForExecution(payload, ["taskId", "reason", "remaining", "blockers"], ["evidenceRefs"]);
+        if (WorkflowPlanning.TextForExecution(payload.GetProperty("taskId"), 200) != taskId)
+            throw new IOException("A0 failure refers to a different task.");
+        WorkflowPlanning.TextForExecution(payload.GetProperty("reason"), 20000);
+        foreach (var field in new[] { "remaining", "blockers" })
+            WorkflowPlanning.ValidateTextListForExecution(payload.GetProperty(field), 0, 100, 20000, false);
+        if (payload.TryGetProperty("evidenceRefs", out var references))
+        {
+            var ids = WorkflowPlanning.ValidateTextListForExecution(references, 0, 500, 200, true);
+            if (ids.Any(id => !availableEvidence.Contains(id)))
+                throw new IOException("A0 failure cites evidence outside the review context.");
+        }
+        return payload.Clone();
+    }
+}
+
 internal sealed record A0TaskCompletion(JsonElement FinishAck, JsonElement AcceptanceResults, JsonElement EvidenceRefs);
 
 internal static class A0TaskCompletionPacket

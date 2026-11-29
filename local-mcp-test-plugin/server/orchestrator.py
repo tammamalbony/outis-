@@ -478,6 +478,8 @@ def execution_message(db, client, w, a, corr, prompt, kind, p, mid):
         return w, {"scopeComplete": p["scopeComplete"]}
     need(a["slot"] == "A0" and p["taskId"] == task["id"], "payload.taskId", "Only current supervisor task may resolve")
     if kind == "TASK_FAILED":
+        need(prompt["stage"] in ("D_FOLLOW_UP", "E_FINISH") and round_row["state"] == "REVIEW" and
+             task["state"] == "REVIEW", "payload", "Task failure requires a captured supervisor review", "CONFLICT", 409)
         for ref in p.get("evidenceRefs", []):
             evidence(db, w, ref)
         db.execute("UPDATE v2_tasks SET state='FAILED' WHERE id=?", (task["id"],))

@@ -322,7 +322,21 @@ internal static class Program
         RequireThrows(() => A0TaskCompletionPacket.Parse(completion.Replace("evidence-1", "unknown", StringComparison.Ordinal),
             taskDocument.RootElement, new HashSet<string>(["evidence-1"], StringComparer.Ordinal)),
             "A0 must not cite evidence references absent from the durable worker evidence.");
-        Console.WriteLine("PASS A0 round review: stage gates, follow-up correlation, exact criteria, and evidence IDs.");
+        var failure = """
+            {"type":"TASK_FAILED","payload":{"taskId":"task-1","reason":"Required check failed","remaining":["Build"],"blockers":[],"evidenceRefs":["evidence-1"]}}
+            """;
+        var knownEvidence = new HashSet<string>(["evidence-1"], StringComparer.Ordinal);
+        Require(A0TaskFailurePacket.Parse(failure, "task-1", knownEvidence) is not null,
+            "A correlated A0 failure packet with known evidence should parse.");
+        Require(A0TaskFailurePacket.Parse(followUp, "task-1", knownEvidence) is null,
+            "A follow-up plan should continue through its own handler.");
+        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-2", knownEvidence),
+            "A failure for a different task must be rejected.");
+        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-1", new HashSet<string>()),
+            "A failure cannot reference evidence outside the round review.");
+        RequireThrows(() => A0TaskFailurePacket.Parse(failure.Replace("Required check failed", "", StringComparison.Ordinal),
+            "task-1", knownEvidence), "A failure must include a reason.");
+        Console.WriteLine("PASS A0 round review: follow-up, completion, and task failure packet gates.");
     }
 
     private static void RequireThrows(Action action, string message)

@@ -456,7 +456,7 @@ class FoundationTests(unittest.TestCase):
             pc, actor)
         return pc, result["messageId"]
 
-    def test_dependency_round_and_verified_ordered_cursor(self):
+    def prepare_two_tasks(self):
         uploaded = self.upload()
         wid = uploaded["workflowId"]
         pc = self.ready_planning(wid)
@@ -475,6 +475,33 @@ class FoundationTests(unittest.TestCase):
         task = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
         self.assertEqual(task["taskId"], accepted["taskIds"][0])
         a0["taskId"] = task["taskId"]
+        return wid, accepted, a0, task
+
+    def test_task_failure_requires_review_and_does_not_advance_cursor(self):
+        wid, accepted, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        plan = self.message(wid, "EXECUTION_PLAN", {
+            "taskId": task["taskId"], "roundId": rid, "strategy": "Fixture review", "assignments": assignments}, pc)
+        a0.update(roundId=rid, executionId=plan["supervisorExecutionId"])
+        failure = {"taskId": task["taskId"], "reason": "Fixture failure", "remaining": ["check"], "blockers": []}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_FAILED", failure, pc)
+        review = self.capture(wid, a0, "D_FOLLOW_UP")
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "TASK_FAILED", {**failure, "taskId": accepted["taskIds"][1]}, review)
+        result = self.message(wid, "TASK_FAILED", failure, review)
+        self.assertEqual(result["state"], "FAILED")
+        self.assertEqual(self.status(wid)["cursor"], 0)
+        self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT state FROM v2_tasks WHERE workflow_id=? ORDER BY position",
+                                        (wid,)).fetchall(), [("FAILED",), ("PENDING",)])
+            self.assertEqual(db.execute("SELECT state FROM v2_rounds WHERE id=?", (rid,)).fetchone(), ("FAILED",))
+
+    def test_dependency_round_and_verified_ordered_cursor(self):
+        wid, accepted, a0, task = self.prepare_two_tasks()
         pc = self.capture(wid, a0, "C_WORK")
         rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
         worker = {"status": "ASSIGNED", "role": "dev", "scope": "fixture", "workPrompt": "work",

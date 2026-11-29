@@ -111,7 +111,7 @@ Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispat
 ## Current limits and open acceptance gates
 
 - No live Chrome/ChatGPT, provider recovery, real archive, or external repository closeout was executed. The full multi-client, multi-workflow A–E scenario remains unverified.
-- Desktop implements planning, active task plans, blocker decisions, D_FOLLOW_UP/FOLLOW_UP_PLAN, and E_FINISH/TASK_COMPLETE after validating worker results and latest finish IDs across rounds. It pauses before dispatch until the trusted local preflight gate runs; task cursor advancement remains behind trusted local `verify-task`. TASK_FAILED and Desktop-owned cleanup remain absent, and exact chat-title rename requires the operator.
+- Desktop implements planning, active task plans, blocker decisions, D_FOLLOW_UP/FOLLOW_UP_PLAN, and E_FINISH/TASK_COMPLETE after validating worker results and latest finish IDs across rounds. It pauses before dispatch until the trusted local preflight gate runs; task cursor advancement remains behind trusted local `verify-task`. TASK_FAILED is supported from captured review responses. Desktop-owned cleanup remains absent, and exact chat-title rename requires the operator.
 - Extension worker lifecycle, simulated uncertain-send recovery, worker blocker continuation, and owner/epoch-gated ARCHIVE cleanup are implemented. The production worker journal uses Chrome local storage. The recovery fixture substitutes an in-memory journal. Live provider identity, response capture, archive UI, and real cross-process crash recovery remain unverified. Extension repository closeout remains unsupported.
 - Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Selected execution-stage blocker continuations are covered. Independent verification of external evidence remains incomplete.
 - Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are available for review on separate branches and the integration branch; no merge to `main` is authorized by this work.
@@ -164,3 +164,7 @@ On November 28, 2026, a clean-tree `pnpm verify` run passed on `e818fc6`. The re
 ### Cleanup policy follow-up
 
 Disposable server tests cover explicit and default retention, explicit archive authorization, rejection of unknown policies, unsupported deletion remaining pending, and refusal to dispatch or reauthorize an old archive command for a retention workflow. Existing cleanup already attempted before the policy guard requires operator reconciliation. Live provider cleanup and Desktop-owned archive remain open.
+
+### Desktop task failure follow-up
+
+The Desktop fixture validates failure packet shape, task correlation and evidence references alongside the existing follow-up and completion routes. The disposable server fixture rejects premature and mismatched failure reports and confirms that a valid review failure leaves the cursor and next task unchanged. The operator verification gate for successful task completion remains in place.

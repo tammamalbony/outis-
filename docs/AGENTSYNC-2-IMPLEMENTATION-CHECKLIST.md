@@ -8,7 +8,7 @@
 
 - **Server:** durable SQLite orchestration, client credentials, scoped commands, task validation/cursor, prompt and response records, recovery fencing, bounded A0 summaries, operator-gated verification, and ARCHIVE-only cleanup are implemented on `agentsync2/server-orchestrator`. MCP identity is process-bound rather than bound to an A0 conversation; automatic recovery and independent external-evidence verification remain limited. Selected execution blockers have scoped decision and continuation coverage.
 - **Extension:** TODO intake, worker A–E, server leases, response persistence, uncertain-send recovery, one-use worker blocker continuations, and owner/epoch-gated ARCHIVE cleanup are implemented on `agentsync2/extension-workers`. Live Chrome/provider and repository closeout behavior remain unverified or unsupported.
-- **Desktop:** planning and A0 guided conversation runner, blocker decisions, active-task plan, round review, D_FOLLOW_UP, and E_FINISH/TASK_COMPLETE reporting across rounds are implemented on `agentsync2/desktop-orchestration`. Trusted preflight and task verification remain local operator gates; TASK_FAILED, Desktop-owned cleanup, exact-title rename automation, and live provider behavior remain open.
+- **Desktop:** planning and A0 guided conversation runner, blocker decisions, active-task plan, round review, D_FOLLOW_UP, and E_FINISH/TASK_COMPLETE reporting across rounds are implemented on `agentsync2/desktop-orchestration`. Trusted preflight and task verification remain local operator gates; Desktop-owned cleanup, exact-title rename automation, and live provider behavior remain open.
 - **QA:** schema, dispatcher, worker recovery, and Desktop fixture checks are on the integrated branch. The complete live multi-client workflow and real cleanup are still open.
 - **Evidence:** [integrated test results and limits](AGENTSYNC-2-TEST-PLAN.md#current-integrated-evidence--2026-11-28).
 
@@ -125,7 +125,7 @@
 
 ## Phase 7 — A0 review and task completion
 
-**Audit evidence.** Server tests cover dependency rounds, cross-round finish references and ordered cursor advance behind trusted operator verification. Full handoff evidence coverage and independent verification of external evidence remain open. Desktop does not submit TASK_FAILED.
+**Audit evidence.** Server tests cover dependency rounds, cross-round finish references and ordered cursor advance behind trusted operator verification. Full handoff evidence coverage and independent verification of external evidence remain open. Desktop validates and submits TASK_FAILED from a captured A0 review. The server marks the task and round failed and leaves the cursor and later tasks unchanged.
 
 - [ ] 7.1 Submit one consolidated round result referencing every worker response, execution, and artifact.
 - [ ] 7.2 Generate a bounded A0 summary including completed/remaining work, files, branches/commits, tests, errors, blockers, dependencies, conflicts, and next actions.
@@ -244,4 +244,4 @@ The user confirmed these target decisions on 2026-11-28. They define intended be
 
 ## Completion report
 
-The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes completing Desktop failure and repository closeout handling, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
+The [audit rerun](AGENTSYNC-2-TEST-PLAN.md#phase-audit-rerun) records the commands and results. The remaining acceptance work includes completing Desktop repository closeout handling, and proving the end-to-end workflow with dedicated live clients. Desktop-owned cleanup and deletion still require implementation. The live run also needs verified repository outcomes and evidence that unrelated chats are untouched.
