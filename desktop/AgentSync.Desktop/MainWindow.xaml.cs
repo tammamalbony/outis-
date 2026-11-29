@@ -25,7 +25,7 @@ public partial class MainWindow : Window
         InitializeQuickSearch();
         InitializeWorkflowDashboard();
         AddNavigation(("Dashboard", "\uE80F"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
-            ("Server", "\uE968"), ("Settings", "\uE713"));
+            ("Server", "\uE968"), ("Settings", "\uE713"), ("Help", "\uE897"));
         Show("Dashboard");
     }
 
@@ -77,6 +77,7 @@ public partial class MainWindow : Window
             case "Chat queue": ShowChatQueue(); break;
             case "Server": ServerPage(); break;
             case "Settings": Settings(); break;
+            case "Help": ShowWorkflowHelp(); break;
         }
         if (scrollToTop) PageScroll.ScrollToTop();
     }
