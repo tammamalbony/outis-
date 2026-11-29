@@ -55,7 +55,6 @@ public partial class MainWindow
             desktopRepositorySetupNeedsResume = false;
             repositorySetupReport = null;
             serverReport.Clear();
-            SetWorkflowTestResult("Ready", "");
             lastTestSnapshot = null;
             lastTestObservation = null;
             Feedback.Text = "Desktop and server cleared. Chrome profiles will clear on their next sync.";

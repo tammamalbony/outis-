@@ -46,5 +46,3 @@ Desktop's **All workflow and agent status** shows the coordinator, A0 and A1–A
 Chrome forwards recognized A0 report JSON to the linked Desktop coordinator and delivers the captured reply back to the exact registered A0 chat. **Send A0 report** is also available for manual recovery.
 
 New workflows default to **Delete task chats and archive coordinator**. For this policy, a coordinator-approved Finish advances only after Chrome confirms deletion of the registered task chats. The next task reuses the same coordinator and starts a fresh A0 with the previous summary. After the final task, Desktop archives the coordinator. Ambiguous cleanup leaves the workflow waiting for reconciliation. Earlier workflows keep their saved cleanup policy.
-
-Use **Dashboard > One-click workflow test > Run workflow test** to exercise the packaged server logic in a disposable two-task scenario. It checks the repository gate, A0 handoff, coordinator reply delivery, Finish, task chat cleanup, next-task selection, and final coordinator archive. GitHub and ChatGPT responses are simulated. Open **Test results** to see the result or any failed assertion.

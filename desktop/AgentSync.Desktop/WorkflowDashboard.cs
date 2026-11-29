@@ -89,8 +89,6 @@ public partial class MainWindow
             DashboardAction("Pause all", "\uE769", async () => await SetGlobalDispatchPauseAsync(true)),
             DashboardAction("Resume all", "\uE768", async () => await SetGlobalDispatchPauseAsync(false), true));
 
-        ShowWorkflowTest(target);
-
         workflowOverview = new StackPanel();
         workflowOverview.Children.Add(Text("Waiting for workflow status…", 13, Muted));
         workflowOverviewCount = Text("", 12, Muted);
