@@ -74,7 +74,7 @@ Run in a clean disposable checkout. Record repository/branch and exact SHA for e
 
 ### Live-only smoke procedure
 
-With dedicated profiles, disposable TODO/repo and explicit cleanup policy, pair two extensions and a Desktop, submit two workflows, prepare ordered tasks, run A–E in exact registered chats with 4 and 5 workers, pause/restart/reconnect one workflow, check ordinary unrelated chat is untouched, verify bounded A0 summaries and cursor, record remote closeout without merge unless explicitly authorized, and clean up only the named test chats. Record observable IDs, redacted screen evidence and server events. Repeat with interruption after Send and after cleanup, plus provider-limit observation if naturally encountered; do not induce CAPTCHA or bypass access controls. No live result is asserted here.
+With dedicated profiles, two disposable TODO/repository pairs and explicit cleanup policy, pair two extensions and a Desktop, submit two workflows, prepare ordered tasks, run A–E in exact registered chats with 4 and 5 workers, pause/restart/reconnect one workflow, check ordinary unrelated chat is untouched, verify bounded A0 summaries and cursor, record remote closeout without merge unless explicitly authorized, and clean up only the named test chats. Record observable IDs, redacted screen evidence and server events. Repeat with interruption after Send and after cleanup, plus provider-limit observation if naturally encountered; do not induce CAPTCHA or bypass access controls. No live result is asserted here.
 
 ## Phase E — evidence and status
 
@@ -176,3 +176,11 @@ The Desktop fixture covers repository scope, full commit IDs, passing observatio
 ### Desktop archive follow-up
 
 The Windows Desktop build and composer fixture passed. The fixture checks the exact registered title and latest durable turn, matching operation/conversation/epoch in the one-use server receipt, and rejecting a replay. Live ChatGPT archive, expired-lease recovery and unrelated-chat assertions remain pending.
+
+### R01 smoke baseline
+
+On November 28, 2026, Windows Desktop built with zero warnings and errors and a clean `pnpm verify` passed on `7c2c151`. A fresh loopback dashboard process on a disposable port used a temporary SQLite store. It accepted independent enrollment and HTTP requests from one Desktop-role client and two extension-role clients driven by the smoke harness.
+
+- Two `RETAIN` workflows on different repository identifiers reached `PREPARING_TASK_LIST`. The Desktop role received both dispatchable planning commands.
+- Each extension role received HTTP 403 when reading the workflow belonging to the other. A concurrent upload using an already active repository returned HTTP 429. The live test therefore needs two distinct disposable repositories.
+- Live execution stopped before opening a planning conversation. The fixed extension port (8765) is occupied by the existing local server and the running Desktop is the packaged build. Neither was changed. Dedicated extension profiles with provider access and disposable live repository targets were not available for this run. The two TODOs and seed repositories were prepared locally. Task ordering, workers, A0 review, and the blocker path remain unverified in live clients.
