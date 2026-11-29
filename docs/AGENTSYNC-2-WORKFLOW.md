@@ -4,10 +4,22 @@ This document describes the intended behavior. It is a specification, not a clai
 
 ## Component responsibilities
 
-- **Chrome extension:** Select multiple task files, preserve file and task order, assign chat names, and send the batch and its chat names to the server. Execute prompts only for chats assigned to that Chrome profile.
-- **AgentSync Server:** Own the task queue, chat registry, prompt stages, and response history. Pair multiple Chrome profiles independently, with separate credentials, heartbeats, command queues, and reply routing.
-- **AgentSync Desktop:** Create chats assigned to the ChatGPT Windows app, find and track them by the names received from the server, send prompts, and report replies. Show batches, agents, connections, blockers, and cleanup outcomes.
-- **ChatGPT plugin / MCP:** Give A0 tools to read the current task and compact summary, submit structured plans and blockers, and report task and repository outcomes.
+These are the selected target boundaries, confirmed on 2026-11-28. The server is authoritative for shared workflow state; the existing extension database and local journals may support client operation and recovery, but they cannot independently advance or override server workflow state.
+
+- **AgentSync Server / MCP server:** Own durable workflow state, ordered task cursors, client and conversation ownership, command queues, prompt/response records, protocol validation, event history, retries, recovery coordination, repository closeout, and cleanup state. Authenticate multiple extension and Desktop clients independently. Route each operation only to its registered owner.
+- **Chrome extension:** Upload TODO files and associated repository/policy context, show workflow progress, and control assigned ChatGPT browser conversations, principally A1–A5 workers. Confirm submissions, capture full responses, and report evidence to the server. It must not operate on conversations assigned to Desktop or another extension.
+- **AgentSync Desktop:** Own planning conversations and A0 supervisor control. Prepare ordered task lists from raw TODO input, manage multiple independent A0 workflows within configured capacity, monitor assigned conversations, surface user questions and recovery state, and report observations to the server. It may control workers only when explicitly configured.
+- **ChatGPT plugin / MCP tools:** Provide a validated communication interface for planning agents and A0 supervisors to read their authorized workflow/task context and submit plans, blockers, decisions, results, and closeout reports. The plugin does not maintain a second workflow state machine.
+- **Existing extension workflow code:** Reuse compatible task parsing, plan validation, dependency scheduling, conversation monitoring, and history behavior. Adapt it to the server-owned contract; do not introduce a competing source of truth.
+- **Release directories:** Treat source as the implementation target. Update packaged release copies only as part of an explicitly verified packaging/release step.
+
+## Confirmed workflow defaults
+
+- Each TODO file creates an independent workflow with one persistent A0 supervisor, one dedicated planning conversation, and up to five persistent workers initialized only when assigned.
+- Tasks run sequentially within one workflow. Independent workflows may run concurrently within configured limits; independent workers may run in parallel when dependencies and repository isolation permit.
+- The Chrome extension controls worker conversations by default; Desktop controls planning and A0 conversations.
+- Repository closeout is A0-controlled. Merge requires explicit authorization and repository rules to permit it.
+- Production conversation cleanup follows verified repository closeout and durable report storage. Deletion must target only registered conversations; archiving is reported separately.
 
 ## Desktop chat creation and naming
 

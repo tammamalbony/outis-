@@ -11,7 +11,7 @@
 - [x] 0.3 Compare the actual implementation with the pasted specification; mark each requirement **implemented / partial / missing / conflicting / unverified** with file and evidence.
 - [x] 0.4 Review existing uncommitted work and protect it from accidental overwrite.
 - [x] 0.5 Produce a dependency-ordered gap report and update this checklist to match what the audit finds.
-- [ ] 0.6 Resolve scope and policy choices listed under **Decisions to confirm** before the affected implementation begins.
+- [x] 0.6 Resolve scope and policy choices listed under **Decisions to confirm** before the affected implementation begins.
 
 **Gate:** Reviewed gap report, repository state, and revised checklist. No implementation assumptions are treated as facts before this gate.
 
@@ -21,10 +21,10 @@
 - **Inventory:** WXT/TypeScript Chrome extension, WPF Desktop app, Python SQLite local MCP server/plugin, project docs, test suites, and packaged release directories. The source tree also contains an existing Dexie-backed extension workflow/agent system.
 - **Evidence-based comparison:** [Phase 0 gap report](AGENTSYNC-2-PHASE-0-GAP-REPORT.md).
 - **Working-copy protection:** A separate prior audit checkout has unrelated uncommitted changes; it was not used. No repository code or tests were changed/run during this audit.
-- **Next:** Review the decisions under “Decisions to confirm.” Architecture/state contracts are the first implementation dependency.
+- **Decisions:** User confirmed the proposed defaults on 2026-11-28. The selected component boundaries and target policies are recorded in [the workflow specification](AGENTSYNC-2-WORKFLOW.md).
 ## Phase 1 — Architecture, contracts, and migration plan
 
-- [ ] 1.1 Define component boundaries: MCP server owns workflow state; Desktop owns planning/A0 UI control; extension owns assigned browser conversations; MCP plugin is the communication interface.
+- [x] 1.1 Define component boundaries: MCP server owns workflow state; Desktop owns planning/A0 UI control; extension owns assigned browser conversations; MCP plugin is the communication interface.
 - [ ] 1.2 Define workflow/entity identifiers, ownership rules, state machines, event types, and state transitions.
 - [ ] 1.3 Define versioned JSON schemas for plans, worker results, blockers, user decisions, task completion, closeout, cleanup, and recovery.
 - [ ] 1.4 Map existing MCP tools/protocols to required capabilities; specify compatibility adapters instead of duplicating tools.
@@ -184,19 +184,19 @@
 
 ## Decisions to confirm
 
-These are defaults in the pasted prompt, not established repository behavior. We can keep or revise them during review:
+The user confirmed these target decisions on 2026-11-28. They define intended behavior and do not claim it is already implemented:
 
-- [ ] One persistent A0 supervisor per TODO workflow.
-- [ ] A separate planning conversation prepares the ordered task list.
-- [ ] A1–A5 workers are persistent per workflow and initialized only when needed.
-- [ ] Chrome extension controls workers by default; Desktop worker control is optional.
-- [ ] MCP server is the authoritative workflow-state store; clients keep only recovery journals/temporary state.
-- [ ] Tasks are sequential within one workflow; separate workflows may run concurrently.
-- [ ] Independent workers run in parallel when dependencies, permissions, and isolation allow.
-- [ ] Conversation URL is preferred; verified Desktop reference is fallback.
-- [ ] A0 controls integration; merge happens only when explicitly authorized and repository rules permit.
-- [ ] Cleanup occurs after verified repository closeout; archive is not equivalent to deletion.
+- [x] One persistent A0 supervisor per TODO workflow.
+- [x] A separate planning conversation prepares the ordered task list.
+- [x] A1–A5 workers are persistent per workflow and initialized only when needed.
+- [x] Chrome extension controls workers by default; Desktop worker control is optional.
+- [x] MCP server is the authoritative workflow-state store; clients keep only recovery journals/temporary state.
+- [x] Tasks are sequential within one workflow; separate workflows may run concurrently.
+- [x] Independent workers run in parallel when dependencies, permissions, and isolation allow.
+- [x] Conversation URL is preferred; verified Desktop reference is fallback.
+- [x] A0 controls integration; merge happens only when explicitly authorized and repository rules permit.
+- [x] Cleanup occurs after verified repository closeout; archive is not equivalent to deletion.
 
-## First working session
+## Next checklist item
 
-When you’re ready, start with **Phase 0.1–0.3**: confirm the repository copy, inspect current changes, and produce the evidence-based gap report. We will update this list before any implementation starts.
+Phase 0 is complete. Continue one checklist item at a time, beginning with **Phase 1.2**: define workflow/entity identifiers, ownership rules, state machines, events, and transitions.

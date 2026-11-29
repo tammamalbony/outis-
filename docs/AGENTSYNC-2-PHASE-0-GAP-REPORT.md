@@ -52,14 +52,14 @@ Line numbers refer to the audited `main` baseline above; update them if files mo
 5. **Connect Desktop A0 and extension workers:** implement production A–E lifecycle, correlation, response storage, dependency scheduling, and recovery around existing verified UI primitives.
 6. **Add closeout, cleanup, dashboard, and end-to-end failure verification.**
 
-## Decisions to confirm before implementation
+## Decisions confirmed before implementation
 
-The pasted prompt proposes defaults; code inspection does not settle these product choices:
+The user confirmed the defaults from the pasted prompt on 2026-11-28. The selected boundaries and policy defaults are recorded in `AGENTSYNC-2-WORKFLOW.md`. No implementation code has been changed. Phase 1 continues with the identifiers, state model, schemas, and migration contract.
 
-- **Workflow ownership:** Should the extension's existing Dexie team model remain the planning/execution engine with server synchronization, or should the server become the active orchestrator and the extension become a client? **Recommendation:** server owns durable cross-client workflow state; reuse existing extension/desktop logic behind that contract.
-- **Planning:** Should the extension's current parser/preparation flow be retained, or should each uploaded TODO be converted by a separate Desktop planning conversation before execution? **Recommendation:** use the existing `src/project-preparation.ts` task-file preparation flow where possible, but persist and validate its structured result server-side.
-- **Repository scope:** Should updates target source only first, with release copies updated only during packaging? **Recommendation:** source-first; update release artifacts only for a verified package/release step.
-- **Merge:** Keep merge gated by explicit authorization and branch rules? **Recommendation:** yes; never merge merely because an agent reports completion.
-- **Cleanup:** Delete production chats only after accepted repository closeout and durable report/response storage? **Recommendation:** yes; report archive distinctly and never touch unrelated conversations.
+## Decision record
 
-No answer to these choices is required to review the report. Phase 1 should record the chosen behavior before affected code changes begin.
+- The MCP server owns durable shared workflow state; existing extension/desktop logic is reused behind that contract.
+- A separate planning conversation prepares each workflow's task list; existing task-file preparation code may be reused.
+- Implementation targets source first. Release directories are updated during packaging/release work.
+- Repository merge requires explicit authorization and applicable repository rules.
+- Production chat cleanup follows verified closeout and stored reports; only registered conversations are eligible.
