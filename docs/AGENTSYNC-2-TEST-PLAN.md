@@ -79,3 +79,26 @@ With dedicated profiles, disposable TODO/repo and explicit cleanup policy, pair 
 ## Phase E — evidence and status
 
 At branch creation, main SHA above verified through GitHub connector. Direct git ls-remote failed DNS in execution environment. Remote branch writes through GitHub API are used in lieu of local worktree/push. No component suite, live check, migration or integration pass established. See final Agent 4 handoff for exact commits and any independently executed fixture/schema checks. Checklist 12.1–12.9 remains open; partial artifacts do not satisfy gates. Shared documentation update suggestions: clarify canonical raw vs prepared intake and replace first-task-only/single-pair statements after A1; reconcile old workflow diagram with planning step, production lifecycle vs temporary test, NOT_REQUIRED and cleanup policy after A2/A3. Codex owns 13.1–13.7; no merge/release authorized.
+
+### Subsequent interface review and targeted additions
+
+Agent 1 published docs/AGENTSYNC-2-MCP-API-MAPPING.md after initial inventory. Read the mapping and orchestrator.py; Agent 2's v2-worker-port.ts and v2-worker-executor.ts; Agent 3's AGENTSYNC-2-API-NEEDS.md. The mapping is explicitly proposed and implementation availability is incremental. Direct calls against orchestrator.dispatch(path, operation, body, token) use actual production dispatcher, not HTTP; issue_enrollment and revoke_client are local operator-only helpers. Current mapped foundation allows register/heartbeat/upload/workflows/status/commands/ack/reserve/record/message/control with constrained supported operations. Tests intentionally do not claim full production coverage of lease transfer, active-task cursor progression, MCP authenticated binding, round/finish/closeout/cleanup, or summary.
+
+| New test artifact | Cases authored | Run prerequisite |
+|---|---|---|
+| tests/agentsync2/test_protocol_schema.py | 9 unittest methods; all 21 registered packet shapes, conditional and bounded payloads, semantically unsafe but schema-valid cases, multi-client/replay shapes | shared schema and jsonschema with date-time format checking |
+| tests/agentsync2/legacy_fixture.py | synthetic two-batch DB, chat references, readiness, legacy pairing/registration, inbox/outbox, event and message evidence | disposable nonexisting path; migration assertion in server tests |
+| tests/agentsync2/test_server_foundation.py | 9 unittest methods; credential independence/revocation, cross-extension and Desktop authorization, upload replay/conflict, queue ACK/reopen, scoped pause and version rejection, invalid-list transactional rollback/order, invalid actor/shape, evidence fingerprint, additive repeatable migration | Agent 1 foundation ready with compatible dispatcher and checked-in schema; direct integration only |
+| tests/agentsync2/worker-recovery.test.mjs | 8 node tests; uncertain send and provisional Stop, incomplete/unstable capture, wrong URL, existing draft, interrupted store and ACK, provider blocked, stale fence, pause/monitor | Agent 2 executor ready; browser and server ports simulated; in-memory journal survives executor recreation only |
+
+Commands on pinned disposable checkouts, not on production profiles:
+```sh
+python -m unittest discover -s tests/agentsync2 -p 'test_protocol_schema.py' -v
+python -m unittest discover -s tests/agentsync2 -p 'test_server_foundation.py' -v
+node --experimental-strip-types --test tests/agentsync2/worker-recovery.test.mjs
+```
+Run server and worker tests only after their respective handoff. No integration-ready branch or test runner execution was established in Agent 4's connector-only session. Direct Git clone/fetch is blocked by DNS. Explicitly run these new suites; baseline package.json does not include them. Missing dependencies/production imports must fail visibly rather than be treated as skipped success.
+
+Additional test seam requests: Agent 1 must confirm structured error code stability, lease expiry controls, bounded summary/evidence read and full state machine gates; Agent 2 must confirm executor observation fixture semantics, durable storage rather than in-memory journal, stage-A binding/creation interruption and exact command fence before any side effect; Agent 3 must provide injectable production planning/A0 browser/UIA and journal seams. The current worker test fake simulates calls/observations, not actual persistence of raw evidence on the server. Cross-process crash, real transport failures, late response/cursor, repository closeout, Desktop, cleanup, and full end-to-end remain PENDING. Do not promote these cases to PASS from this branch alone.
+
+Known contract integration concern: Agent 1 mapping reserves IDs and requires scoped actor identity and server-owned transitions; Agent 2's worker port and Agent 3's Desktop API needs require command-level grants including owner epoch and observed conversation reference. These must be reconciled on the component branches before end-to-end runs. No shared contract files modified.
