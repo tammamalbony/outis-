@@ -229,7 +229,7 @@ public partial class MainWindow
                 throw new IOException("Command list contract unavailable.");
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
             workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
-                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId" or "acknowledged" or "dispatchAllowed")
+                command.EnumerateObject().Where(field => field.Name is "commandId" or "workflowId" or "kind" or "type" or "state" or "agentId" or "conversationId" or "acknowledged" or "dispatchAllowed" or "reclaimable")
                     .ToDictionary(field => field.Name, field => field.Value)).ToArray(),
                 new JsonSerializerOptions { WriteIndented = true });
         });
@@ -283,7 +283,8 @@ public partial class MainWindow
                 throw new IOException("Command list contract unavailable.");
             var command = commands.EnumerateArray().FirstOrDefault(item =>
                 item.TryGetProperty("workflowId", out var workflow) && workflow.ValueKind == JsonValueKind.String && workflow.GetString() == selected &&
-                item.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True);
+                (item.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True ||
+                 item.TryGetProperty("reclaimable", out var reclaimable) && reclaimable.ValueKind == JsonValueKind.True));
             if (command.ValueKind != JsonValueKind.Object)
             {
                 Feedback.Text = "No dispatchable Desktop planning, A0, or archive command is available.";
@@ -300,7 +301,25 @@ public partial class MainWindow
                 if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
                 await Task.CompletedTask;
             }, workflowShutdown.Token);
-            try { await runner.RunCommandAsync(command); }
+            try
+            {
+                if (command.TryGetProperty("reclaimable", out var reclaimable) && reclaimable.ValueKind == JsonValueKind.True)
+                {
+                    var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+                    var status = await client.StatusAsync(selected, workflowShutdown.Token);
+                    await client.CallAsync("claim_initialization", new
+                    {
+                        workflowId = selected, commandId, expectedVersion = status.GetProperty("version").GetInt64(),
+                        idempotencyKey = Guid.NewGuid().ToString()
+                    }, workflowShutdown.Token);
+                    var refreshed = await client.CommandsAsync(workflowShutdown.Token);
+                    command = refreshed.GetProperty("commands").EnumerateArray().FirstOrDefault(item =>
+                        WorkflowV2Client.RequiredString(item, "commandId") == commandId);
+                    if (command.ValueKind != JsonValueKind.Object)
+                        throw new IOException("The reclaimed command is no longer queued.");
+                }
+                await runner.RunCommandAsync(command);
+            }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
                 Feedback.Text = $"Workflow paused safely: {error.Message}";

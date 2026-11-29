@@ -144,6 +144,40 @@ class FoundationTests(unittest.TestCase):
         self.mutate(one, "control", action="RESUME")
         self.assertEqual(self.status(two)["state"], "PREPARING_TASK_LIST")
 
+    def test_reclaim_expired_initialization_is_owner_scoped_and_requires_no_prompt(self):
+        wid = self.upload()["workflowId"]
+        first = self.call(self.desktop, "commands", {})["commands"][0]
+        command_id = first["commandId"]
+        correlation = {key: first["payload"][key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", commandId=command_id)
+
+        def expire():
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute("UPDATE v2_conversations SET expires=0 WHERE workflow_id=?", (wid,))
+                db.commit()
+
+        expire()
+        pending = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertFalse(pending["dispatchAllowed"])
+        self.assertTrue(pending["reclaimable"])
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", self.extension, commandId=command_id)
+        claimed = self.mutate(wid, "claim_initialization", commandId=command_id)
+        self.assertEqual(claimed["ownershipEpoch"], 2)
+        next_command = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertEqual(next_command["commandId"], command_id)
+        self.assertTrue(next_command["dispatchAllowed"])
+        self.assertFalse(next_command["reclaimable"])
+        self.assertEqual(next_command["payload"]["ownershipEpoch"], 2)
+        with self.assertRaises(v2.Rejected):
+            self.prepare(wid, correlation, "A_INITIALIZE")
+        self.prepare(wid, {**correlation, "ownershipEpoch": 2}, "A_INITIALIZE")
+        expire()
+        self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["reclaimable"])
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "claim_initialization", commandId=command_id)
+
     def test_fencing_and_uncertain_prompt_recovery(self):
         wid = self.upload()["workflowId"]
         corr = self.planning(wid)

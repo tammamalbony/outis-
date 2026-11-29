@@ -1356,6 +1356,42 @@ def begin_cleanup(db, client, w, body):
             "conversationId": c["id"], "ownershipEpoch": c["epoch"], "version": w["version"]}
 
 
+INITIALIZATION_STATES = {"PREPARE_TASK_LIST": "PREPARING_TASK_LIST", "INITIALIZE_A0": "INITIALIZING_A0"}
+
+
+def unused_initialization(db, command, payload, state, client_id):
+    if command["acked"] or INITIALIZATION_STATES.get(command["kind"]) != state:
+        return None
+    return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c
+        JOIN v2_agents a ON a.id=c.agent_id
+        WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
+            AND c.expires<? AND c.provider_ref IS NULL AND c.state='CREATION_PENDING'
+            AND a.state='INITIALIZING'
+            AND NOT EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id)""",
+        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
+         payload.get("ownershipEpoch"), time.time())).fetchone()
+
+
+def claim_initialization(db, client, body):
+    fields(body, ("workflowId", "commandId", "expectedVersion", "idempotencyKey"))
+    w = member(db, client, body["workflowId"], desktop=True)
+    expected(w, body)
+    command = db.execute("SELECT * FROM v2_commands WHERE id=? AND workflow_id=? AND client_id=?",
+                         (body["commandId"], w["id"], client["id"])).fetchone()
+    need(command, "commandId", "Command access denied", "FORBIDDEN", 403)
+    payload = json.loads(command["body"])
+    conversation = unused_initialization(db, command, payload, w["state"], client["id"])
+    need(conversation, "commandId", "Expired unused initialization required", "CONFLICT", 409)
+    epoch = conversation["epoch"] + 1
+    expires = time.time() + limit("LEASE_SECONDS", 120)
+    payload["ownershipEpoch"] = epoch
+    db.execute("UPDATE v2_conversations SET epoch=?,expires=? WHERE id=?", (epoch, expires, conversation["id"]))
+    db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(payload), command["id"]))
+    w = bump(db, w, client, "UNUSED_INITIALIZATION_RECLAIMED",
+             {"commandId": command["id"], "conversationId": conversation["id"], "ownershipEpoch": epoch})
+    return {"version": w["version"], "ownershipEpoch": epoch}
+
+
 def run(db, client, operation, body):
     if operation == "upload":
         return upload(db, client, body)
@@ -1438,12 +1474,17 @@ def run(db, client, operation, body):
             # A command's original epoch remains in its durable payload. A changed
             # epoch is a recovery signal, not authorization to repeat the command.
             lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
+            reclaimable = (not history and eligible and not lease_valid and
+                           unused_initialization(db, c, payload, state, client["id"]) is not None)
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not history and eligible and not c["acked"] and lease_valid,
-                             "currentOwnershipEpoch": conv["epoch"] if conv else None})
+                             "currentOwnershipEpoch": conv["epoch"] if conv else None,
+                             "reclaimable": reclaimable})
             if len(commands) == count:
                 break
         return {"commands": list(reversed(commands))}
+    if operation == "claim_initialization":
+        return claim_initialization(db, client, body)
     if operation == "ack":
         fields(body, ("commandId", "idempotencyKey"))
         row = db.execute("SELECT 1 FROM v2_commands WHERE id=? AND client_id=?",
@@ -1584,7 +1625,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent"}
+MUTATIONS = {"upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):
