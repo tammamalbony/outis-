@@ -269,6 +269,13 @@ internal static class Program
             "Two identical idle samples must allow response capture.");
         Require(ProductionConversationRunner.Decide(submitted, stable with { ExactUniqueTitle = false }, stable) == ProductionRunnerDecision.Reconcile,
             "A title mismatch must require reconciliation and never authorize a resend.");
+        const string confirmation = "AGENTSYNC2-INITIALIZED/workflow/agent";
+        ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, confirmation);
+        ProductionConversationRunner.RequireExpectedAcknowledgment(null, "ordinary response");
+        RequireThrows(() => ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, "I cannot rename this chat."),
+            "A rename blocker must not pass the initialization gate, including on recovery.");
+        RequireThrows(() => ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, null),
+            "A missing confirmation must not pass the initialization gate.");
         Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
     }
 

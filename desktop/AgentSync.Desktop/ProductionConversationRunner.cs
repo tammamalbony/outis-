@@ -1205,7 +1205,10 @@ internal sealed class ProductionConversationRunner
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
 
         if (checkpoint.Phase == DesktopPromptPhase.Reported)
+        {
+            RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
             return checkpoint;
+        }
         if (checkpoint.Phase is DesktopPromptPhase.CreationIntended)
             throw new IOException("Chat creation was interrupted. Inspect the active ChatGPT window and reconcile; the runner will not create another chat.");
 
@@ -1277,6 +1280,7 @@ internal sealed class ProductionConversationRunner
             checkpoint = await CaptureStableResponseAsync(checkpoint, owned, createChat);
         if (checkpoint.Phase != DesktopPromptPhase.ResponseCaptured)
             throw new IOException("Prompt is not durably captured; no next stage will run.");
+        RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
         var observation = await ObserveExactAsync(checkpoint, createChat);
         await protocol.RegisterVerifiedConversationAsync(checkpoint, owned, observation,
             CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -1328,10 +1332,8 @@ internal sealed class ProductionConversationRunner
             var decision = Decide(checkpoint, current, previous);
             if (decision == ProductionRunnerDecision.CaptureResponse)
             {
-                var next = Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse);
-                if (checkpoint.Command.ExpectedAcknowledgment is { } ack && !DesktopPromptRecovery.Same(current.LastResponse, ack))
-                    throw new IOException("Acknowledgment did not exactly match the expected identity token; workflow paused.");
-                return next;
+                RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
+                return Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse);
             }
             if (decision == ProductionRunnerDecision.Reconcile)
                 throw new IOException("Current conversation differs from the durable prompt intent. Reconcile; no resend is allowed.");
@@ -1340,6 +1342,12 @@ internal sealed class ProductionConversationRunner
             await Task.Delay(1500, cancellationToken);
         }
         throw new TimeoutException("Response did not become stable within six minutes. Prompt remains submitted; inspect before resuming.");
+    }
+
+    internal static void RequireExpectedAcknowledgment(string? expected, string? response)
+    {
+        if (expected is not null && !DesktopPromptRecovery.Same(response, expected))
+            throw new IOException("Acknowledgment did not exactly match the expected identity token; workflow paused.");
     }
 
     private async Task<ProductionChatObservation> ObserveExactAsync(DesktopPromptCheckpoint checkpoint, bool initial)
@@ -1469,10 +1477,10 @@ internal sealed class ProductionConversationRunner
     {
         var expected = $"AGENTSYNC2-INITIALIZED/{owned.WorkflowId}/{owned.AgentId}";
         return ($"Exact conversation title: {title}\n" +
-            $"Set this conversation's title to exactly \"{title}\" using the chat's rename capability if available. " +
-            "If the app generates the title automatically, use the exact requested title verbatim. " +
+            $"First rename this conversation to exactly \"{title}\" using the chat's rename capability. " +
+            "Confirm the rename only after it has actually succeeded. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. " +
             $"You are the dedicated AgentSync 2 {owned.Slot} conversation for workflow {owned.WorkflowId}, agent {owned.AgentId}, conversation {owned.ConversationId}. " +
-            $"Do not claim external actions or repository access. Reply with exactly this line and nothing else: {expected}", expected);
+            $"Do not claim external actions or repository access. Only after confirming the exact rename, reply with exactly this line and nothing else: {expected}", expected);
     }
 
     private static (string Body, string Expected) PlanningInstructions(PlanningInput input, OwnedDesktopConversation owned, string title)
