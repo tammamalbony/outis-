@@ -191,15 +191,17 @@ public partial class MainWindow
             var heartbeat = IsFresh(ReadText(snapshot, "mcp_last_seen"), 15);
             SetSignal("MCP", heartbeat ? "Heartbeat detected" : "No recent heartbeat", heartbeat ? SignalTone.Positive : SignalTone.Warning);
 
-            var paired = snapshot.TryGetProperty("paired", out var flag) && flag.ValueKind == System.Text.Json.JsonValueKind.True;
-            var extensionHeartbeat = paired && IsFresh(ReadText(snapshot, "extension_heartbeat_at"), 90);
-            var recent = paired && IsFresh(ReadText(snapshot, "extension_last_seen"), 15);
-            SetSignal("Chrome extension", extensionHeartbeat ? "Heartbeat detected" : recent ? "Recent contact · awaiting heartbeat" :
-                paired ? "Paired · no recent heartbeat" : "Not paired",
-                extensionHeartbeat || recent ? SignalTone.Positive : SignalTone.Warning);
-            await RefreshExtensionRegistrations(endpoint);
             try { await serverConnection.DesktopHeartbeat(endpoint); }
             catch (Exception error) when (IsConnectionError(error)) { /* Reachability is independent of heartbeat support. */ }
+            if (!await RefreshExtensionRegistrations(endpoint) && !statusClosed && endpointText == serverEndpoint)
+            {
+                var paired = snapshot.TryGetProperty("paired", out var flag) && flag.ValueKind == System.Text.Json.JsonValueKind.True;
+                var extensionHeartbeat = paired && IsFresh(ReadText(snapshot, "extension_heartbeat_at"), 90);
+                var recent = paired && IsFresh(ReadText(snapshot, "extension_last_seen"), 15);
+                SetSignal("Chrome extension", extensionHeartbeat ? "Heartbeat detected" : recent ? "Recent contact · awaiting heartbeat" :
+                    paired ? "Paired · no recent heartbeat" : "Not paired",
+                    extensionHeartbeat || recent ? SignalTone.Positive : SignalTone.Warning);
+            }
         }
         catch (Exception error) when (IsConnectionError(error))
         {

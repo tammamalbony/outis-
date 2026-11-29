@@ -315,20 +315,26 @@ public partial class MainWindow
         Feedback.Text = "Pairing status updated.";
     }
 
-    private async Task RefreshExtensionRegistrations(Uri endpoint)
+    private async Task<bool> RefreshExtensionRegistrations(Uri endpoint)
     {
-        if (current != "Server" || extensionConnections is not { } view) return;
+        var view = current == "Server" ? extensionConnections : null;
         try
         {
             var result = await serverConnection.ExtensionRegistrations(endpoint);
-            if (current != "Server" || extensionConnections != view || endpoint != ServerEndpoint()) return;
+            if (statusClosed || endpoint != ServerEndpoint()) return true;
 
-            var rows = result.GetProperty("extensions").EnumerateArray()
-                .Where(row => row.GetProperty("active").GetBoolean())
-                .Select(row =>
+            var paired = result.GetProperty("extensions").EnumerateArray()
+                .Where(row => row.GetProperty("active").GetBoolean()).ToArray();
+            var connectedCount = paired.Count(IsExtensionConnected);
+            SetSignal("Chrome extension", paired.Length == 0 ? "Not paired" :
+                $"{connectedCount} of {paired.Length} connected",
+                connectedCount > 0 ? SignalTone.Positive : SignalTone.Warning);
+
+            if (view is null || current != "Server" || extensionConnections != view) return true;
+            var rows = paired.Select(row =>
                 {
                     var lastSeen = ReadText(row, "last_seen");
-                    var connected = IsFresh(ReadText(row, "heartbeat_at"), 90) || IsFresh(lastSeen, 15);
+                    var connected = IsExtensionConnected(row);
                     return new[]
                     {
                         ReadText(row, "installation_id") ?? "Legacy installation",
@@ -340,13 +346,18 @@ public partial class MainWindow
                 }).ToArray();
             view.Content = rows.Length == 0 ? Text("No extensions paired.", 13, Muted) :
                 Table(["Installation", "Extension ID", "Version", "Status", "Last contact"], rows);
+            return true;
         }
         catch (Exception error) when (IsConnectionError(error) || error is JsonException or KeyNotFoundException or InvalidOperationException)
         {
-            if (extensionConnections == view)
+            if (view is not null && current == "Server" && extensionConnections == view)
                 view.Content = Text("Extension connections unavailable.", 13, Muted);
+            return false;
         }
     }
+
+    private static bool IsExtensionConnected(JsonElement row) =>
+        IsFresh(ReadText(row, "heartbeat_at"), 90) || IsFresh(ReadText(row, "last_seen"), 15);
 
     private void RenderServer()
     {
