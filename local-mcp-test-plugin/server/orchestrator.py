@@ -489,7 +489,8 @@ def apply_message(db, client, body):
                 need(not db.execute("SELECT 1 FROM v2_repository_ready WHERE workflow_id=?", (w["id"],)).fetchone(),
                      "workflowId", "Preflight report already recorded", "CONFLICT", 409)
                 db.execute("INSERT INTO v2_repository_ready VALUES(?,?,?)", (w["id"], mid, encoded(p)))
-                w = bump(db, w, client, "REPOSITORY_PREFLIGHT_REPORTED", {"messageId": mid})
+                w = update(db, w, client["id"], "WAITING_FOR_APPROVAL", "REPOSITORY_PREFLIGHT_REPORTED",
+                           {"messageId": mid}, "REPOSITORY_PREFLIGHT")
                 result = {"verificationPending": True}
     elif kind == "RECOVERY_REPORT":
         c, a = owned_conversation(db, client, w, corr)
@@ -576,6 +577,44 @@ def apply_message(db, client, body):
     return {"messageId": mid, "version": w["version"], "state": w["state"], **result}
 
 
+def active_task_row(db, w):
+    return db.execute("SELECT * FROM v2_tasks WHERE workflow_id=? AND position=? AND state IN ('ACTIVE','REVIEW')",
+                      (w["id"], w["cursor"])).fetchone()
+
+
+def activate_cursor(db, w, actor):
+    task = db.execute("SELECT * FROM v2_tasks WHERE workflow_id=? AND position=? AND state='PENDING'",
+                      (w["id"], w["cursor"])).fetchone()
+    need(task, "cursor", "No pending task at cursor", "CONFLICT", 409)
+    body = json.loads(task["body"])
+    for key in body["dependencies"]:
+        predecessor = db.execute("SELECT state FROM v2_tasks WHERE workflow_id=? AND source_key=?",
+                                 (w["id"], key)).fetchone()
+        need(predecessor and predecessor["state"] == "COMPLETED", "cursor", "Dependency not complete", "CONFLICT", 409)
+    db.execute("UPDATE v2_tasks SET state='ACTIVE' WHERE id=?", (task["id"],))
+    return update(db, w, actor, "EXECUTING_TASKS", "TASK_ACTIVATED",
+                  {"taskId": task["id"], "cursor": w["cursor"]})
+
+
+def verify_preflight(path, workflow_id, message_id, expected_version):
+    """Trusted local operator verifies actual repository evidence before invoking this.
+    Not an agent-facing HTTP/MCP operation. This does not run external repository checks.
+    """
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
+        need(w, "workflowId", "Unknown workflow")
+        expected(w, {"expectedVersion": expected_version})
+        report = db.execute("SELECT * FROM v2_repository_ready WHERE workflow_id=? AND message_id=?",
+                            (workflow_id, message_id)).fetchone()
+        need(w["state"] == "WAITING_FOR_APPROVAL" and w["resume_state"] == "REPOSITORY_PREFLIGHT"
+             and report, "messageId", "Matching pending preflight required", "CONFLICT", 409)
+        need(not db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+                            (workflow_id,)).fetchone(), "workflowId", "Unresolved prompt", "CONFLICT", 409)
+        w = update(db, w, "LOCAL_OPERATOR", "REPOSITORY_PREFLIGHT", "REPOSITORY_PREFLIGHT_VERIFIED",
+                   {"messageId": message_id})
+        return snapshot(activate_cursor(db, w, "LOCAL_OPERATOR"))
+
+
 def snapshot(w):
     return {"workflowId": w["id"], "state": w["state"], "version": w["version"],
             "cursor": w["cursor"], "repository": w["repository"], "baseBranch": w["base_branch"]}
@@ -628,7 +667,9 @@ def run(db, client, operation, body):
                     "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
                     "leaseExpired": a["expires"] < time.time()} for a in agents],
                     "taskCount": db.execute("SELECT count(*) FROM v2_tasks WHERE workflow_id=?", (w["id"],)).fetchone()[0]}
-        # No task can be released until readiness and acceptance gates are implemented.
+        task = active_task_row(db, w)
+        task_view = {"taskId": task["id"], "position": task["position"], "state": task["state"],
+                     **json.loads(task["body"])} if task else None
         if operation == "summary":
             # References only, no unbounded raw prompt or response bodies.
             records = db.execute("""SELECT p.id AS prompt_id,p.stage,p.state,p.response_ref,a.slot
@@ -637,9 +678,13 @@ def run(db, client, operation, body):
                 ORDER BY p.rowid DESC LIMIT 20""", (w["id"],))
             refs = [{"promptId": p["prompt_id"], "stage": p["stage"], "state": p["state"],
                      "responseRef": p["response_ref"], "slot": p["slot"]} for p in records]
-            return {**snapshot(w), "task": None, "reason": "EXECUTION_NOT_IMPLEMENTED",
-                    "preparationRecords": refs}
-        return {**snapshot(w), "task": None, "reason": "EXECUTION_NOT_IMPLEMENTED"}
+            # Full task descriptions can be large. Summary intentionally returns only IDs/title.
+            short_task = {"taskId": task["id"], "title": json.loads(task["body"])["title"],
+                          "state": task["state"]} if task else None
+            return {**snapshot(w), "task": short_task, "preparationRecords": refs}
+        if w["state"] != "EXECUTING_TASKS":
+            return {**snapshot(w), "task": None, "reason": "WORKFLOW_NOT_EXECUTING"}
+        return {**snapshot(w), "task": task_view}
     if operation == "reserve":
         fields(body, ("workflowId", "kind", "idempotencyKey", "expectedVersion"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -714,8 +759,14 @@ if __name__ == "__main__":
     enroll.add_argument("kind", choices=["DESKTOP", "EXTENSION"])
     revoke = sub.add_parser("revoke")
     revoke.add_argument("client_id")
+    verify = sub.add_parser("verify-preflight")
+    verify.add_argument("workflow_id")
+    verify.add_argument("message_id")
+    verify.add_argument("expected_version", type=int)
     args = parser.parse_args()
     if args.action == "enroll":
         print(issue_enrollment(args.db, args.kind))
-    else:
+    elif args.action == "revoke":
         revoke_client(args.db, args.client_id)
+    else:
+        print(encoded(verify_preflight(args.db, args.workflow_id, args.message_id, args.expected_version)))
