@@ -1217,14 +1217,20 @@ def compact_task_summary(db, w, task):
     result["workerFinishes"] = []
     for slot, x in sorted(latest_workers(db, task["id"]).items()):
         finish = json.loads(x["finish_body"]) if x["finish_body"] else None
+        prompts = db.execute("""SELECT p.id,p.response_ref,p.stage FROM v2_prompts p JOIN v2_prompt_links l ON l.prompt_id=p.id
+                                WHERE l.execution_id=? AND p.response_ref IS NOT NULL ORDER BY p.rowid DESC LIMIT 5""",
+                             (x["id"],))
         result["workerFinishes"].append({
             "agentSlot": slot,
+            "agentId": x["agent_id"],
             "executionId": x["id"],
             "roundId": x["round_id"],
             "outcome": result_outcome(x) or "PENDING",
             "resultMessageId": x["result_message_id"],
             "finishMessageId": x["finish_message_id"],
             "scopeComplete": finish.get("scopeComplete") if finish else None,
+            "sourceResponses": [{"promptId": p["id"], "responseRef": p["response_ref"], "stage": p["stage"]}
+                                for p in prompts],
         })
     r = latest_round(db, task["id"])
     if not r:
