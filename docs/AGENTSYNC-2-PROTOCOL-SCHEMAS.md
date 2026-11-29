@@ -4,7 +4,7 @@
 
 ## Canonical envelope
 
-Every server-mediated message uses `schemaVersion: "2.0"` and carries a server-recognized `messageId`, `workflowId`, `type`, `actor`, `sentAt`, and typed `payload`. `idempotencyKey` protects retryable requests. `correlation` carries applicable task, agent, round, execution, prompt, conversation, and ownership-epoch IDs. Internal IDs are allocated by AgentSync; agents cannot advance state by inventing IDs.
+Every server-mediated message uses `schemaVersion: "2.0"` and carries a server-recognized `messageId`, `workflowId`, `type`, `actor`, `sentAt`, and typed `payload`. `idempotencyKey` protects retryable requests. `correlation` carries applicable task, agent, round, execution, prompt, conversation, ownership-epoch, and (for a one-use execution-decision continuation) blocker-message IDs. Internal IDs are allocated by AgentSync; agents cannot advance state by inventing IDs.
 
 The machine-readable schema is [agentsync-v2-message.schema.json](../schemas/agentsync-v2-message.schema.json). It validates envelope shape and bounded payload structure. Authorization, current state, owner epoch, task dependencies, task-list order, recommended blocker option membership, exact five unique worker slots, and acceptance evidence are semantic checks the server must enforce after schema validation.
 
@@ -18,7 +18,7 @@ The machine-readable schema is [agentsync-v2-message.schema.json](../schemas/age
 | `INSTRUCTIONS_ACK` | Agent/client → server; confirm installed instruction version and readiness. | `agentId`, `conversationId`, `instructionVersion`, `ready` |
 | `REPOSITORY_READY` | A0/Desktop → server; report preflight evidence. | `repository`, `baseBranch`, `baseCommit`, `checks[]` |
 | `EXECUTION_PLAN` | A0 → server; plan one task round and name every A1–A5 slot. | `taskId`, `roundId`, `strategy`, `assignments[5]` |
-| `BLOCKER` | Planning/A0/worker → server; request scoped user/external intervention. | `question`, `why`, `options[]`, `recommendedOptionId`, `blockedScope`, `partialWork` |
+| `BLOCKER` | Planning/A0/worker → server; request scoped user/external intervention after a captured planning/work response. | `question`, `why`, `options[]`, `recommendedOptionId`, `blockedScope`, `partialWork`; execution reports require exact execution correlation |
 | `USER_DECISION` | User/client → server; resolve one recorded blocker. | `blockerMessageId`, `selectedOptionId`, `decision` |
 | `PROMPT_SUBMISSION` | Owning client → server; record intent and observed submission state. | `promptId`, `agentId`, `conversationId`, `stage`, fingerprint, `submissionState` |
 | `AGENT_RESPONSE` | Owning client → server; reference a complete durable response. | `promptId`, `agentId`, `conversationId`, response reference/fingerprint, `complete`, `capturedAt` |
@@ -29,12 +29,14 @@ The machine-readable schema is [agentsync-v2-message.schema.json](../schemas/age
 | `TASK_COMPLETE` | A0 → server; request evidence-based acceptance. | `taskId`, acceptance results, finish-ack references, evidence references |
 | `TASK_FAILED` | A0 → server; report unresolved failure. | `taskId`, reason, remaining work, blockers, evidence references |
 | `REPOSITORY_CLOSEOUT` | A0/Desktop → server; report observed repository outcome. | repository/branches/commit, PR, merge state, checks, blockers |
-| `CLEANUP_RESULT` | Owning client → server; record exact conversation cleanup outcome. | operation/conversation/agent IDs, result, evidence reference |
+| `CLEANUP_RESULT` | Owning client → server; record exact conversation cleanup outcome. | operation/conversation/agent IDs, result `ARCHIVED/PRESENT/FAILED/UNCERTAIN`, evidence reference; exact owner epoch correlation |
 | `RECOVERY_REPORT` | Owning client/server → server; report reconciliation outcome. | scope, action, outcome, evidence references, retry eligibility |
 | `STATUS_REQUEST` | Authorized client → server; query bounded state. | scope, optional entity ID |
 | `STATUS_RESPONSE` | Server → authorized client; return a versioned state snapshot. | scope, entity ID, state, state version, observation time |
 
 The complete field constraints and enums are in the JSON Schema. Raw prompt and response bodies are stored as durable records and referenced by ID/fingerprint; they are not copied into every control packet.
+
+Conversation archive intent is a separate authenticated HTTP operation, not a message type: `cleanup_intent` requires the exact authorized cleanup ID, owner, epoch, and durable evidence before the client attempts ARCHIVE. Ambiguous cleanup is reconciled only by the local operator CLI; it never triggers automatic UI retry.
 
 ## Validation and rejection
 
