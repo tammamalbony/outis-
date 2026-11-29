@@ -351,7 +351,7 @@ class FoundationTests(unittest.TestCase):
         self.mutate(one, "control", action="RESUME")
         self.assertEqual(self.status(two)["state"], "PREPARING_TASK_LIST")
 
-    def test_reclaim_expired_initialization_is_owner_scoped_and_requires_no_prompt(self):
+    def test_reclaim_expired_initialization_preserves_prepared_epoch_and_rejects_send_intent(self):
         wid = self.upload()["workflowId"]
         first = self.call(self.desktop, "commands", {})["commands"][0]
         command_id = first["commandId"]
@@ -379,7 +379,12 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(next_command["payload"]["ownershipEpoch"], 2)
         with self.assertRaises(v2.Rejected):
             self.prepare(wid, correlation, "A_INITIALIZE")
-        self.prepare(wid, {**correlation, "ownershipEpoch": 2}, "A_INITIALIZE")
+        prompt, payload = self.prepare(wid, {**correlation, "ownershipEpoch": 2}, "A_INITIALIZE")
+        expire()
+        self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["reclaimable"])
+        resumed = self.mutate(wid, "claim_initialization", commandId=command_id)
+        self.assertEqual(resumed["ownershipEpoch"], 2)
+        self.message(wid, "PROMPT_SUBMISSION", payload, prompt)
         expire()
         self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["reclaimable"])
         with self.assertRaises(v2.Rejected):

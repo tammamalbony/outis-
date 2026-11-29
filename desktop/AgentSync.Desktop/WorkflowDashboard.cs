@@ -316,7 +316,7 @@ public partial class MainWindow
                     Feedback.Text = opened + " Recovery context is on the clipboard.";
                     return;
                 }
-                var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(),
+                var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(requireKnownWorkspace: false),
                     TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, workflowShutdown.Token);
                 if (check is not { Ready: true })
                 {

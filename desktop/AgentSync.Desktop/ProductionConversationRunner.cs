@@ -267,7 +267,7 @@ internal sealed class ProductionConversationRunner
             throw new IOException("The most recent Desktop turn has no captured response.");
         var prompt = await ReadWholeRecordAsync(workflowId, "PROMPT", WorkflowV2Client.RequiredString(last, "promptId"));
         var response = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(last, "responseRef"));
-        var target = await Task.Run(() => ProductionConversation.ObserveArchiveTarget(title, prompt, response), cancellationToken);
+        var target = await Task.Run(() => ProductionConversation.ObserveArchiveTarget(title, prompt, response, owned.Slot != "PLANNING"), cancellationToken);
         if (target is null)
             throw new IOException("The owned chat could not be uniquely verified as idle with an empty composer. Open it safely and retry.");
 
@@ -284,7 +284,7 @@ internal sealed class ProductionConversationRunner
             throw new IOException("No fresh one-use archive authorization. Reconcile the operation with the provider.");
 
         var request = await Task.Run(
-            () => DesktopChatAdapter.RunCurrentChatCommand(target, archive: true, guardedArchive: true), cancellationToken);
+            () => DesktopChatAdapter.RunCurrentChatCommand(target, archive: true, guardedArchive: true, requireKnownWorkspace: owned.Slot != "PLANNING"), cancellationToken);
         var archived = request.StartsWith("Archive requested", StringComparison.Ordinal) &&
             await DesktopChatService.Check(
                 () => (DesktopChatAdapter.CheckArchiveNotice(title), "Waiting for ChatGPT to confirm the archive."),
@@ -1183,13 +1183,14 @@ internal sealed class ProductionConversationRunner
             var result = await Task.Run(DesktopChatAdapter.OpenNewChat, cancellationToken);
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
-            await report("Detecting an empty new composer using the Detailed test checks.");
-            var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(),
+        }
+        if (checkpoint.Phase == DesktopPromptPhase.CreationIntended && createChat)
+        {
+            var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(requireKnownWorkspace: owned.Slot != "PLANNING"),
                 TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (check is not { Ready: true })
-                throw new IOException("Could not verify the new ChatGPT composer. " + check?.Result);
-            await report("Empty new composer verified. Checking the initialization draft.");
+                throw new IOException("Could not verify the new composer. " + check?.Result);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
         }
         else if (checkpoint.Phase == DesktopPromptPhase.Prepared)
@@ -1204,7 +1205,7 @@ internal sealed class ProductionConversationRunner
         {
             ProductionChatObservation target;
             if (createChat)
-                target = await Task.Run(ProductionConversation.ObserveNewDraft, cancellationToken);
+                target = await Task.Run(() => ProductionConversation.ObserveNewDraft(owned.Slot != "PLANNING"), cancellationToken);
             else
             {
                 target = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
@@ -1358,7 +1359,7 @@ internal sealed class ProductionConversationRunner
         var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
         var idle = stop == "Not detected";
-        return new(DesktopChatService.IsChatWorkspace(snapshot) && chat is not null && composer.Supported,
+        return new(DesktopChatService.IsUsableWindow(snapshot, owned.Slot != "PLANNING") && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
             stop == "Visible", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }

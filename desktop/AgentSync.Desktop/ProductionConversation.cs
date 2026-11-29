@@ -10,11 +10,11 @@ internal static class ProductionConversation
         !string.IsNullOrWhiteSpace(prompt) && !string.IsNullOrWhiteSpace(response) &&
         DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, response);
 
-    internal static DesktopChatAdapter.ConversationSnapshot? ObserveArchiveTarget(string title, string prompt, string response)
+    internal static DesktopChatAdapter.ConversationSnapshot? ObserveArchiveTarget(string title, string prompt, string response, bool requireKnownWorkspace = true)
     {
         var original = DesktopChatAdapter.Observe();
         var composer = DesktopChatAdapter.ReadCurrentComposer();
-        if (!composer.Supported || composer.Detail != "" || original.Workspace != "ChatGPT" ||
+        if (!composer.Supported || composer.Detail != "" || !DesktopChatService.IsUsableWindow(original, requireKnownWorkspace) ||
             original.Controls.GetValueOrDefault("Stop") != "Not detected")
             return null;
         var opened = DesktopChatAdapter.Search(title, verifyAbsence: false, requireUnique: true);
@@ -22,7 +22,7 @@ internal static class ProductionConversation
             return null;
         var active = DesktopChatAdapter.Observe();
         return MatchesArchiveTarget(active.Conversation, title, prompt, response) &&
-            DesktopChatAdapter.CanArchiveObservedChat(active.Conversation!) ? active.Conversation : null;
+            DesktopChatAdapter.CanArchiveObservedChat(active.Conversation!, requireKnownWorkspace) ? active.Conversation : null;
     }
 
     internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
@@ -39,7 +39,7 @@ internal static class ProductionConversation
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
         var recheck = DesktopChatAdapter.ReadCurrentConversation();
-        if (chat != recheck || !DesktopChatService.IsChatWorkspace(snapshot) || chat is null ||
+        if (chat != recheck || !DesktopChatService.IsUsableWindow(snapshot, command.Role != "PLANNING") || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var stop = snapshot.Controls.GetValueOrDefault("Stop");
@@ -53,12 +53,12 @@ internal static class ProductionConversation
         return new(verified, verified, false, generating, idle, composer.Detail, chat.LastMessage, chat.LastResponse);
     }
 
-    internal static ProductionChatObservation ObserveNewDraft()
+    internal static ProductionChatObservation ObserveNewDraft(bool requireKnownWorkspace)
     {
         var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
-        var newView = DesktopChatService.IsChatWorkspace(snapshot) && DesktopChatService.IsFreshConversation(chat);
+        var newView = DesktopChatService.IsUsableWindow(snapshot, requireKnownWorkspace) && DesktopChatService.IsFreshConversation(chat);
         var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
         return new(newView && composer.Supported, false, newView, false, idle, composer.Supported ? composer.Detail : null,
                    chat?.LastMessage, chat?.LastResponse);

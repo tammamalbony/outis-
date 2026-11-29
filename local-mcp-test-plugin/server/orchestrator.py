@@ -1590,6 +1590,19 @@ def unused_initialization(db, command, payload, state, client_id):
          payload.get("ownershipEpoch"), time.time())).fetchone()
 
 
+def prepared_coordinator(db, command, payload, state, client_id):
+    if command["acked"] or command["kind"] != "PREPARE_TASK_LIST" or state != "PREPARING_TASK_LIST":
+        return None
+    return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+        WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
+        AND c.provider_ref IS NULL AND c.expires<? AND a.state='INITIALIZING'
+        AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1
+        AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                    AND p.stage='A_INITIALIZE' AND p.state='PREPARED')""",
+        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
+         payload.get("ownershipEpoch"), time.time())).fetchone()
+
+
 def claim_initialization(db, client, body):
     fields(body, ("workflowId", "commandId", "expectedVersion", "idempotencyKey"))
     w = member(db, client, body["workflowId"])
@@ -1608,6 +1621,12 @@ def claim_initialization(db, client, body):
         db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
                    (time.time() + limit("LEASE_SECONDS", 120), conv["id"]))
         return {"ownershipEpoch": conv["epoch"]}
+    prepared = prepared_coordinator(db, command, payload, w["state"], client["id"])
+    if prepared:
+        db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
+                   (time.time() + limit("LEASE_SECONDS", 120), prepared["id"]))
+        w = bump(db, w, client, "PREPARED_COORDINATOR_RESUMED", {"commandId": command["id"]})
+        return {"version": w["version"], "ownershipEpoch": prepared["epoch"]}
     conversation = unused_initialization(db, command, payload, w["state"], client["id"])
     need(conversation, "commandId", "Expired unused initialization required", "CONFLICT", 409)
     epoch = conversation["epoch"] + 1
@@ -1995,7 +2014,8 @@ def run(db, client, operation, body):
             # epoch is a recovery signal, not authorization to repeat the command.
             lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
             reclaimable = (not paused and not history and eligible and not lease_valid and
-                           (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None))
+                           (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
+                            or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,

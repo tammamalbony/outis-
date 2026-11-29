@@ -8,6 +8,9 @@ internal static class DesktopChatService
         snapshot.Window == "Detected" &&
         (snapshot.Workspace == "ChatGPT" || snapshot.Workspace == "Unknown" && snapshot.Mode is ("Chat" or "Work"));
 
+    internal static bool IsUsableWindow(DesktopChatAdapter.DesktopSignals snapshot, bool requireKnownWorkspace) =>
+        requireKnownWorkspace ? IsChatWorkspace(snapshot) : snapshot.Window == "Detected";
+
     internal static (bool Ready, string Result) CheckNewView(bool requireKnownWorkspace = true)
     {
         var snapshot = DesktopChatAdapter.Observe();
@@ -19,7 +22,7 @@ internal static class DesktopChatService
         DesktopChatAdapter.DesktopSignals snapshot, (bool Ready, string Result) detailedCheck, bool requireKnownWorkspace = true)
     {
         var stop = snapshot.Controls.GetValueOrDefault("Stop") ?? "Unknown";
-        var workspaceReady = requireKnownWorkspace ? IsChatWorkspace(snapshot) : snapshot.Window == "Detected";
+        var workspaceReady = IsUsableWindow(snapshot, requireKnownWorkspace);
         var ready = detailedCheck.Ready && workspaceReady && stop == "Not detected";
         return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.");
     }

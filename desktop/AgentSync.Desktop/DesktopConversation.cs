@@ -67,20 +67,20 @@ internal static partial class DesktopChatAdapter
         return result.Ready ? "Chat actions requested in ChatGPT." : result.Result;
     }
 
-    internal static bool CanArchiveObservedChat(ConversationSnapshot expected)
+    internal static bool CanArchiveObservedChat(ConversationSnapshot expected, bool requireKnownWorkspace = true)
     {
         var snapshot = Observe();
         var composer = ReadCurrentComposer();
-        return snapshot.Window == "Detected" && snapshot.Workspace == "ChatGPT" &&
+        return snapshot.Window == "Detected" && (!requireKnownWorkspace || snapshot.Workspace == "ChatGPT") &&
             snapshot.Conversation == expected && ReadCurrentConversation() == expected &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" &&
             composer.Supported && composer.Detail == "";
     }
 
     internal static string RunCurrentChatCommand(ConversationSnapshot expected, bool archive, bool allowArchiveFallback = false,
-        bool confirmTestDeletion = false, bool guardedArchive = false)
+        bool confirmTestDeletion = false, bool guardedArchive = false, bool requireKnownWorkspace = true)
     {
-        if (guardedArchive && (!archive || !CanArchiveObservedChat(expected)))
+        if (guardedArchive && (!archive || !CanArchiveObservedChat(expected, requireKnownWorkspace)))
             return "Archive target is no longer verified and idle.";
         var command = archive ? "Archive" : "Delete";
         bool MatchesChat(ConversationSnapshot chat) => !chat.IsNew && chat.Title == expected.Title &&
@@ -125,7 +125,7 @@ internal static partial class DesktopChatAdapter
                         return "A Delete dialog was already open. Close it before retrying test cleanup.";
                     if (guardedArchive)
                     {
-                        if (!IsInChatActionMenu(matches[0]) || HasArchiveNotice(window) || !CanArchiveObservedChat(expected) ||
+                        if (!IsInChatActionMenu(matches[0]) || HasArchiveNotice(window) || !CanArchiveObservedChat(expected, requireKnownWorkspace) ||
                             !matches[0].TryGetCurrentPattern(InvokePattern.Pattern, out var archiveAction))
                             return "A unique, verifiable Archive action is unavailable.";
                         ((InvokePattern)archiveAction).Invoke();
