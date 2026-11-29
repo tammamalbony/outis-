@@ -21,6 +21,7 @@ internal sealed class WorkflowV2Client : IDisposable
     internal sealed record PendingControl(string WorkflowId, string Action, long ExpectedVersion, string IdempotencyKey);
     private Identity identity;
     internal string? ClientId => identity.ClientId;
+    internal string JournalDirectory => Path.GetDirectoryName(identityPath)!;
     internal bool Registered => !string.IsNullOrEmpty(identity.ClientId) && !string.IsNullOrEmpty(identity.Token);
 
     internal WorkflowV2Client(Uri endpoint)
