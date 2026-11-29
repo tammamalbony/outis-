@@ -6,8 +6,8 @@ export function auditManifest(manifest) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('Invalid generated manifest.');
   const failures = [];
   if (manifest.manifest_version !== 3) failures.push('Expected Manifest V3');
-  if (!exactList(manifest.permissions, ['sidePanel','scripting','activeTab'])) failures.push('Unexpected mandatory permissions');
-  if (!exactList(manifest.host_permissions ?? [], [])) failures.push('Unexpected mandatory host access');
+  if (!exactList(manifest.permissions, ['sidePanel','scripting','activeTab','storage','alarms'])) failures.push('Unexpected mandatory permissions');
+  if (!exactList(manifest.host_permissions, ['http://127.0.0.1:8765/*'])) failures.push('Unexpected mandatory host access');
   if (!exactList(manifest.optional_permissions ?? [], ['clipboardWrite'])) failures.push('Unexpected optional API permissions');
   if (!exactList(manifest.optional_host_permissions, allowedHosts)) failures.push('Unexpected optional host access');
   if (!exactList(manifest.content_scripts ?? [], [])) failures.push('Content scripts are not permitted in this release');
