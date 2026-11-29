@@ -323,6 +323,13 @@ class FoundationTests(unittest.TestCase):
         confirmation = "I independently verified the repository and task evidence"
         with self.assertRaises(v2.Rejected):
             v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"], "unverified")
+        with self.assertRaisesRegex(v2.Rejected, "final task identity"):
+            v2.approve_coordinator_closeout(self.path, wid, "wrong-task", waiting["version"], confirmation)
+        with self.assertRaisesRegex(v2.Rejected, "Refresh workflow state"):
+            v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"] - 1, confirmation)
+        self.assertTrue(waiting["coordinatorCloseoutPending"])
+        self.assertEqual(waiting["finalTaskId"], handoff["taskId"])
+        self.assertEqual(waiting["cleanupPolicy"], policy)
         with patch.object(v2, "verify_coordinator_pull_request", side_effect=v2.Rejected("CONFLICT", "pullRequest", "Mismatch")):
             with self.assertRaises(v2.Rejected):
                 v2.approve_coordinator_closeout(self.path, wid, handoff["taskId"], waiting["version"], confirmation)
@@ -687,7 +694,7 @@ class FoundationTests(unittest.TestCase):
                        (v2.encoded({"policy": {"cleanupPolicy": "RETAIN"}}), wid))
             db.commit()
         self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
-        with self.assertRaisesRegex(v2.Rejected, "Stored policy does not authorize archive"):
+        with self.assertRaisesRegex(v2.Rejected, "Stored policy does not authorize this cleanup operation"):
             self.call(self.desktop, "cleanup_intent", intent_body)
         self.assertEqual(self.status(wid)["version"], intent_body["expectedVersion"])
         with closing(sqlite3.connect(self.path)) as db:
