@@ -5,7 +5,8 @@ import {v2ChromeWorkerPort} from './v2-chrome-worker';
 import {loadTimingSettings} from './extension-settings';
 
 const prefix='agentsync.v2.';
-const installationKey=prefix+'installation';
+export const v2InstallationKey=prefix+'installation';
+const installationKey=v2InstallationKey;
 const journalPrefix=prefix+'prompt.';
 const inputPrefix=prefix+'todo.';
 const viewsKey=prefix+'workflowViews';
@@ -54,7 +55,7 @@ export class ExtensionWorkflowClient {
     this.identity=operation;
     try{return await operation;}catch(error){this.identity=undefined;throw error;}
   }
-  async upload(files:readonly File[],context:TodoContext){
+  async upload(files:readonly {name:string;content:string}[],context:TodoContext){
     if(!files.length)throw new Error('Choose one or more TODO files.');
     if(!/^[\w.-]+\/[\w.-]+$/.test(context.repository)||!context.baseBranch.trim())throw new Error('Repository and base branch are required.');
     if(!['NEVER','EXPLICIT_APPROVAL'].includes(context.mergePolicy)||!['RETAIN','DELETE_AFTER_CLOSEOUT'].includes(context.cleanupPolicy))
@@ -62,7 +63,7 @@ export class ExtensionWorkflowClient {
     const client=await this.register();
     const receipts=[];
     for(const file of files){
-      const body=await file.text();
+      const body=file.content;
       if(!body.trim()||new TextEncoder().encode(body).length>300*1024)throw new Error('TODO file is empty or exceeds 300 KiB.');
       // Include all policy and repository fields in the idempotency key. Raw TODO is
       // retained independently of task parsing; one workflow is submitted per file.
