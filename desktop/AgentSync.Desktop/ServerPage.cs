@@ -331,6 +331,32 @@ public partial class MainWindow
                 connectedCount > 0 ? SignalTone.Positive : SignalTone.Warning);
 
             if (view is null || current != "Server" || extensionConnections != view) return true;
+            var buttons = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            foreach (var row in paired)
+            {
+                var installation = ReadText(row, "installation_id");
+                var pairedAt = ReadText(row, "paired_at");
+                if (pairedAt is null) continue;
+                var label = installation is null ? "legacy installation" : installation[..Math.Min(8, installation.Length)];
+                var remove = Action($"Remove {label}", async () =>
+                {
+                    if (MessageBox.Show(this, $"Remove pairing for {installation ?? label}?", "Remove extension pairing",
+                        MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+                    if (endpoint != ServerEndpoint()) return;
+                    try
+                    {
+                        await serverConnection.RemoveExtensionRegistration(endpoint, installation, pairedAt);
+                        Feedback.Text = $"Removed extension pairing for {label}.";
+                    }
+                    catch (Exception error) when (IsConnectionError(error))
+                    {
+                        Feedback.Text = $"Could not remove the pairing. {error.Message}";
+                    }
+                    await RefreshExtensionRegistrations(endpoint);
+                });
+                remove.Margin = new Thickness(0, 0, 6, 6);
+                buttons.Children.Add(remove);
+            }
             var rows = paired.Select(row =>
                 {
                     var lastSeen = ReadText(row, "last_seen");
@@ -345,7 +371,7 @@ public partial class MainWindow
                     };
                 }).ToArray();
             view.Content = rows.Length == 0 ? Text("No extensions paired.", 13, Muted) :
-                Table(["Installation", "Extension ID", "Version", "Status", "Last contact"], rows);
+                Stack(Table(["Installation", "Extension ID", "Version", "Status", "Last contact"], rows), buttons);
             return true;
         }
         catch (Exception error) when (IsConnectionError(error) || error is JsonException or KeyNotFoundException or InvalidOperationException)

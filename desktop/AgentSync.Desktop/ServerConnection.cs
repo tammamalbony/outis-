@@ -85,6 +85,9 @@ internal sealed class ServerConnection
     public Task<JsonElement> ExtensionRegistrations(Uri endpoint) =>
         Request(endpoint, "/api/extension-registrations");
 
+    public Task<JsonElement> RemoveExtensionRegistration(Uri endpoint, string? installation, string pairedAt) =>
+        Request(endpoint, "/api/extension-registrations/remove", new { installation_id = installation, paired_at = pairedAt });
+
     public Task<JsonElement> PairingCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code");
     public Task<JsonElement> RotateCode(Uri endpoint) => Request(endpoint, "/api/bridge/pairing-code", new { });
 

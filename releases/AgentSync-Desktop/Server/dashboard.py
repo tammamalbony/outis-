@@ -300,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                 extensions = [dict(row) for row in db.execute("""SELECT r.installation_id,r.extension_id,r.version,
                     r.paired_at,r.last_seen AS last_seen,r.heartbeat_at,r.diagnostic_at,s.installation_id IS NOT NULL AS active
                     FROM extension_registrations r LEFT JOIN extension_sessions s USING (installation_id)
-                    UNION ALL SELECT NULL,NULL,NULL,s.paired_at,s.last_seen,s.heartbeat_at,NULL,1
+                    UNION ALL SELECT NULLIF(s.installation_id,''),NULL,NULL,s.paired_at,s.last_seen,s.heartbeat_at,NULL,1
                     FROM extension_sessions s LEFT JOIN extension_registrations r USING (installation_id)
                     WHERE r.installation_id IS NULL ORDER BY last_seen DESC""")]
             for row in extensions:
@@ -393,6 +393,32 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
+            if path == "/api/extension-registrations/remove":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "pairing removal requires a local application"})
+                    return
+                if not isinstance(payload, dict) or "installation_id" not in payload:
+                    raise ValueError("installation ID is required")
+                installation = payload["installation_id"]
+                if installation is not None and (not isinstance(installation, str) or not re.fullmatch(
+                    r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", installation
+                )):
+                    raise ValueError("invalid installation ID")
+                paired_at = payload.get("paired_at")
+                if not isinstance(paired_at, str) or not paired_at:
+                    raise ValueError("pairing timestamp is required")
+                with connect() as db:
+                    removed = db.execute(
+                        "DELETE FROM extension_sessions WHERE installation_id=? AND paired_at=?",
+                        (installation or "", paired_at)
+                    ).rowcount
+                    if removed:
+                        db.execute("DELETE FROM extension_registrations WHERE installation_id=?", (installation,))
+                if not removed:
+                    self.send_json(409, {"error": "pairing changed; refresh the connection list"})
+                    return
+                self.send_json(200, {"removed": True})
+                return
             if path == "/api/workflow/desktop/chats":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                     self.send_json(403, {"error": "Desktop workflow requires a local application"})

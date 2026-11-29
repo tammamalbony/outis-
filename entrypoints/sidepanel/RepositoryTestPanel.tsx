@@ -105,9 +105,18 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
   const [checkedAt, setCheckedAt] = useState<Date>();
   const [refreshKey, setRefreshKey] = useState(0);
   const actionInProgress = useRef(false);
+  const reportEvents = useRef<{at: string; detail: string}[]>([]);
+  const [copyStatus, setCopyStatus] = useState('');
   const phase = run?.state;
   const verification = run?.verification;
   const completed = phase ? completedFor[phase] : 0;
+
+  function record(detail: string) {
+    const events = reportEvents.current;
+    if (events.at(-1)?.detail === detail) return;
+    events.push({at: new Date().toISOString(), detail});
+    if (events.length > 100) events.shift();
+  }
 
   useEffect(() => {
     let active = true;
@@ -128,12 +137,15 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
         const status = await request(phase === 'task_available' ? 'verify' : 'status', id);
         if (!active) return;
         setRun(status);
+        record(`Server state ${status.state}${status.detail ? ' — ' + status.detail : ''}`);
         setCheckedAt(new Date());
         setError('');
         if (status.state === 'verified' || status.verification === 'failed') return;
       } catch (reason) {
         if (!active) return;
-        setError(reason instanceof Error ? reason.message : String(reason));
+        const message = reason instanceof Error ? reason.message : String(reason);
+        record(`Status check failed — ${message}`);
+        setError(message);
         if (!phase || verification === 'failed') return;
       } finally {
         if (active) setChecking(false);
@@ -157,15 +169,65 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
         setId(runId);
         setRun(undefined);
         setCheckedAt(undefined);
+        reportEvents.current = [];
+        setCopyStatus('');
       }
-      setRun(await request('start', runId));
+      record('Started repository test.');
+      const started = await request('start', runId);
+      record(`Server state ${started.state}`);
+      setRun(started);
       setCheckedAt(new Date());
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      record(`Start failed — ${message}`);
+      setError(message);
     } finally {
       actionInProgress.current = false;
       setStarting(false);
     }
+  }
+
+  async function copyReport() {
+    const lines = [
+      'AgentSync | Live repository test',
+      `Report generated: ${new Date().toISOString()}`,
+      `Repository: ${repo}`,
+      `Run ID: ${id ?? 'Not assigned'}`,
+      `Progress: ${completed} of ${steps.length} steps confirmed`,
+      `Server state: ${phase ?? (starting ? 'Starting' : 'Waiting to start')}`,
+      `Last successful check: ${checkedAt?.toISOString() ?? 'None'}`,
+      `Current action: ${nextAction(run, starting)}`,
+      ...(error ? [`Error: ${error}`] : []),
+      ...(run ? [`A0 chat: ${run.title}`, `Branch: ${run.branch}`, `Baseline: ${run.baseline}`] : []),
+      ...(run?.commit ? [`Verified commit: ${repo}/commit/${run.commit}`] : []),
+      '',
+      'Steps and evidence',
+      ...steps.flatMap((step, index) => [
+        `${index + 1}. ${step.title} · ${stepState(index)}`,
+        `Detection: ${step.detection}`,
+        `Validation: ${step.validation}`,
+        `Confirmation: ${step.confirmation}`,
+        '',
+      ]),
+      'Recent events from this panel session',
+      ...reportEvents.current.map(event => `[${event.at}] ${event.detail}`),
+      ...(run ? ['', 'Generated TODO', run.markdown] : []),
+    ];
+    try {
+      if (!await browser.permissions.request({permissions: ['clipboardWrite']})) {
+        throw new Error('Clipboard permission was not granted.');
+      }
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopyStatus('Test report copied.');
+    } catch (reason) {
+      setCopyStatus(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  function stepState(index: number): string {
+    if (index < completed) return 'Confirmed';
+    if (index > completed) return 'Pending';
+    return verification === 'failed' ? 'Failed' : 'Current';
   }
 
   return <section className="panel repository-wizard" aria-label="Live repository test">
@@ -185,15 +247,18 @@ export default function RepositoryTestPanel({disabled}: {disabled: boolean}) {
         onClick={() => void start()}>
         {starting ? 'Starting…' : phase === 'verified' ? 'Start new test' : id ? 'Retry test start' : 'Start live test'}
       </button>}
+      <button type="button" className="secondary-button" disabled={!loaded || (!id && !error)}
+        onClick={() => void copyReport()}>Copy report</button>
       {run && phase !== 'verified' && <button disabled={checking || disabled}
         onClick={() => setRefreshKey(value => value + 1)}>{checking ? 'Checking…' : 'Check now'}</button>}
     </div>
+    {copyStatus && <p role="status">{copyStatus}</p>}
     {error && <p role="alert" className="error">{error}</p>}
     <ol className="repository-wizard-steps">
       {steps.map((step, index) => {
         const done = index < completed;
         const current = index === completed;
-        const state = done ? 'Confirmed' : current ? verification === 'failed' ? 'Failed' : 'Current' : 'Pending';
+        const state = stepState(index);
         return <li key={step.title} data-state={state} aria-current={current ? 'step' : undefined}>
           <details open={current || undefined}>
             <summary><span className="repository-step-icon" aria-hidden="true">{done ? '✓' : step.icon}</span>
