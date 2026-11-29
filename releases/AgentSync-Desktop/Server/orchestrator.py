@@ -60,6 +60,7 @@ def limit(name, default):
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS v2_schema (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_dispatch_pause (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_paired_extensions (client_id TEXT PRIMARY KEY, pairing_installation TEXT NOT NULL UNIQUE, pairing_hash TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_enrollment (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, expires REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_clients (id TEXT PRIMARY KEY, kind TEXT NOT NULL, installation TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, seen REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, UNIQUE(kind,installation))",
@@ -797,7 +798,13 @@ def enqueue_coordinator(db, w, todo, context):
              "promptProtocol": prompt_protocol(wid, "PLANNING", "Prepare the ordered task list as Desktop coordinator")})
 
 
+def dispatch_paused(db):
+    return db.execute("SELECT 1 FROM v2_dispatch_pause WHERE id=1 AND paused=1").fetchone() is not None
+
+
 def promote_queued_workflows(db):
+    if dispatch_paused(db):
+        return
     rows = db.execute("""SELECT w.*, i.body AS todo FROM v2_workflows w
         JOIN v2_inputs i ON i.workflow_id=w.id
         JOIN v2_paired_extensions p ON p.client_id=w.uploader
@@ -834,7 +841,7 @@ def upload(db, client, body):
         promote_queued_workflows(db)
         need(db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND state='QUEUED'",
                         (client["id"],)).fetchone()[0] < 100, "workflow", "Workflow queue is full", "CAPACITY", 429)
-    desktop = available_desktop(db, client["id"], repository)
+    desktop = None if dispatch_paused(db) else available_desktop(db, client["id"], repository)
     need(desktop or paired, "desktop", "No available Desktop or repository capacity", "CAPACITY", 429)
     wid, ref = uid(), uid()
     context = {k: body[k] for k in ("instructions", "policy")}
@@ -907,6 +914,7 @@ def apply_message(db, client, body):
             target = transitions.get((old, observed))
             need(target, "payload.submissionState", "Invalid submission transition; reconciliation required", "CONFLICT", 409)
             if observed == "INTENDED":
+                need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
                 if corr.get("executionId"):
                     x = execution_for(db, w, a, corr)
                     need(dependencies_satisfied(db, x), "executionId", "Dependencies unresolved", "CONFLICT", 409)
@@ -1517,6 +1525,31 @@ def claim_initialization(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "dispatch_pause":
+        fields(body, ("paused",))
+        need(client["kind"] == "DESKTOP", "actor", "Desktop required", "FORBIDDEN", 403)
+        need(type(body["paused"]) is bool, "paused", "Expected boolean")
+        db.execute("INSERT INTO v2_dispatch_pause VALUES(1,?) ON CONFLICT(id) DO UPDATE SET paused=excluded.paused",
+                   (int(body["paused"]),))
+        if not body["paused"] and db.execute("SELECT 1 FROM v2_workflows WHERE state='QUEUED'").fetchone():
+            promote_queued_workflows(db)
+        return {"dispatchPaused": body["paused"]}
+    if operation == "chat_recovery":
+        fields(body, ("workflowId", "conversationId"))
+        w = member(db, client, body["workflowId"])
+        row = db.execute("""SELECT c.*,a.slot FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+            WHERE c.id=? AND c.workflow_id=? AND c.client_id=?""",
+            (body["conversationId"], w["id"], client["id"])).fetchone()
+        need(row, "conversationId", "Owned chat required", "FORBIDDEN", 403)
+        records = db.execute("""SELECT id,stage,state,response_ref FROM v2_prompts WHERE conversation_id=?
+            AND state IN ('SUBMITTED','RESPONSE_CAPTURED') ORDER BY rowid DESC""", (row["id"],)).fetchall()
+        chosen = [next((p for p in records if p["stage"] == stage), None) for stage in ("A_INITIALIZE", "B_INSTRUCTIONS")]
+        chosen.append(next((p for p in records if p["stage"] not in ("A_INITIALIZE", "B_INSTRUCTIONS")), None))
+        return {"workflowId": w["id"], "slot": row["slot"], "agentId": row["agent_id"],
+                "conversationId": row["id"], "providerReference": row["provider_ref"],
+                "activeTaskId": (active_task_row(db, w) or {"id": None})["id"],
+                "records": [{"promptId": p["id"], "stage": p["stage"], "responseRef": p["response_ref"]}
+                            for p in chosen if p]}
     if operation == "upload":
         return upload(db, client, body)
     if operation == "heartbeat":
@@ -1532,12 +1565,18 @@ def run(db, client, operation, body):
         workflows = []
         for w in rows:
             item = tracking_view(db, w)
+            if client["kind"] == "EXTENSION":
+                item["chats"] = [{"conversationId": c["id"], "slot": c["slot"], "url": c["provider_ref"]}
+                                 for c in db.execute("""SELECT c.id,c.provider_ref,a.slot FROM v2_conversations c
+                                     JOIN v2_agents a ON a.id=c.agent_id
+                                     WHERE c.workflow_id=? AND c.client_id=? AND c.provider_ref IS NOT NULL""",
+                                     (w["id"], client["id"]))]
             blocker = db.execute("SELECT id,body FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1",
                                  (w["id"],)).fetchone()
             if blocker:
                 item["pendingBlocker"] = blocker_view(db, blocker)
             workflows.append(item)
-        return {"workflows": workflows}
+        return {"workflows": workflows, "dispatchPaused": dispatch_paused(db)}
     if operation == "commands":
         fields(body, (), ("limit", "includeAcknowledged"))
         count = body.get("limit", 10)
@@ -1548,6 +1587,7 @@ def run(db, client, operation, body):
             JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR c.acked=0)
             ORDER BY c.rowid DESC""", (client["id"], int(history)))
         commands = []
+        paused = dispatch_paused(db)
         for c in rows:
             state, kind = c["workflow_state"], c["kind"]
             payload = json.loads(c["body"])
@@ -1600,15 +1640,15 @@ def run(db, client, operation, body):
             # A command's original epoch remains in its durable payload. A changed
             # epoch is a recovery signal, not authorization to repeat the command.
             lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
-            reclaimable = (not history and eligible and not lease_valid and
+            reclaimable = (not paused and not history and eligible and not lease_valid and
                            unused_initialization(db, c, payload, state, client["id"]) is not None)
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
-                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not history and eligible and not c["acked"] and lease_valid,
+                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and lease_valid,
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
             if len(commands) == count:
                 break
-        return {"commands": list(reversed(commands))}
+        return {"commands": list(reversed(commands)), "dispatchPaused": paused}
     if operation == "claim_initialization":
         return claim_initialization(db, client, body)
     if operation == "ack":
@@ -1633,7 +1673,7 @@ def run(db, client, operation, body):
         if operation == "status":
             agents = db.execute("""SELECT a.id,a.slot,a.state,c.id AS conversation_id,c.epoch,c.expires
                 FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id WHERE a.workflow_id=?""", (w["id"],))
-            result = {**tracking_view(db, w), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
+            result = {**tracking_view(db, w), "dispatchPaused": dispatch_paused(db), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
                     "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
                     "leaseExpired": a["expires"] < time.time()} for a in agents]}
             task = active_task_row(db, w)
@@ -1769,6 +1809,8 @@ def dispatch(path, operation, body, token=None):
         if operation == "commands":
             need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
                  "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
+        if operation in ("claim_initialization", "cleanup_intent") or operation == "record" and body.get("kind") == "PROMPT":
+            need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
         if operation in MUTATIONS:
             key = string(body.get("idempotencyKey"), "idempotencyKey")
             fingerprint = digest(encoded(body))

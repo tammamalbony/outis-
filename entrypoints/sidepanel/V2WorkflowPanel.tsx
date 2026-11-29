@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {browser} from 'wxt/browser';
 import type {CachedWorkflowViews,TodoContext} from '../../src/v2-workflow-client';
-type Reply={error?:string;identity?:{clientId:string};receipts?:{workflowId:string;duplicate:boolean}[];views?:CachedWorkflowViews};
+type Reply={error?:string;recovery?:string;draftReady?:boolean;identity?:{clientId:string};receipts?:{workflowId:string;duplicate:boolean}[];views?:CachedWorkflowViews};
 async function rpc(message:Record<string,unknown>):Promise<Reply>{
   const value=await browser.runtime.sendMessage(message) as Reply|undefined;
   if(!value)throw new Error('No background response.');
@@ -21,6 +21,14 @@ export default function V2WorkflowPanel(){
     const response=await rpc({type:'AGENTSYNC_V2_STATUS'});
     setViews(response.views);
     if(response.error)throw new Error(response.error+' Cached data, if displayed, is not current.');
+  }
+  async function recover(workflowId:string,conversationId:string,draft:boolean){
+    const reply=await rpc({type:'AGENTSYNC_V2_RECOVERY',workflowId,conversationId,draft});
+    if(reply.error)throw new Error(reply.error);
+    if(draft&&reply.draftReady){setNotice('Recovery draft opened in ChatGPT.');return;}
+    if(!reply.recovery)throw new Error('No recovery records available.');
+    await navigator.clipboard.writeText(reply.recovery);
+    setNotice('Recovery context copied.');
   }
   return <section className="panel" role="tabpanel" id="panel-v2" aria-labelledby="tab-v2">
     <h2>AgentSync 2 · server workflows</h2>
@@ -50,6 +58,11 @@ export default function V2WorkflowPanel(){
       {!views.workflows.length&&<p>No server workflows returned.</p>}
       {views.workflows.map(w=><div className="local-mcp-item" key={w.workflowId}><strong>{w.name}</strong><p>{w.state} · v{w.stateVersion}{w.progressPercent===undefined?'':' · '+w.progressPercent+'%'}</p><small>{w.workflowId}</small>
         <p>{w.taskCount===undefined||w.completedTaskCount===undefined?'Task counts not supplied by server':w.completedTaskCount+' / '+w.taskCount+' tasks complete'}</p>
+        {w.chats?.map(chat=><div className="buttons" key={chat.conversationId}>
+          <span>{chat.slot}</span>
+          <button disabled={busy} onClick={()=>void run(()=>recover(w.workflowId,chat.conversationId,true))}>Open recovery draft</button>
+          <button disabled={busy} onClick={()=>void run(()=>recover(w.workflowId,chat.conversationId,false))}>Copy recovery</button>
+        </div>)}
         {w.activeTaskId&&<p>Active task: {w.activeTaskId}</p>}
         {w.blockers===undefined?<p>Blocker details not supplied by server.</p>:w.blockers.map(b=><p key={b.messageId}>{b.question}</p>)}
       </div>)}</>:<p>Refresh to query the registered server.</p>}

@@ -1,6 +1,6 @@
 import Dexie, {type Table} from 'dexie';
 import type {Agent,Batch,Team,Event,Order,AgentBridgeObservation,HistoryEntry,HistoryKind} from './core';
-import {conversationUrl,event,makeBatch,makeOrder,initialPrompt,id,now} from './core';
+import {conversationUrl,event,makeBatch,makeOrder,initialPrompt,standbyPrompt,id,now} from './core';
 import {parseRequirements} from './parser';
 import {makeBinding,type GitHubBinding} from './github';
 import {assertTeamCapacity,assertOrderIdentity} from './scheduler';
@@ -74,6 +74,9 @@ export async function getResumeBrief(agentId:string){
   const a0Id=`${team.id}:A0`;
   const confirmed=new Set(history.filter(entry=>entry.kind==='PROMPT_CONFIRMED_SENT').map(entry=>entry.executionId));
   const relevant=history.filter(entry=>entry.kind!=='TASK_FILE_IMPORTED'&&(entry.agentId===agent.id||entry.agentId===a0Id||entry.kind==='PROTOCOL_MESSAGE_IMPORTED'||entry.kind==='PROMPT_PREPARED'||entry.kind==='PROMPT_CONFIRMED_SENT')&&!(entry.kind==='PROMPT_PREPARED'&&confirmed.has(entry.executionId)));
+  const sent=history.filter(entry=>entry.kind==='PROMPT_CONFIRMED_SENT'&&entry.agentId===agent.id);
+  const initialization=sent.find(entry=>entry.content.startsWith('AgentSync chat setup'));
+  const latest=sent.at(-1);
   const transcript=relevant.map(entry=>[
     `### ${entry.createdAt} · ${entry.kind}${entry.agentNumber!==undefined?` · A${entry.agentNumber}`:''}`,
     entry.executionId?`Execution: ${entry.executionId}`:'',entry.chatUrl?`Chat link: ${entry.chatUrl}`:'',entry.previousChatUrl?`Previous chat link: ${entry.previousChatUrl}`:'',entry.detail?`Details: ${entry.detail}`:'',entry.content
@@ -85,11 +88,16 @@ export async function getResumeBrief(agentId:string){
     `Approved A0 plan: ${team.plan?JSON.stringify(team.plan):'none recorded'}`,
     `Agent to resume: A${agent.number} — ${agent.role} (${agent.id})`,
     `Current registered chat: ${agent.chatUrl??'none'}; prior links are recorded below.`,
+    `Saved initialization: ${initialization?.content??'No submitted initialization was captured. Current setup template: '+standbyPrompt(team,agent)}`,
+    `Role instructions (current template):
+${initialPrompt(team,agent)}`,
+    `Last confirmed command:
+${latest?.content??'No submitted command was captured.'}`,
     `Current work state: ${agent.state}; latest execution: ${agent.lastOrderId??'none'}.`,
     `Use this record to continue the existing task, not restart it. Identify genuine work blockers before assigning any new work. If user input is needed, ask one finite batch of questions with 2–4 plain-text options each and mark a written Recommended option. Do not treat ordinary file access as a blocker; do not ask repeated or open-ended questions. Report any gaps in saved history honestly.`,
     `\n## Original imported task file (${task?.detail??'not retained'})\n${task?.content??'Original task file was not retained.'}`,
     `\n## Saved prompts, A0 decisions, chat responses, reports, and link changes\n${transcript||'No chat messages or prompts have been captured yet.'}`,
-    `\n## Resume request\nReview the task file and saved history. Summarize the last verified state and remaining work, identify only concrete blockers, then provide one bounded prompt for the replacement A${agent.number} chat. Preserve task scope, completed work, decisions, branch/resource references and test evidence. Do not invent missing transcript content. After the replacement chat is created, AgentSync will attach its URL to this same agent record.`
+    `\n## Resume request\nReview the task file and saved history. Summarize the last verified state and remaining work, identify only concrete blockers, then continue as A${agent.number} with the next authorized instruction. Treat the last command as historical until its outcome is verified. Preserve task scope, completed work, decisions, branch/resource references and test evidence. Do not invent missing transcript content. After the replacement chat is created, AgentSync will attach its URL to this same agent record.`
   ].join('\n\n');
 }
 export async function pauseBatch(batchId:string,paused:boolean){
@@ -103,6 +111,16 @@ export async function pauseAllBatches(reason:'USAGE_LIMIT'|'EMERGENCY'){
   await db.transaction('rw',db.batches,db.teams,db.events,async()=>{
     await db.batches.toCollection().modify({paused:true,pauseReason:reason});
     for(const t of await db.teams.toArray())await db.events.add(event(t.id,reason==='USAGE_LIMIT'?'USAGE_LIMIT_USER_REPORTED':'EMERGENCY_PAUSE_USER_REQUESTED'));
+  });
+}
+export async function setAllBatchesPaused(paused:boolean){
+  await db.transaction('rw',db.batches,db.teams,db.events,async()=>{
+    const changed=await db.batches.filter(batch=>paused?!batch.paused:batch.pauseReason==='BULK').toArray();
+    for(const batch of changed){
+      await db.batches.update(batch.id,{paused,pauseReason:paused?'BULK':undefined});
+      for(const team of await db.teams.where('batchId').equals(batch.id).toArray())
+        await db.events.add(event(team.id,paused?'BATCH_PAUSED':'BATCH_RESUMED'));
+    }
   });
 }
 export async function assertNotificationHandoff(teamId:string,notificationId:string){

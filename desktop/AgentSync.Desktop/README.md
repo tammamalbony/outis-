@@ -32,3 +32,7 @@ Pair Chrome through **Local MCP bridge**. Then use **AgentSync 2 workflows** in 
 Open **Dashboard** or **ChatGPT test > AgentSync 2 workflow** in Desktop to view workflow progress. The local server dashboard also shows workflows and tasks. Desktop starts coordinator planning automatically when a TODO is assigned, even when the workflow dashboard is closed. It opens ChatGPT Desktop if needed and waits for a single detectable ChatGPT window. **Run queued action** is available for manual recovery and other queued actions. The bundled coordinator skill is added to the coordinator's instructions. The Python runtime used by Desktop needs the dependencies in the packaged `Server/requirements-v2.txt` for structured planning responses.
 
 The separate **ChatGPT test > Repository test** tab generates a TODO from AgentSyncTest main, runs A0 setup, and checks GitHub for the expected test branch.
+
+Use **Pause all workflows** or **Resume all workflows** to control new server dispatch. ChatGPT can finish responses it is already generating. A workflow paused individually stays paused when global dispatch resumes. The Chrome Workspace has separate controls for local batches.
+
+Use **Copy coordinator recovery** or **Open coordinator recovery draft** to recover saved initialization, instructions, the last confirmed command and available replies. Chrome has corresponding controls for its saved chats. A recovery draft opens in a fresh ChatGPT composer for review. It does not register that new chat as the workflow's replacement.

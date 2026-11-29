@@ -13,6 +13,8 @@ public partial class MainWindow
     private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
     private readonly CancellationTokenSource workflowShutdown = new();
     private bool workflowBusy;
+    private bool dispatchPauseBusy;
+    private TextBlock? dispatchPauseStatus;
     private readonly HashSet<string> automaticPlanningAttempts = [];
     private readonly HashSet<string> chatGptLaunchAttempts = [];
     private bool workflowTestVisible;
@@ -73,8 +75,11 @@ public partial class MainWindow
         target ??= Page;
         workflowActions.Clear();
         workflowState = Text("Loading v2 workflow state…", 14, Muted);
-        Section(target, "Workflow connection", workflowState,
-            Action("Refresh", async () => await RefreshWorkflowsAsync(true)));
+        dispatchPauseStatus = Text("Checking dispatch status…", 13, Muted);
+        Section(target, "Workflow connection", Stack(workflowState, dispatchPauseStatus),
+            Action("Refresh", async () => await RefreshWorkflowsAsync(true)),
+            Action("Pause all workflows", async () => await SetGlobalDispatchPauseAsync(true)),
+            Action("Resume all workflows", async () => await SetGlobalDispatchPauseAsync(false)));
 
         workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
         workflowSelector.SelectionChanged += async (_, _) =>
@@ -113,7 +118,9 @@ public partial class MainWindow
         workflowTracking = Text("", 13, Ink);
         var serverDetails = new Expander { Header = "Server details", Content = workflowDetail, Foreground = Ink };
         Section(target, "Workflows", Stack(workflowSelector, workflowTracking, buttons, serverDetails),
-            Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
+            Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")),
+            Action("Copy coordinator recovery", async () => await RecoverCoordinatorAsync(false)),
+            Action("Open coordinator recovery draft", async () => await RecoverCoordinatorAsync(true)));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
         workflowCommands.MaxHeight = 260;
@@ -182,7 +189,9 @@ public partial class MainWindow
             var pending = await client.CommandsAsync(workflowShutdown.Token);
             if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
                 throw new IOException("Command list contract unavailable.");
-            if (await TryStartCoordinatorAsync(client, commands))
+            if (WorkflowDashboardVisible && dispatchPauseStatus is not null)
+                dispatchPauseStatus.Text = IsTrue(pending, "dispatchPaused") ? "All workflow dispatch paused" : "Workflow dispatch enabled";
+            if (!dispatchPauseBusy && await TryStartCoordinatorAsync(client, commands))
             {
                 pending = await client.CommandsAsync(workflowShutdown.Token);
                 commands = pending.GetProperty("commands");
@@ -244,6 +253,62 @@ public partial class MainWindow
             }
             SetWorkflowActions(refreshed && selectedWorkflowVersion.HasValue);
         }
+    }
+
+    private async Task SetGlobalDispatchPauseAsync(bool paused)
+    {
+        if (dispatchPauseBusy || workflowShutdown.IsCancellationRequested) return;
+        dispatchPauseBusy = true;
+        try
+        {
+            var client = GetWorkflowClient();
+            if (!client.Registered && workflowBusy) return;
+            await client.EnsureRegisteredAsync(workflowShutdown.Token);
+            await client.CallAsync("dispatch_pause", new { paused }, workflowShutdown.Token);
+            if (!paused) automaticPlanningAttempts.Clear();
+            if (dispatchPauseStatus is not null)
+                dispatchPauseStatus.Text = paused ? "All workflow dispatch paused" : "Workflow dispatch enabled";
+            Feedback.Text = paused ? "All new workflow dispatch paused." : "Workflow dispatch resumed.";
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (!workflowShutdown.IsCancellationRequested)
+                Feedback.Text = $"Could not change dispatch status ({error.GetType().Name}).";
+        }
+        finally { dispatchPauseBusy = false; }
+        await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task RecoverCoordinatorAsync(bool draft)
+    {
+        if (selectedWorkflowId is not { } workflowId) return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            openingChat = draft;
+            try
+            {
+                var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
+                var recovery = await runner.BuildCoordinatorRecoveryAsync(workflowId);
+                Copy(recovery, "Coordinator recovery context copied.");
+                if (!draft) return;
+                var opened = await Task.Run(DesktopChatAdapter.OpenNewChat, workflowShutdown.Token);
+                if (!opened.StartsWith("New Chat requested", StringComparison.Ordinal))
+                {
+                    Feedback.Text = opened + " Recovery context is on the clipboard.";
+                    return;
+                }
+                var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(),
+                    TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, workflowShutdown.Token);
+                if (check is not { Ready: true })
+                {
+                    Feedback.Text = "Fresh composer could not be verified. Recovery context is on the clipboard.";
+                    return;
+                }
+                var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(recovery, false), workflowShutdown.Token);
+                Feedback.Text = entered.Supported ? "Coordinator recovery draft is ready." : entered.Detail;
+            }
+            finally { if (draft) openingChat = false; }
+        });
     }
 
     private async Task ControlSelectedWorkflowAsync(string action)

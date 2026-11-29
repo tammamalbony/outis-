@@ -162,6 +162,35 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(revoked.exception.status, 401)
         self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
 
+    def test_global_pause_and_owned_chat_recovery(self):
+        workflow = self.upload()["workflowId"]
+        chat = self.planning(workflow)
+        self.call(self.desktop, "dispatch_pause", {"paused": True})
+        self.assertTrue(self.call(self.desktop, "workflows", {})["dispatchPaused"])
+        self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "dispatch_pause", {"paused": False})
+        with self.assertRaises(v2.Rejected):
+            self.prepare(workflow, chat, "A_INITIALIZE")
+        self.call(self.desktop, "dispatch_pause", {"paused": False})
+        self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        pc = self.capture(workflow, chat, "A_INITIALIZE")
+        self.message(workflow, "INITIALIZATION_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc)
+        pc = self.capture(workflow, chat, "B_INSTRUCTIONS")
+        self.message(workflow, "INSTRUCTIONS_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],
+                     "instructionVersion": "1", "ready": True}, pc)
+        work = self.capture(workflow, chat, "C_WORK")
+        self.prepare(workflow, chat, "C_WORK")
+        body = {"workflowId": workflow, "conversationId": chat["conversationId"]}
+        recovery = self.call(self.desktop, "chat_recovery", body)
+        self.assertEqual([record["stage"] for record in recovery["records"]],
+                         ["A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK"])
+        self.assertEqual(recovery["records"][-1]["promptId"], work["promptId"])
+        self.assertTrue(all(record["responseRef"] for record in recovery["records"]))
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "chat_recovery", body)
+
     def test_duplicate_upload_restart_and_cross_client(self):
         key = self.key()
         first = self.upload(key=key)

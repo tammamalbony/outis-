@@ -15,7 +15,7 @@ type PageEvidence=Omit<WorkerPage,'tabId'>;
  * helper inside this function. Unknown provider markup fails closed.
  * The submit branch performs one click only, and never clears an existing draft.
  */
-async function pageOperation(expected:string, prompt:string|null, expiresAt:string):Promise<PageEvidence> {
+async function pageOperation(expected:string, prompt:string|null, expiresAt:string, draftOnly = false):Promise<PageEvidence> {
   const canonical=()=>location.origin==='https://chatgpt.com'&&!location.search&&!location.hash
     ? location.origin+(location.pathname==='/'?'/':location.pathname.replace(/\/$/,'')) : '';
   const visible=(e:HTMLElement|null)=>!!e&&e.getClientRects().length>0;
@@ -66,6 +66,11 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   }else if(input.isContentEditable){
     if(!document.execCommand('insertText',false,prompt))throw new Error('Could not insert prompt safely.');
   }else throw new Error('Unsupported composer.');
+  if(draftOnly){
+    if(canonical()!==expected||value(composer()).replace(/\r\n/g,'\n')!==prompt.replace(/\r\n/g,'\n'))
+      throw new Error('Could not verify the recovery draft.');
+    return snapshot();
+  }
   const deadline=Math.min(Date.now()+4000,Date.parse(expiresAt));
   while(Date.now()<deadline){
     if(canonical()!==expected||blocked()||stop()||snapshot().latestUserId!==before.latestUserId||
@@ -160,6 +165,28 @@ async function archiveExactPage(tabId:number,expectedUrl:string):Promise<{result
     throw new Error('ChatGPT archive result could not be verified.');
   return {result:value.result as 'ARCHIVED'|'PRESENT'|'UNCERTAIN',evidence:value.evidence};
 }
+export async function openChatRecoveryDraft(prompt:string):Promise<void>{
+  await requireAccess();
+  const tab=await browser.tabs.create({url:home});
+  const tabId=tab.id;
+  if(tabId===undefined||tab.incognito)throw new Error('Could not open a normal recovery tab.');
+  const timing=await loadTimingSettings(),deadline=Date.now()+timing.tabReadyTimeoutMs;
+  while(Date.now()<deadline){
+    const current=await browser.tabs.get(tabId);
+    if(current.status!=='complete'||current.pendingUrl){await wait(timing.pollIntervalMs);continue;}
+    if(current.url!==home||current.incognito)throw new Error('Recovery tab changed.');
+    const state=await inspect(tabId,home,null,'');
+    if(state.state==='BLOCKED'||state.draft)throw new Error('Recovery tab is blocked or has a draft.');
+    if(state.state==='NEW'){
+      await browser.scripting.executeScript({target:{tabId},func:pageOperation,
+        args:[home,prompt,new Date(deadline).toISOString(),true]});
+      return;
+    }
+    await wait(timing.pollIntervalMs);
+  }
+  throw new Error('A fresh ChatGPT composer was not available. Use Copy recovery instead.');
+}
+
 export const v2ChromeWorkerPort:WorkerBrowserPort={
   async prepare(command){
     await requireAccess();

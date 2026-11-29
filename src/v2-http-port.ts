@@ -43,7 +43,7 @@ async function readRecord(c:Credential,workflowId:string,kind:'PROMPT'|'RESPONSE
     if(fingerprintValue&&fingerprintValue!==page.fingerprint)throw new Error('Record fingerprint changed during read.');fingerprintValue=page.fingerprint;
     content+=page.content;if(new TextEncoder().encode(content).length>300_000)throw new Error('Server record exceeds the supported size.');
     if(page.nextOffset===null||page.nextOffset===undefined)break;
-    if(typeof page.nextOffset!=='number'||page.nextOffset!==offset+page.content.length)throw new Error('Invalid v2 record continuation.');offset=page.nextOffset;
+    if(typeof page.nextOffset!=='number'||page.nextOffset!==offset+Array.from(page.content).length)throw new Error('Invalid v2 record continuation.');offset=page.nextOffset;
   }
   if(await fingerprint(content)!==fingerprintValue)throw new Error('V2 record content fingerprint mismatch.');return {ref,kind,content,fingerprint:fingerprintValue};
 }
@@ -122,6 +122,26 @@ function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVer
     assignment,repository:typeof payload.repository==='string'?payload.repository:undefined,baseBranch:typeof payload.baseBranch==='string'?payload.baseBranch:undefined};
 }
 const leaseKey=(commandId:string,epoch:number)=>commandId+':lease:'+Math.floor(Date.now()/30_000)+':'+epoch;
+export async function workflowChatRecovery(workflowId:string,conversationId:string):Promise<string>{
+  const c=await credential();
+  const recovery=await request('chat_recovery',{workflowId,conversationId},c.token);
+  const sections:string[]=[];
+  for(const item of array(recovery.records).map(object)){
+    const prompt=await readRecord(c,workflowId,'PROMPT',string(item.promptId));
+    const response=typeof item.responseRef==='string'?await readRecord(c,workflowId,'RESPONSE',item.responseRef):undefined;
+    sections.push(`## ${string(item.stage)}
+${string(prompt.content)}${response?`
+
+Saved response:
+${string(response.content)}`:''}`);
+  }
+  if(!sections.length)throw new Error('No submitted chat records are available.');
+  return [`AgentSync recovery · workflow ${workflowId} · ${string(recovery.slot)} · agent ${string(recovery.agentId)}`,
+    `Active task: ${recovery.activeTaskId??'none recorded'}. Previous chat: ${recovery.providerReference??'none recorded'}.`,
+    'Use the saved records as history. Identify completed work and remaining steps. Do not re-execute the last command until its outcome is verified.',
+    ...sections].join('\n\n');
+}
+
 export const v2HttpPort:WorkerServerPort={
   async register(installationId){
     await restrictStorage();
@@ -144,7 +164,10 @@ export const v2HttpPort:WorkerServerPort={
     baseBranch:input.baseBranch,instructions:input.instructions,policy:{requirements:input.requirements,preferences:input.preferences,permissions:input.permissions,
       mergePolicy:input.mergePolicy,cleanupPolicy:input.cleanupPolicy,...(input.chromeProfile?{chromeProfile:input.chromeProfile}:{})}});return {workflowId:string(result.workflowId),duplicate:result.duplicate===true};},
   async listWorkflows(client){const c=await credential(client),result=await request('workflows',{},c.token);return array(result.workflows).map((value):WorkflowView=>{
-    const w=object(value);return {workflowId:string(w.workflowId),name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
+    const w=object(value),workflowId=string(w.workflowId);
+    const chats=array(w.chats??[]).map(object).map(chat=>({
+      conversationId:string(chat.conversationId),slot:string(chat.slot),url:string(chat.url)}));
+    return {workflowId,chats,name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
       ...(typeof w.activeTaskId==='string'?{activeTaskId:w.activeTaskId}:{}),...(typeof w.taskCount==='number'?{taskCount:version(w.taskCount)}:{}),
       ...(typeof w.completedTaskCount==='number'?{completedTaskCount:version(w.completedTaskCount)}:{}),
       ...(typeof w.progressPercent==='number'?{progressPercent:version(w.progressPercent)}:{})};});},
@@ -228,7 +251,7 @@ export const v2HttpPort:WorkerServerPort={
       decisionGrant=payload.blockerMessageId===command.blockerMessageId&&payload.continuationStage===command.stage&&payload.scope==='EXECUTION'&&
         corr.agentId===command.agentId&&corr.conversationId===command.conversationId&&corr.ownershipEpoch===command.ownershipEpoch&&
         corr.taskId===command.taskId&&corr.roundId===command.roundId&&corr.executionId===command.executionId&&
-        s.state==='EXECUTING_TASKS'&&prepared&&row.workflowId===command.workflowId&&row.currentOwnershipEpoch===command.ownershipEpoch;
+        s.dispatchPaused!==true&&s.state==='EXECUTING_TASKS'&&prepared&&row.workflowId===command.workflowId&&row.currentOwnershipEpoch===command.ownershipEpoch;
     }
     if(!row||row.workflowId!==command.workflowId||
       (action==='submit'&&row.dispatchAllowed!==true&&!decisionGrant)||

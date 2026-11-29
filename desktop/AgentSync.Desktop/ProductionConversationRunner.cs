@@ -1030,6 +1030,33 @@ internal sealed class ProductionConversationRunner
         await report("User decision recorded by server. Refresh for the next planning command.");
     }
 
+    internal async Task<string> BuildCoordinatorRecoveryAsync(string workflowId)
+    {
+        var status = await StatusAsync(workflowId);
+        var conversation = WorkflowV2Client.RequiredString(status, "coordinatorConversationId");
+        var state = await client.CallAsync("chat_recovery",
+            new { workflowId, conversationId = conversation }, cancellationToken);
+        var sections = new List<string>
+        {
+            $"AgentSync coordinator recovery | Workflow {workflowId} | Conversation {conversation}",
+            $"Current task: {ReadRecoveryText(state, "activeTaskId")}. Previous chat: {ReadRecoveryText(state, "providerReference")}.",
+            "Continue from the saved workflow state. Treat the previous command as historical until its outcome is verified."
+        };
+        foreach (var record in state.GetProperty("records").EnumerateArray())
+        {
+            var stage = WorkflowV2Client.RequiredString(record, "stage");
+            var prompt = await ReadWholeRecordAsync(workflowId, "PROMPT", WorkflowV2Client.RequiredString(record, "promptId"));
+            sections.Add($"## {stage}\n{prompt}");
+            if (record.TryGetProperty("responseRef", out var response) && response.ValueKind == JsonValueKind.String)
+                sections.Add("Saved response:\n" + await ReadWholeRecordAsync(workflowId, "RESPONSE", response.GetString()!));
+        }
+        if (sections.Count == 3) throw new IOException("No submitted coordinator messages are available.");
+        return string.Join("\n\n", sections);
+    }
+
+    private static string ReadRecoveryText(JsonElement record, string field) =>
+        record.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "none recorded";
+
     private async Task<string> ReadWholeRecordAsync(string workflowId, string kind, string reference)
     {
         var builder = new StringBuilder();
