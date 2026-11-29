@@ -7,6 +7,7 @@ namespace AgentSync.Desktop;
 
 public partial class MainWindow
 {
+    private bool repositoryTestVisible;
     private Uri? desktopRepositoryEndpoint;
     private string? desktopRepositoryRun;
     private JsonElement desktopRepositoryStatus;
@@ -157,7 +158,7 @@ public partial class MainWindow
 
     private void RenderDesktopRepositoryStatus()
     {
-        if (!workflowTestVisible || desktopRepositoryStatusView is null ||
+        if (!repositoryTestVisible || desktopRepositoryStatusView is null ||
             desktopRepositoryStart is null || desktopRepositoryCheck is null) return;
         var state = ReadText(desktopRepositoryStatus, "state");
         desktopRepositoryStatusView.Text = DesktopRepositorySummary();

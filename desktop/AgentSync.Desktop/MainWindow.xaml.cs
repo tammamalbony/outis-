@@ -60,6 +60,7 @@ public partial class MainWindow : Window
         chatAutoRun?.Cancel();
         current = name;
         workflowTestVisible = false;
+        repositoryTestVisible = false;
         RunButtons.Visibility = name == "Dashboard" ? Visibility.Collapsed : Visibility.Visible;
         updateTestStatus = null;
         updateTestOptions = null;

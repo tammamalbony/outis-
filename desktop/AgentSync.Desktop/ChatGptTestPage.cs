@@ -17,43 +17,50 @@ public partial class MainWindow
     {
         var navigation = new WrapPanel { Margin = new Thickness(0, 14, 0, 10) };
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var walkthrough = BuildChatTestWizard(true);
-        var diagnostics = new Expander
-        {
-            Header = "Live status and control detector",
-            Foreground = Ink,
-            Content = Stack(BuildChatTestLiveStatus(), BuildChatTestWizard(false))
-        };
-        var detailedTest = Stack(walkthrough, diagnostics);
+        var detailedTest = BuildChatTestWizard(true);
+        var (liveStatus, manualControls, diagnostics) = BuildChatTestTools();
+        var repository = new StackPanel();
         var workflow = new StackPanel();
-        var tabs = new[] { ("Detailed test", detailedTest), ("AgentSync 2 workflow", workflow) };
+        (string Title, UIElement View)[] tabs =
+        [
+            ("Detailed test", detailedTest),
+            ("Live status", liveStatus),
+            ("Manual controls", manualControls),
+            ("Control detector", Stack(diagnostics, BuildChatTestWizard(false))),
+            ("Repository test", repository),
+            ("AgentSync 2 workflow", workflow)
+        ];
         foreach (var (title, view) in tabs)
         {
             var button = new Button { Content = title, Margin = new Thickness(0, 0, 8, 5) };
             button.Click += (_, _) => Select(view);
             navigation.Children.Add(button);
         }
-        void Select(StackPanel view)
+        void Select(UIElement view)
         {
-            var showingWorkflow = view == workflow;
-            if (showingWorkflow) chatAutoRun?.Cancel();
-            workflowTestVisible = showingWorkflow;
+            if (ReferenceEquals(content.Content, view)) return;
+            chatAutoRun?.Cancel();
+            repositoryTestVisible = view == repository;
+            workflowTestVisible = view == workflow;
             content.Content = view;
-            if (showingWorkflow)
+
+            if (repositoryTestVisible)
             {
-                if (workflow.Children.Count == 0)
-                {
-                    ShowDesktopRepositoryTest(workflow);
-                    ShowWorkflowDashboard(workflow);
-                }
+                if (repository.Children.Count == 0) ShowDesktopRepositoryTest(repository);
                 else
                 {
                     RenderDesktopRepositoryStatus();
                     RenderRepositorySetupReport();
                 }
             }
+            if (workflowTestVisible)
+            {
+                if (workflow.Children.Count == 0) ShowWorkflowDashboard(workflow);
+                else _ = RefreshWorkflowsAsync(true);
+            }
+            PageScroll.ScrollToTop();
             for (var i = 0; i < tabs.Length; i++)
-                ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].Item2 == view ? "#193754" : "#242424");
+                ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].View == view ? "#193754" : "#242424");
         }
         Page.Children.Add(navigation);
         Page.Children.Add(content);
@@ -61,7 +68,7 @@ public partial class MainWindow
         RefreshLiveStatus();
     }
 
-    private UIElement BuildChatTestLiveStatus()
+    private (UIElement LiveStatus, UIElement ManualControls, UIElement Diagnostics) BuildChatTestTools()
     {
         var tiles = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
         var signals = new (string Label, string Icon, Func<DesktopChatAdapter.DesktopSignals, string> Read)[]
@@ -155,9 +162,10 @@ public partial class MainWindow
         updateTestOptions = update;
         var controlsCard = Card(Stack(ChatTestCaption("\uE713", "Controls"), options, BuildChatTestControls()), 14);
         controlsCard.Margin = new Thickness(0, 0, 0, 9);
-        var diagnosticsCard = Card(Stack(ChatTestCaption("\uE9D9", "Diagnostics"),
+        var diagnosticsCard = Card(Stack(ChatTestCaption("\uE9D9", "Control scan"),
             scanActions, diagnosticStatus, diagnostics), 14);
-        return Stack(live, controlsCard, diagnosticsCard);
+        diagnosticsCard.Margin = new Thickness(0, 0, 0, 9);
+        return (live, controlsCard, diagnosticsCard);
     }
 
     private UIElement BuildChatTestControls()

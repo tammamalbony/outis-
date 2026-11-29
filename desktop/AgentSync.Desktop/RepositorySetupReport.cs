@@ -61,7 +61,7 @@ public partial class MainWindow
 
     private void RenderRepositorySetupReport()
     {
-        if ((!workflowTestVisible && current != "Chat queue") || repositorySetupReportView is not { } view ||
+        if ((!repositoryTestVisible && current != "Chat queue") || repositorySetupReportView is not { } view ||
             repositorySetupReport is not { } report) return;
 
         var confirmed = report.Outcomes.Count(item => item.Status == "Confirmed");
