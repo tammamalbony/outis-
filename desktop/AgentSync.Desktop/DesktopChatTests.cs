@@ -318,11 +318,22 @@ internal static partial class DesktopChat
     internal static string? ReadComposerForCheck(AutomationElement control, AutomationElement window, out bool appendOnly)
     {
         var text = ReadComposer(control, out appendOnly);
-        // The composer shows Voice in its empty state even when UI Automation
-        // reports the visible placeholder as field text.
         if (text == "" || !HasComposerVoice(control, window)) return text;
+
+        // ValuePattern can expose a rotating hint where TextPattern exposes the
+        // editable document. Check both without erasing a draft or changing the clipboard.
+        if (!control.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
+            return text;
+        var editable = ((TextPattern)pattern).DocumentRange.GetText(-1);
+        if (!IsEmptyEditableComposer(editable)) return editable;
         appendOnly = true;
         return "";
+    }
+
+    internal static bool IsEmptyEditableComposer(string text)
+    {
+        return text.All(character => char.IsWhiteSpace(character) ||
+            character is '\u200B' or '\uFEFF');
     }
 
     internal static (bool Supported, string Detail) ReadCurrentComposer() =>

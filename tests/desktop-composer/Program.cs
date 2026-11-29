@@ -136,8 +136,12 @@ internal static class Program
             var composer = fields.Single();
             const string draft = "AgentSync composer test";
             Require(DesktopChat.ReadComposer(composer) == FixturePlaceholder, "Expected the exposed fixture placeholder.");
-            Require(DesktopChat.ReadComposerForCheck(composer, window, out var appendOnly) == "" && appendOnly,
-                "Voice should make an unknown placeholder read as empty and require append-only input.");
+            Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice alongside the ambiguous text.");
+            Require(DesktopChat.ReadComposerForCheck(composer, window, out var appendOnly) == FixturePlaceholder && !appendOnly,
+                "Voice must not override unfamiliar text actually present in the editable document.");
+            Require(DesktopChat.IsEmptyEditableComposer("\r\n\u200B") &&
+                !DesktopChat.IsEmptyEditableComposer(FixturePlaceholder),
+                "An independent editable-text read must distinguish padding from real content.");
             ((ValuePattern)composer.GetCurrentPattern(ValuePattern.Pattern)).SetValue("");
             Require(DesktopChat.ReadComposer(composer) == "", "Expected empty initial draft.");
             Require(DesktopChat.HasComposerVoice(composer, window), "Expected Voice for an empty composer.");
