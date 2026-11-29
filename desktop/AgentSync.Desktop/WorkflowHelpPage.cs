@@ -15,19 +15,25 @@ public partial class MainWindow
         var review = ColorBrush("#F8CE80");
         var complete = ColorBrush("#91DDA4");
         flow.Children.Add(WorkflowHelpNode("\uE898", chrome, "Chrome extension", "Submit a TODO",
-            "Pair Chrome with the local server, then upload the file from AgentSync 2 workflows. Each file gets its own workflow ID. The server queues the file if Desktop or the repository is busy."));
-        flow.Children.Add(WorkflowHelpArrow("Server assigns the workflow to Desktop"));
-        flow.Children.Add(WorkflowHelpNode("\uE8A7", desktop, "ChatGPT Desktop · Coordinator", "Plan and prepare the repository",
-            "Desktop starts the coordinator chat, verifies its identity and instructions, and records the ordered task list. The coordinator prepares the workflow branch and opens or finds its PR. The server checks the repository, base, head branch, and commit before releasing the first task."));
-        flow.Children.Add(WorkflowHelpArrow("Verified PR, task, and assigned A0 ID"));
-        flow.Children.Add(WorkflowHelpNode("\uE77B", chrome, "Chrome · A0 and A1–A5", "Run the current task",
-            "Chrome starts A0 with its identity and supervisor instructions. A0 gathers missing decisions from the user and plans worker assignments. Worker dispatch follows the server's accepted plan and dependencies. Unassigned workers are shown as skipped for the pass."));
-        flow.Children.Add(WorkflowHelpArrow("A0 report goes to Desktop · coordinator reply returns to A0", "\uE8AB"));
-        flow.Children.Add(WorkflowHelpNode("\uE8F1", review, "Chrome ↔ Server ↔ Desktop", "Review results and escalate blockers",
-            "A0 reports findings or asks the coordinator for help with work it cannot do in Chrome. Desktop opens the registered coordinator chat, records its reply, and Chrome delivers it to the registered A0 chat. Check the dashboard for each agent's state and the current task."));
-        flow.Children.Add(WorkflowHelpArrow("A0 sends Finish · coordinator reviews and returns the outcome"));
-        flow.Children.Add(WorkflowHelpNode("\uE73E", server, "Server and Chrome", "Confirm Finish and clean up",
-            "With the Delete task chats and archive coordinator policy, the server records task completion after A0 receives the approved Finish reply. Chrome deletes the task's verified, registered chats. The server waits for cleanup confirmation before advancing."));
+            "Pair Chrome with the local server and upload one TODO per workflow. The server assigns a workflow ID."));
+        flow.Children.Add(WorkflowHelpArrow("Waiting for available Desktop or repository capacity"));
+        flow.Children.Add(WorkflowHelpNode("\uE823", server, "Queued", "Wait for assignment",
+            "When capacity is already available, the server can assign the workflow immediately."));
+        flow.Children.Add(WorkflowHelpArrow("Desktop accepts the assignment"));
+        flow.Children.Add(WorkflowHelpNode("\uE8A7", desktop, "Planning", "Register the coordinator and build the task list",
+            "Desktop initializes the coordinator, checks its exact chat identity and acknowledgment, then sends its instructions. The coordinator converts the TODO into an ordered task list with dependencies."));
+        flow.Children.Add(WorkflowHelpArrow("Task list accepted"));
+        flow.Children.Add(WorkflowHelpNode("\uE8F1", desktop, "Repository setup", "Prepare and verify the pull request",
+            "The coordinator prepares the workflow branch and opens or finds the PR. The server verifies the repository, base, head branch, and commit. The first task is released only after verification."));
+        flow.Children.Add(WorkflowHelpArrow("Verified PR, active task, and assigned A0 ID"));
+        flow.Children.Add(WorkflowHelpNode("\uE77B", chrome, "Executing · active task", "Initialize A0 and run worker passes",
+            "Chrome starts A0 with its identity and supervisor instructions. A0 gathers decisions, scopes assignments, and follows dependencies. Accepted plans drive worker dispatch. Unassigned workers are shown as skipped for the pass."));
+        flow.Children.Add(WorkflowHelpArrow("Worker results and runtime blockers ↔ coordinator replies", "\uE8AB"));
+        flow.Children.Add(WorkflowHelpNode("\uE72C", review, "Executing · review loop", "Review the pass and decide what’s next",
+            "A0 can request another pass, ask the user for a decision, or send a report to the Desktop coordinator. Chrome delivers the captured coordinator reply to the registered A0 chat. Follow-up work returns to the same task."));
+        flow.Children.Add(WorkflowHelpArrow("Finish approved and delivered to A0"));
+        flow.Children.Add(WorkflowHelpNode("\uE73E", server, "Cleanup pending", "Record completion and clean up the task",
+            "With the Delete task chats and archive coordinator policy, Chrome deletes only the task’s verified registered chats. The server waits for cleanup confirmation before advancing. A blocked or unverified cleanup remains pending."));
         var outcomes = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
         flow.Children.Add(WorkflowHelpArrow("Cleanup confirmed"));
         var branches = new Grid { Height = 11 };
@@ -39,7 +45,7 @@ public partial class MainWindow
         branches.Children.Add(split);
         flow.Children.Add(branches);
         var more = Stack(WorkflowHelpArrow("Tasks remain"), WorkflowHelpNode("\uE72C", chrome, "Next task",
-            "Start a fresh A0", "The same coordinator stays linked. The next task starts in a fresh A0 chat with the previous summary."));
+            "Loop back to Executing", "A fresh A0 receives the next task and the previous summary. The same coordinator stays linked."));
         var done = Stack(WorkflowHelpArrow("Final task"), WorkflowHelpNode("\uE7B8", complete, "Workflow complete",
             "Archive the coordinator", "Desktop archives the exact coordinator chat. The server then marks the workflow complete."));
         more.Margin = new Thickness(0, 0, 5, 0);
@@ -47,7 +53,26 @@ public partial class MainWindow
         outcomes.Children.Add(more);
         outcomes.Children.Add(done);
         flow.Children.Add(outcomes);
-        DashboardSection(Page, "\uE8AB", "How workflows run", flow);
+        DashboardSection(Page, "\uE8AB", "Workflow lifecycle", flow);
+
+        var interruptions = new StackPanel { MaxWidth = 650 };
+        foreach (var (icon, state, reason, transition) in new[]
+        {
+            ("\uE946", "Waiting for user", "A decision blocks the current stage.",
+                "Record the decision to continue that stage."),
+            ("\uE769", "Paused", "A workflow was paused before the next dispatch.",
+                "Resume returns it to its previous stage. Pause all controls dispatch across workflows."),
+            ("\uE777", "Recovering", "A prompt, chat, or ownership claim needs reconciliation.",
+                "Verify what happened before resuming. Keep the saved evidence if delivery is uncertain."),
+            ("\uE71A", "Cancelled or failed", "The workflow was stopped or ended unsuccessfully.",
+                "Inspect the recorded state and errors in Dashboard.")
+        })
+        {
+            var node = WorkflowHelpNode(icon, review, state, reason, transition);
+            node.Margin = new Thickness(0, 0, 0, 8);
+            interruptions.Children.Add(node);
+        }
+        DashboardSection(Page, "\uE946", "When a workflow stops progressing", interruptions);
 
         var tips = Stack(
             WorkflowHelpTip("Track progress", "Open Dashboard to see the workflow, task list, percentage, agent states, and cleanup status."),
