@@ -42,6 +42,21 @@ export default function App(){
  const settingsLogs=[...errorLogs,...data.events.filter(item=>/ERROR|FAILED/.test(item.type)).map(item=>({createdAt:item.createdAt,message:`${item.type}${item.detail?`: ${item.detail}`:''}`,source:data.teams.find(record=>record.id===item.teamId)?.title??'Team event'}))].sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,100);
  const handlePermissionError=useCallback((message:string)=>setErrorLogs(saveErrorLog(message)),[]);
  async function run(fn:()=>Promise<unknown>,success?:string){setBusy(true);setError('');setNotice('');try{await fn();if(success)setNotice(success);}catch(e){const message=e instanceof Error?e.message:String(e);setError(message);setErrorLogs(saveErrorLog(message));}finally{setBusy(false);}}
+ useEffect(()=>{
+   const apply=(generation:unknown)=>{
+     if(typeof generation!=='string'||window.localStorage.getItem('agentsync.reset-generation')===generation)return;
+     window.localStorage.removeItem(themeKey);
+     window.localStorage.removeItem(errorLogKey);
+     window.localStorage.setItem('agentsync.reset-generation',generation);
+     window.location.reload();
+   };
+   const reset=(changes:Record<string,{newValue?:unknown}>,area:string)=>{
+     if(area==='local')apply(changes['agentsync.reset-generation']?.newValue);
+   };
+   browser.storage.onChanged.addListener(reset);
+   void browser.storage.local.get('agentsync.reset-generation').then(values=>apply(values['agentsync.reset-generation']));
+   return ()=>browser.storage.onChanged.removeListener(reset);
+ },[]);
  async function clearAllData(){await chatAdapter.disableA0Bridge();await chatAdapter.setPageStatusRailEnabled(false);await clearTimingSettings();await clearAllRepositoryWizardData();db.close();await db.delete();window.localStorage.removeItem(themeKey);window.localStorage.removeItem(errorLogKey);window.location.reload();}
  return <main data-theme={theme}><header className="brand-header"><div className="brand-lockup"><img src="/agentsync-icons/agentsync-128.png" alt=""/><div><p className="eyebrow">DEVELOPMENT CONTROL PLANE</p><h1>AgentSync <span>0.2</span></h1><p>Coordinate every chat. See work move.</p></div></div><button className="theme-toggle" type="button" aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} onClick={()=>setTheme(current=>{const next=current==='dark'?'light':'dark';window.localStorage.setItem(themeKey,next);return next;})}>{theme==='dark'?'☼':'◐'} <span>{theme==='dark'?'Light':'Dark'} mode</span></button></header>
  <nav className="app-tabs" role="tablist" aria-label="AgentSync sections">{([['guide','?','Quick guide'],['workspace','▦','Workspace'],['v2','⇄','AgentSync 2 workflows'],['github','◉','GitHub'],['chatgpt','✧','ChatGPT test wizard'],['status','●','Live status'],['bridge','⌘','Local MCP bridge'],['history','◷','History'],['permissions','◇','Permissions'],['timing','◴','Timing settings'],['settings','⚙','Settings']] as const).map(([id,icon,label])=><button key={id} type="button" role="tab" id={`tab-${id}`} aria-label={label} title={label} data-tooltip={label} aria-selected={activeTab===id} aria-controls={`panel-${id}`} onClick={()=>setActiveTab(id as typeof activeTab)}><span aria-hidden="true">{icon}</span></button>)}</nav>

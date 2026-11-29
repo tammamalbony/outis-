@@ -287,6 +287,16 @@ class Handler(BaseHTTPRequestHandler):
             items = [{"id": r[0], "kind": r[1], "name": r[2], "payload": json.loads(r[3]), "created_at": r[4]} for r in rows]
             self.send_json(200, {"items": items})
             return
+        if path == "/api/data/reset-generation":
+            origin = self.headers.get("Origin", "")
+            if origin and not self.is_extension_origin(origin):
+                self.send_json(403, {"error": "Local AgentSync client required"})
+                return
+            with connect() as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='data_reset_generation'").fetchone()
+                row = db.execute("SELECT generation FROM data_reset_generation WHERE id=1").fetchone() if exists else None
+            self.send_json(200, {"generation": row[0] if row else None})
+            return
         if path == "/api/local-workflows":
             origin = self.headers.get("Origin", "")
             if not self.local_host() or (origin and origin != f"http://{self.headers.get('Host')}"):
@@ -501,6 +511,27 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 code = mcp_server.rotate_extension_pairing_code()
                 self.send_json(200, {"code": code})
+                return
+            if path == "/api/data/reset-all":
+                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+                    self.send_json(403, {"error": "Reset requires the local Desktop app"})
+                    return
+                generation = os.urandom(16).hex()
+                with connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    legacy = {"workflow_batches", "workflow_desktop_chats", "workflow_repository_ready"}
+                    retained = {"v2_schema", "v2_clients", "v2_paired_extensions"}
+                    for table in sorted(tables):
+                        if table in DATA_TABLE_COLUMNS or table in legacy or (
+                            re.fullmatch(r"v2_[a-z_0-9]+", table) and table not in retained
+                        ):
+                            db.execute(f'DELETE FROM "{table}"')
+                    db.execute("CREATE TABLE IF NOT EXISTS data_reset_generation (id INTEGER PRIMARY KEY CHECK(id=1),generation TEXT NOT NULL)")
+                    db.execute("INSERT OR REPLACE INTO data_reset_generation VALUES(1,?)", (generation,))
+                    db.commit()
+                backup_current_database()
+                self.send_json(200, {"cleared": True})
                 return
             if path == "/api/data/clear":
                 origin = self.headers.get("Origin", "")

@@ -422,10 +422,34 @@ async function handleContinueA0Workflow(message:unknown,sender:BridgeSender){
 
 // V2 workflow state is separate from local Dexie teams.
 const v2Client=new ExtensionWorkflowClient(v2HttpPort);
+const resetGenerationKey='agentsync.reset-generation';
+async function applyDesktopReset():Promise<void>{
+  const response=await fetch('http://127.0.0.1:8765/api/data/reset-generation',{
+    cache:'no-store',signal:AbortSignal.timeout(4500)
+  });
+  if(response.status===404)return;
+  if(!response.ok)throw new Error('Could not check the Desktop reset state.');
+  const {generation}=await response.json() as {generation?:string};
+  if(!generation)return;
+  const values=await browser.storage.local.get(null);
+  if(values[resetGenerationKey]===generation)return;
+  await chatAdapter.disableA0Bridge();
+  await chatAdapter.setPageStatusRailEnabled(false);
+  await db.transaction('rw',db.tables,async()=>{
+    for(const table of db.tables)await table.clear();
+  });
+  const retained=new Set([localMcpTokenKey,'agentsync.localMcp.installation.v1',
+    'agentsync.v2.installation','agentsync.v2.client','agentsync.v2.credential']);
+  await browser.storage.local.remove(Object.keys(values).filter(key=>!retained.has(key)));
+  await browser.storage.session.clear();
+  await browser.storage.local.set({[resetGenerationKey]:generation});
+}
+
 let supervisorSync:Promise<void>|undefined;
 function synchronizeWorkflows():Promise<void>{
   if(supervisorSync)return supervisorSync;
   supervisorSync=(async()=>{
+    await applyDesktopReset();
     await v2Client.synchronize();
     const saved=await v2Client.cachedViews();
     for(const flow of saved?.workflows??[]){

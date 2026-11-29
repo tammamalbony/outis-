@@ -128,6 +128,8 @@ public partial class MainWindow : Window
             Feedback.Text = "Local server address updated.";
             RefreshLiveStatus();
         }, true));
+        Section("Clear AgentSync data", Text("Clear local Desktop records, server workflows and history, and extension data on its next sync.", 13, Muted),
+            Action("Clear all data", async () => await ClearAgentSyncDataAsync()));
     }
 
     private async void OpenNewChat()
