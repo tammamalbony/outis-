@@ -186,20 +186,24 @@ internal static partial class DesktopChatAdapter
                 }
             }
 
-            if (field is null ||
-                !field.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
+            if (field is null)
                 return "The ChatGPT search box could not be verified. Open Search and try again.";
 
-            var value = (ValuePattern)pattern;
-            if (value.Current.IsReadOnly)
-                return "The ChatGPT search box is read-only.";
-            try
+            if (SearchFieldMatches(field, query))
+                return OpenExactSearchResult(window, field, handle, query, verifyAbsence, requireUnique);
+
+            if (field.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
             {
-                value.SetValue(query);
-                if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
+                var value = (ValuePattern)pattern;
+                if (value.Current.IsReadOnly)
+                    return "The ChatGPT search box is read-only.";
+                try { value.SetValue(query); }
+                catch (InvalidOperationException) { }
+                field = FindChatSearchField(window) ?? field;
+                if (SearchFieldMatches(field, query))
                     return OpenExactSearchResult(window, field, handle, query, verifyAbsence, requireUnique);
             }
-            catch (InvalidOperationException) { }
+
             SetForegroundWindow(handle);
             field.SetFocus();
             Thread.Sleep(125);
@@ -217,8 +221,9 @@ internal static partial class DesktopChatAdapter
                 return "Windows did not deliver the search text. Try again.";
             for (var i = 0; i < 10; i++)
             {
-                if (string.Equals(value.Current.Value, query, StringComparison.Ordinal))
-                    return OpenExactSearchResult(window, field, handle, query, verifyAbsence, requireUnique);
+                var currentField = FindChatSearchField(window);
+                if (currentField is not null && SearchFieldMatches(currentField, query))
+                    return OpenExactSearchResult(window, currentField, handle, query, verifyAbsence, requireUnique);
                 Thread.Sleep(100);
             }
             return "Check the search field in ChatGPT Desktop.";
@@ -512,6 +517,17 @@ internal static partial class DesktopChatAdapter
              parent = TreeWalker.ControlViewWalker.GetParent(parent))
             if (parent.Equals(ancestor)) return true;
         return false;
+    }
+
+    private static bool SearchFieldMatches(AutomationElement field, string query)
+    {
+        if (field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
+            string.Equals(((ValuePattern)value).Current.Value, query, StringComparison.Ordinal))
+            return true;
+
+        return field.TryGetCurrentPattern(TextPattern.Pattern, out var text) &&
+            string.Equals(((TextPattern)text).DocumentRange.GetText(-1).TrimEnd('\r', '\n'), query,
+                StringComparison.Ordinal);
     }
 
     private static AutomationElement? FindChatSearchField(AutomationElement window)
