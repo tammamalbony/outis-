@@ -14,7 +14,7 @@ internal sealed record DesktopPromptCommand(
     string ConversationId, long OwnershipEpoch, long ExpectedVersion, string PromptId,
     DesktopPromptStage Stage, string ExactTitle, string Body, string Fingerprint,
     string? PreviousPrompt, string? PreviousResponse, string? ExpectedAcknowledgment,
-    string? TaskId, string? RoundId, string? ExecutionId);
+    string? TaskId, string? RoundId, string? ExecutionId, string? BlockerMessageId = null);
 
 internal sealed record DesktopPromptCheckpoint(DesktopPromptCommand Command, DesktopPromptPhase Phase,
     string? Response, string? ResponseFingerprint, DateTimeOffset? CapturedAt, string? ResponseRef);

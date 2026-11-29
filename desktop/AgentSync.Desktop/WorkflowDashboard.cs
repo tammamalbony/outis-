@@ -23,6 +23,7 @@ public partial class MainWindow
     private TextBox? workflowDetail;
     private TextBox? workflowCommands;
     private Button? runWorkflowCommand;
+    private Button? runA0ActiveTask;
     private PasswordBox? workflowEnrollment;
     private readonly List<Button> workflowActions = new();
     private bool updatingWorkflowSelector;
@@ -95,6 +96,9 @@ public partial class MainWindow
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
+        runA0ActiveTask = Action("Plan active task (A0)", async () => await RunSelectedA0ActiveTaskAsync());
+        runA0ActiveTask.Margin = new Thickness(0, 4, 6, 0);
+        buttons.Children.Add(runA0ActiveTask);
         reconcileWorkflowControl = Action("Reconcile pending control", async () => await RetrySelectedControlAsync());
         buttons.Children.Add(reconcileWorkflowControl);
         workflowDetail = Input("", "Server workflow status", true);
@@ -126,6 +130,8 @@ public partial class MainWindow
             });
         if (reconcileWorkflowControl is not null)
             reconcileWorkflowControl.IsEnabled = enabled && !workflowBusy && pendingWorkflowControl;
+        if (runA0ActiveTask is not null)
+            runA0ActiveTask.IsEnabled = enabled && !workflowBusy && selectedWorkflowState == "EXECUTING_TASKS";
     }
 
     private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action)
@@ -272,7 +278,7 @@ public partial class MainWindow
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "INITIALIZE_A0"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;
@@ -286,6 +292,25 @@ public partial class MainWindow
             catch (Exception error) when (error is not OutOfMemoryException)
             {
                 Feedback.Text = $"Workflow paused safely: {error.Message}";
+            }
+        });
+        await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task RunSelectedA0ActiveTaskAsync()
+    {
+        if (workflowBusy || selectedWorkflowId is not { } selected || selectedWorkflowState != "EXECUTING_TASKS") return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            var runner = new ProductionConversationRunner(client, async status =>
+            {
+                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
+                await Task.CompletedTask;
+            }, workflowShutdown.Token);
+            try { await runner.RunA0ActiveTaskPlanAsync(selected); }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Feedback.Text = $"A0 paused safely: {error.Message}";
             }
         });
         await RefreshWorkflowsAsync(true);

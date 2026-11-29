@@ -89,6 +89,20 @@ internal static class WorkflowPlanning
         return new(type, payload.Clone());
     }
 
+    internal static JsonElement? ParseBlocker(string raw)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("Blocker response too large.");
+        using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = doc.RootElement;
+        RejectDuplicateFields(root);
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var kind) ||
+            kind.ValueKind != JsonValueKind.String || kind.GetString() != "BLOCKER") return null;
+        Fields(root, ["type", "payload"]);
+        var payload = root.GetProperty("payload");
+        ValidateBlocker(payload);
+        return payload.Clone();
+    }
+
     private static void ValidateTasks(JsonElement payload, PlanningInput input)
     {
         Fields(payload, ["originalInputRef", "tasks"]);
@@ -189,5 +203,152 @@ internal static class WorkflowPlanning
         var strings = Array(value, minimum, maximum).Select(item => String(item, textLimit)).ToArray();
         if (unique && strings.Distinct(StringComparer.Ordinal).Count() != strings.Length)
             throw new IOException("Duplicate planning list value.");
+    }
+}
+
+// Validates the first A0 plan locally before creating a round reservation or worker command.
+// Server-side validation still owns IDs, dependencies, path scopes, and execution allocation.
+internal static class A0ExecutionPlan
+{
+    private static readonly string[] Slots = ["A1", "A2", "A3", "A4", "A5"];
+    internal static JsonElement? Parse(string raw, JsonElement task, string baseBranch)
+    {
+        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("A0 response exceeds the message limit.");
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String) return null;
+        if (type.GetString() != "EXECUTION_PLAN") return null;
+        Fields(root, ["type", "payload"]);
+        var plan = root.GetProperty("payload");
+        Fields(plan, ["taskId", "roundId", "strategy", "assignments"]);
+        if (Text(plan.GetProperty("taskId"), 200) != WorkflowV2Client.RequiredString(task, "taskId") ||
+            Text(plan.GetProperty("roundId"), 100) != "SERVER_ALLOCATED_ROUND_ID")
+            throw new IOException("A0 plan task/round identity mismatch.");
+        Text(plan.GetProperty("strategy"), 20000);
+        var assignments = plan.GetProperty("assignments");
+        if (assignments.ValueKind != JsonValueKind.Array || assignments.GetArrayLength() != Slots.Length)
+            throw new IOException("A0 plan must account for all five worker slots exactly once.");
+        var bySlot = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var assignment in assignments.EnumerateArray())
+        {
+            if (assignment.ValueKind != JsonValueKind.Object) throw new IOException("Invalid worker assignment.");
+            var slot = Text(assignment.GetProperty("agentSlot"), 2);
+            if (!Slots.Contains(slot, StringComparer.Ordinal) || !bySlot.TryAdd(slot, assignment))
+                throw new IOException("Worker slots must be unique A1–A5.");
+            var state = Text(assignment.GetProperty("status"), 20);
+            if (state == "NOT_REQUIRED")
+            {
+                Fields(assignment, ["agentSlot", "status"]);
+                continue;
+            }
+            if (state != "ASSIGNED") throw new IOException("Invalid worker assignment status.");
+            Fields(assignment, ["agentSlot", "status", "role", "scope", "workPrompt", "acceptanceCriteria", "deliverables"],
+                ["dependencies", "allowedFiles", "branch", "initializationPrompt", "instructionsPrompt"]);
+            Text(assignment.GetProperty("role"), 200);
+            Text(assignment.GetProperty("scope"), 4000);
+            Text(assignment.GetProperty("workPrompt"), 20000);
+            ValidateTextList(assignment.GetProperty("acceptanceCriteria"), 1, 100, 20000);
+            ValidateTextList(assignment.GetProperty("deliverables"), 1, 100, 20000);
+            string? branch = null;
+            foreach (var optionalText in new[] { "branch", "initializationPrompt", "instructionsPrompt" })
+                if (assignment.TryGetProperty(optionalText, out var value))
+                {
+                    var text = Text(value, optionalText == "branch" ? 200 : 20000);
+                    if (optionalText == "branch") branch = text;
+                }
+            if (branch is not null && branch.Equals(baseBranch, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Worker branch cannot equal the base branch.");
+            if (assignment.TryGetProperty("dependencies", out var dependencies))
+            {
+                if (dependencies.ValueKind != JsonValueKind.Array) throw new IOException("Invalid assignment dependencies.");
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var dependency in dependencies.EnumerateArray())
+                {
+                    var item = Text(dependency, 2);
+                    if (!Slots.Contains(item, StringComparer.Ordinal) || item == slot || !seen.Add(item))
+                        throw new IOException("Invalid or duplicate worker dependency.");
+                }
+            }
+            if (assignment.TryGetProperty("allowedFiles", out var files))
+            {
+                if (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() > 500)
+                    throw new IOException("Invalid worker file scope.");
+                var normalized = new List<string>();
+                foreach (var file in files.EnumerateArray())
+                {
+                    var path = Text(file, 1000);
+                    if (path.StartsWith('/') || path.Any(c => "\\:*?[]".Contains(c)) ||
+                        path.TrimEnd('/').Split('/').Any(part => part is "" or "." or ".."))
+                        throw new IOException("Worker file scopes must be safe repository-relative paths.");
+                    normalized.Add(path.TrimEnd('/').ToLowerInvariant());
+                }
+                if (normalized.Count > 0)
+                {
+                    if (string.IsNullOrWhiteSpace(branch))
+                        throw new IOException("File-writing workers require a separate non-base branch.");
+                }
+            }
+        }
+        if (bySlot.Count != Slots.Length) throw new IOException("Every A1–A5 slot must be included.");
+        var assignedSlots = bySlot.Where(pair => pair.Value.GetProperty("status").GetString() == "ASSIGNED")
+            .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var pair in bySlot.Where(pair => pair.Value.GetProperty("status").GetString() == "ASSIGNED"))
+            if (pair.Value.TryGetProperty("dependencies", out var deps) && deps.EnumerateArray().Any(d => !assignedSlots.Contains(d.GetString()!)))
+                throw new IOException("Dependencies must name assigned worker slots.");
+        ValidateAcyclic(bySlot, assignedSlots);
+        ValidateDisjointScopes(bySlot, assignedSlots);
+        return plan.Clone();
+    }
+
+    private static void ValidateAcyclic(Dictionary<string, JsonElement> bySlot, HashSet<string> assigned)
+    {
+        var completed = new HashSet<string>(StringComparer.Ordinal);
+        while (completed.Count < assigned.Count)
+        {
+            var ready = assigned.Where(slot => !completed.Contains(slot) &&
+                (!bySlot[slot].TryGetProperty("dependencies", out var deps) || deps.EnumerateArray().All(d => completed.Contains(d.GetString()!)))).ToArray();
+            if (ready.Length == 0) throw new IOException("Worker dependencies contain a cycle.");
+            completed.UnionWith(ready);
+        }
+    }
+
+    private static void ValidateDisjointScopes(Dictionary<string, JsonElement> bySlot, HashSet<string> assigned)
+    {
+        var scopes = new List<(string Slot, string Path)>();
+        foreach (var slot in assigned)
+        {
+            if (!bySlot[slot].TryGetProperty("allowedFiles", out var files)) continue;
+            foreach (var file in files.EnumerateArray().Select(value => Text(value, 1000).TrimEnd('/').ToLowerInvariant()))
+            {
+                foreach (var old in scopes)
+                    if (old.Slot != slot && (file == old.Path || file.StartsWith(old.Path + "/", StringComparison.Ordinal) ||
+                        old.Path.StartsWith(file + "/", StringComparison.Ordinal)))
+                        throw new IOException("Worker allowed-file scopes overlap.");
+                scopes.Add((slot, file));
+            }
+        }
+        var branches = assigned.Where(slot => bySlot[slot].TryGetProperty("branch", out _))
+            .Select(slot => Text(bySlot[slot].GetProperty("branch"), 200).ToLowerInvariant()).ToArray();
+        if (branches.Distinct(StringComparer.Ordinal).Count() != branches.Length)
+            throw new IOException("Worker branches must be unique.");
+    }
+
+    private static void ValidateTextList(JsonElement value, int min, int max, int textLimit)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() < min || value.GetArrayLength() > max)
+            throw new IOException("Invalid assignment list length.");
+        foreach (var item in value.EnumerateArray()) Text(item, textLimit);
+    }
+
+    private static string Text(JsonElement value, int max) => value.ValueKind == JsonValueKind.String &&
+        value.GetString() is { } text && !string.IsNullOrWhiteSpace(text) && text.Length <= max
+        ? text : throw new IOException("Invalid bounded A0 plan field.");
+
+    private static void Fields(JsonElement value, string[] required, string[]? optional = null)
+    {
+        if (value.ValueKind != JsonValueKind.Object || required.Any(key => !value.TryGetProperty(key, out _)) ||
+            value.EnumerateObject().Any(item => !required.Contains(item.Name) && !(optional?.Contains(item.Name) ?? false)))
+            throw new IOException("A0 plan has missing or unexpected fields.");
     }
 }

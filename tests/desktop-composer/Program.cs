@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -31,6 +32,8 @@ internal static class Program
         Require(DesktopChat.NewChatEvidence("New task", true, false, false, true, true) is null,
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
+        CheckA0PlanValidation();
+        CheckA0ExecutionContinuation();
         Require(DesktopChat.IsMatchingComposerHint("Custom new-chat hint\u200B", "", "Custom new-chat hint"),
             "An exposed composer description can identify an unfamiliar placeholder.");
         Require(!DesktopChat.IsMatchingComposerHint("Actual draft text", "", "Custom new-chat hint"),
@@ -218,6 +221,61 @@ internal static class Program
         Require(ProductionConversationRunner.Decide(submitted, stable with { ExactUniqueTitle = false }, stable) == ProductionRunnerDecision.Reconcile,
             "A title mismatch must require reconciliation and never authorize a resend.");
         Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
+    }
+
+    private static void CheckA0PlanValidation()
+    {
+        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\"}");
+        var assignments = new object[]
+        {
+            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Do assigned work",
+                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
+            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
+            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
+        };
+        var raw = JsonSerializer.Serialize(new { type = "EXECUTION_PLAN", payload = new
+        { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "One bounded worker", assignments } });
+        Require(A0ExecutionPlan.Parse(raw, taskDocument.RootElement, "main") is not null,
+            "A valid first-round plan should pass local schema and scope validation.");
+        var wrongTask = raw.Replace("task-1", "task-other", StringComparison.Ordinal);
+        RequireThrows(() => A0ExecutionPlan.Parse(wrongTask, taskDocument.RootElement, "main"),
+            "A plan for another task must be rejected before reservation.");
+        var badBranch = raw.Replace("agents/a1", "main", StringComparison.Ordinal);
+        RequireThrows(() => A0ExecutionPlan.Parse(badBranch, taskDocument.RootElement, "main"),
+            "A file-writing worker cannot target the base branch.");
+        Console.WriteLine("PASS A0 plan validation: active task correlation and isolated branch requirement.");
+    }
+
+    private static void CheckA0ExecutionContinuation()
+    {
+        const string command = """
+            {"kind":"EXECUTION_DECISION","dispatchAllowed":true,"payload":{"scope":"EXECUTION","continuationStage":"C_WORK",
+            "blockerMessageId":"blocker-1","selectedOptionId":"option-a","decision":"Use option A",
+            "blocker":{"question":"Need a choice","why":"Two supported approaches","options":[
+            {"optionId":"option-a","label":"A","consequence":"Use A"},{"optionId":"option-b","label":"B","consequence":"Use B"}],
+            "recommendedOptionId":"option-a","blockedScope":["planning"],"partialWork":"MUST_PAUSE"},
+            "correlation":{"agentId":"a0","conversationId":"conversation-1","ownershipEpoch":2,"taskId":"task-1"}}}
+            """;
+        using var document = JsonDocument.Parse(command);
+        Require(ProductionConversationRunner.SupportsExecutionContinuation(document.RootElement),
+            "A dispatchable exact A0 C_WORK decision continuation should be accepted.");
+        using var wrongStage = JsonDocument.Parse(command.Replace("C_WORK", "D_FOLLOW_UP", StringComparison.Ordinal));
+        Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongStage.RootElement),
+            "Worker-round continuation stages must remain gated.");
+        using var wrongOption = JsonDocument.Parse(command.Replace("\"selectedOptionId\":\"option-a\"", "\"selectedOptionId\":\"not-listed\"", StringComparison.Ordinal));
+        Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongOption.RootElement),
+            "A decision option absent from the exact blocker must be rejected.");
+        using var noDispatch = JsonDocument.Parse(command.Replace("\"dispatchAllowed\":true", "\"dispatchAllowed\":false", StringComparison.Ordinal));
+        Require(!ProductionConversationRunner.SupportsExecutionContinuation(noDispatch.RootElement),
+            "A server command without dispatch authorization must be rejected.");
+        Console.WriteLine("PASS A0 continuation: exact blocker option, live dispatch, task correlation, and C_WORK-only gate.");
+    }
+
+    private static void RequireThrows(Action action, string message)
+    {
+        try { action(); }
+        catch (Exception error) when (error is InvalidOperationException or System.IO.IOException or JsonException) { return; }
+        throw new InvalidOperationException(message);
     }
 
     private static void RunFixture()
