@@ -1,3 +1,4 @@
+import {normalizeCopiedJson} from './json-cleanup';
 import {browser} from 'wxt/browser';
 import {fingerprint} from './v2-worker-executor';
 import {localMcpTokenKey} from './local-mcp-client';
@@ -90,11 +91,11 @@ async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCo
   return {...command,promptId:string(result.ref),promptFingerprint:string(result.fingerprint),stateVersion:version(result.version)};
 }
 function parsePacket(body:string,expected:string):Json{
-  let parsed:unknown;try{parsed=JSON.parse(body);}catch{throw new Error('Worker response is not the required structured protocol packet.');}
+  let parsed:unknown;try{parsed=JSON.parse(normalizeCopiedJson(body));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
   const packet=object(parsed);if(packet.type!==expected)throw new Error('Worker response packet type does not match the server transition.');return object(packet.payload);
 }
 function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
-  const identity=`AgentSync worker ${c.agentSlot}; workflow ${c.workflowId}; task ${c.taskId}; execution ${c.executionId}; conversation ${c.conversationId}.`;
+  const identity=`AgentSync worker ${c.agentSlot}; agent ID ${c.agentId}; workflow ${c.workflowId}; task ${c.taskId}; execution ${c.executionId}; conversation ${c.conversationId}.`;
   if(stage==='A_INITIALIZE')return [identity,'Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.',
     'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'].join('\n\n');
   if(stage==='B_INSTRUCTIONS')return [identity,'A0 owns your assignment and user communication. Remain ready when a pass has no work for you. Start only when A0 dispatches a task whose prerequisites are satisfied.',
@@ -122,6 +123,15 @@ function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVer
     assignment,repository:typeof payload.repository==='string'?payload.repository:undefined,baseBranch:typeof payload.baseBranch==='string'?payload.baseBranch:undefined};
 }
 const leaseKey=(commandId:string,epoch:number)=>commandId+':lease:'+Math.floor(Date.now()/30_000)+':'+epoch;
+export async function submitA0Report(workflowId:string,raw:string):Promise<string>{
+  const c=await credential();
+  const cleaned=normalizeCopiedJson(raw);
+  const packet=object(JSON.parse(cleaned));
+  const key=await fingerprint(JSON.stringify([workflowId,packet]));
+  const result=await createMutation(c,'a0_report',key,{workflowId,packet,idempotencyKey:key});
+  return string(result.reportId);
+}
+
 export async function workflowChatRecovery(workflowId:string,conversationId:string):Promise<string>{
   const c=await credential();
   const recovery=await request('chat_recovery',{workflowId,conversationId},c.token);
@@ -167,7 +177,7 @@ export const v2HttpPort:WorkerServerPort={
     const w=object(value),workflowId=string(w.workflowId);
     const chats=array(w.chats??[]).map(object).map(chat=>({
       conversationId:string(chat.conversationId),slot:string(chat.slot),url:string(chat.url)}));
-    return {workflowId,chats,name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
+    return {workflowId,chats,...(w.a0Handoff?{a0Handoff:object(w.a0Handoff)}:{}),name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
       ...(typeof w.activeTaskId==='string'?{activeTaskId:w.activeTaskId}:{}),...(typeof w.taskCount==='number'?{taskCount:version(w.taskCount)}:{}),
       ...(typeof w.completedTaskCount==='number'?{completedTaskCount:version(w.completedTaskCount)}:{}),
       ...(typeof w.progressPercent==='number'?{progressPercent:version(w.progressPercent)}:{})};});},
@@ -295,7 +305,7 @@ export const v2HttpPort:WorkerServerPort={
       const p=parsePacket(capture.body,'INSTRUCTIONS_ACK');if(p.ready!==true||typeof p.instructionVersion!=='string'||!p.instructionVersion.trim())throw new Error('Instructions acknowledgment is incomplete.');
       type='INSTRUCTIONS_ACK';payload={agentId:command.agentId,conversationId:command.conversationId,instructionVersion:p.instructionVersion,ready:true};
     }else if(command.stage==='C_WORK'||command.stage==='D_FOLLOW_UP'){
-      let parsed:Json;try{parsed=object(JSON.parse(capture.body));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
+      let parsed:Json;try{parsed=object(JSON.parse(normalizeCopiedJson(capture.body)));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
       if(parsed.type==='BLOCKER'){
         payload=object(parsed.payload);type='BLOCKER';
       }else{

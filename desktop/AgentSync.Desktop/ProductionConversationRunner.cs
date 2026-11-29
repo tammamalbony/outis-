@@ -103,6 +103,11 @@ internal sealed class ProductionConversationRunner
             await RunArchiveAsync(command);
             return;
         }
+        if (kind == "COORDINATOR_REPOSITORY_SETUP")
+        {
+            await RunCoordinatorRepositorySetupAsync(command);
+            return;
+        }
         if (kind == "PLANNING_DECISION")
         {
             await RunPlanningDecisionAsync(command);
@@ -147,6 +152,48 @@ internal sealed class ProductionConversationRunner
         }
 
         await FinishPlanningAsync(command, owned, planning, instructions.Body, instructionCheckpoint.Response!, null);
+    }
+
+    private async Task RunCoordinatorRepositorySetupAsync(JsonElement command)
+    {
+        var owned = OwnedDesktopConversation.FromCommand(command);
+        var payload = command.GetProperty("payload");
+        var status = await StatusAsync(owned.WorkflowId);
+        var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(row =>
+            WorkflowV2Client.RequiredString(row, "conversationId") == owned.ConversationId);
+        var previousPrompt = await ReadWholeRecordAsync(owned.WorkflowId, "PROMPT", WorkflowV2Client.RequiredString(payload, "priorPromptId"));
+        var previousResponse = await ReadWholeRecordAsync(owned.WorkflowId, "RESPONSE", WorkflowV2Client.RequiredString(payload, "priorResponseRef"));
+        var scope = JsonSerializer.Serialize(new
+        {
+            repository = WorkflowV2Client.RequiredString(payload, "repository"),
+            baseBranch = WorkflowV2Client.RequiredString(payload, "baseBranch"),
+            headBranch = WorkflowV2Client.RequiredString(payload, "headBranch")
+        });
+        var prompt = """
+            Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.
+            Return one JSON object {"type":"REPOSITORY_SETUP","pullRequestNumber":123} or {"type":"BLOCKED","reason":"concrete blocker"}. Repository scope:
+            """ + "\n" + scope;
+        await report("Coordinator is preparing the repository and pull request.");
+        var checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), DesktopPromptStage.C_WORK,
+            prompt, null, previousPrompt, previousResponse, createChat: false);
+        var raw = checkpoint.Response?.Trim() ?? "";
+        if (raw.StartsWith("```", StringComparison.Ordinal) && raw.EndsWith("```", StringComparison.Ordinal))
+        {
+            var newline = raw.IndexOf('\n');
+            if (newline >= 0) raw = raw[(newline + 1)..^3].Trim();
+        }
+        using var response = JsonDocument.Parse(raw);
+        var packet = response.RootElement;
+        if (WorkflowV2Client.RequiredString(packet, "type") != "REPOSITORY_SETUP" ||
+            !packet.TryGetProperty("pullRequestNumber", out var pr) || !pr.TryGetInt32(out var number) || number < 1)
+            throw new IOException("Coordinator setup is blocked or missing the pull request number. Review its saved response.");
+        await client.CallAsync("coordinator_repository_setup", new
+        {
+            workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId, pullRequestNumber = number,
+            idempotencyKey = WorkflowV2Client.RequiredString(command, "commandId") + ":verify-setup"
+        }, cancellationToken);
+        await Acknowledge(command);
+        await report("Repository and pull request verified. The first task is queued for Chrome A0.");
     }
 
     internal static bool AllowsArchiveAttempt(JsonElement receipt, string operationId, string conversationId, long epoch) =>
@@ -1201,9 +1248,21 @@ internal sealed class ProductionConversationRunner
         OwnedDesktopConversation owned, bool initial)
     {
         ProductionChatObservation? previous = null;
+        var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (owned.Slot == "PLANNING" && DateTimeOffset.UtcNow >= nextRenewal)
+            {
+                var state = await StatusAsync(owned.WorkflowId);
+                await client.CallAsync("lease", new
+                {
+                    workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+                    ownershipEpoch = owned.OwnershipEpoch, action = "RENEW",
+                    expectedVersion = CurrentVersion(state), idempotencyKey = Guid.NewGuid().ToString("N")
+                }, cancellationToken);
+                nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
+            }
             var current = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
             if (!current.Readable || current.Draft is null) throw new IOException("ChatGPT observation is ambiguous; reconcile without resending.");
             if (!current.ExactUniqueTitle)

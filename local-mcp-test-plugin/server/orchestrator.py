@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from urllib.request import Request, urlopen
 
 
 class Rejected(Exception):
@@ -80,6 +81,8 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_conversations (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, agent_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, provider_ref TEXT UNIQUE, epoch INTEGER NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_prompts (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT, stage TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response_ref TEXT)",
     "CREATE TABLE IF NOT EXISTS v2_responses (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, prompt_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, provider_message_id TEXT, UNIQUE(prompt_id,fingerprint))",
+    "CREATE TABLE IF NOT EXISTS v2_a0_inbox (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_verified_repository_setup (workflow_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_repository_ready (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_round_reservations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_rounds (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL, state TEXT NOT NULL, plan_message_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(task_id,position))",
@@ -700,7 +703,7 @@ def store_record(db, client, w, body):
                     raise Rejected("FORBIDDEN", "agentId", "Planning agent cannot execute tasks", 403)
             else:
                 need(not set(corr) & {"taskId", "roundId", "executionId"}, "correlation", "Task not released")
-                need((a["slot"] == "PLANNING" and w["state"] == "PREPARING_TASK_LIST") or
+                need((a["slot"] == "PLANNING" and w["state"] in ("PREPARING_TASK_LIST", "REPOSITORY_PREFLIGHT")) or
                      (a["slot"] == "A0" and w["state"] in ("INITIALIZING_A0", "REPOSITORY_PREFLIGHT", "REPOSITORY_CLOSEOUT")),
                      "agentId", "Agent not active")
             if corr.get("blockerMessageId"):
@@ -1088,12 +1091,22 @@ def apply_message(db, client, body):
             db.execute("INSERT INTO v2_tasks VALUES(?,?,?,?,?,?)",
                        (tid, w["id"], i, key, encoded(task), "PENDING"))
         w = update(db, w, client["id"], "TASK_LIST_READY", "TASK_LIST_ACCEPTED", {"taskIds": ids})
-        a0 = create_agent(db, w["id"], client["id"], "A0")
-        w = update(db, w, client["id"], "INITIALIZING_A0", "A0_INITIALIZATION_QUEUED", a0)
-        enqueue(db, client["id"], w["id"], "INITIALIZE_A0", {"workflowId": w["id"], **a0,
-                "repository": w["repository"], "baseBranch": w["base_branch"],
-                "promptProtocol": prompt_protocol(w["id"], "A0", "Execute accepted tasks and supervise workers")})
-        result = {"taskIds": ids, "taskCount": len(ids), "a0": a0}
+        paired = db.execute("SELECT 1 FROM v2_paired_extensions WHERE client_id=?", (w["uploader"],)).fetchone()
+        if paired:
+            w = update(db, w, client["id"], "REPOSITORY_PREFLIGHT", "COORDINATOR_REPOSITORY_SETUP_QUEUED", {})
+            enqueue(db, client["id"], w["id"], "COORDINATOR_REPOSITORY_SETUP", {
+                "workflowId": w["id"], "agentId": a["id"], "conversationId": c["id"], "ownershipEpoch": c["epoch"],
+                "repository": w["repository"], "baseBranch": w["base_branch"], "headBranch": f"agentsync/{w['id']}",
+                "priorPromptId": prompt["id"], "priorResponseRef": prompt["response_ref"],
+            })
+            result = {"taskIds": ids, "taskCount": len(ids)}
+        else:
+            a0 = create_agent(db, w["id"], client["id"], "A0")
+            w = update(db, w, client["id"], "INITIALIZING_A0", "A0_INITIALIZATION_QUEUED", a0)
+            enqueue(db, client["id"], w["id"], "INITIALIZE_A0", {"workflowId": w["id"], **a0,
+                    "repository": w["repository"], "baseBranch": w["base_branch"],
+                    "promptProtocol": prompt_protocol(w["id"], "A0", "Execute accepted tasks and supervise workers")})
+            result = {"taskIds": ids, "taskCount": len(ids), "a0": a0}
     elif kind == "BLOCKER":
         c, a = owned_conversation(db, client, w, corr)
         need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId", "blockerMessageId"},
@@ -1441,7 +1454,8 @@ def tracking_view(db, w):
              for t in db.execute("SELECT * FROM v2_tasks WHERE workflow_id=? ORDER BY position", (workflow_id,))]
     complete = sum(t["state"] == "COMPLETED" for t in tasks)
     current = active_task_row(db, w)
-    return {**snapshot(w), "name": json.loads(original["body"])["name"] if original else w["repository"],
+    repository_setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (workflow_id,)).fetchone()
+    return {**snapshot(w), "repositorySetup": json.loads(repository_setup["body"]) if repository_setup else None, "name": json.loads(original["body"])["name"] if original else w["repository"],
             "extensionInstallation": pairing["pairing_installation"] if pairing else uploader["installation"] if uploader else None,
             "chromeProfile": json.loads(w["context"]).get("policy", {}).get("chromeProfile"),
             "coordinatorConversationId": coordinator["id"] if coordinator else None,
@@ -1524,7 +1538,104 @@ def claim_initialization(db, client, body):
     return {"version": w["version"], "ownershipEpoch": epoch}
 
 
+def verify_coordinator_pull_request(repository, base_branch, head_branch, number):
+    need(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
+         "repository", "Expected a GitHub owner/repository")
+    try:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "AgentSync"}
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = Request(f"https://api.github.com/repos/{repository}/pulls/{number}", headers=headers)
+        with urlopen(request, timeout=8) as response:
+            pr = json.loads(response.read(1024 * 1024))
+        base, head = pr["base"], pr["head"]
+        head_commit = head["sha"]
+        need(pr["state"] == "open" and pr["number"] == number and
+             base["repo"]["full_name"].casefold() == repository.casefold() and
+             head["repo"]["full_name"].casefold() == repository.casefold() and
+             base["ref"] == base_branch and head["ref"] == head_branch and
+             re.fullmatch(r"[0-9a-f]{40}", head_commit),
+             "pullRequest", "PR repository, branches, or commit do not match the workflow", "CONFLICT", 409)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Rejected("UNAVAILABLE", "pullRequest", "GitHub PR verification unavailable", 503) from None
+    return {"repository": repository, "baseBranch": base_branch, "headBranch": head_branch,
+            "headCommit": head_commit, "pullRequestNumber": number,
+            "pullRequestUrl": f"https://github.com/{repository}/pull/{number}", "verifiedAt": now()}
+
+
+def complete_coordinator_setup(db, client, body):
+    fields(body, ("workflowId", "promptId", "pullRequestNumber", "idempotencyKey"))
+    w = member(db, client, body["workflowId"], desktop=True)
+    prior = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (w["id"],)).fetchone()
+    if prior:
+        saved = json.loads(prior["body"])
+        need(saved["pullRequestNumber"] == body["pullRequestNumber"], "pullRequestNumber", "A different PR was already verified",
+             "CONFLICT", 409)
+        return saved
+    need(not dispatch_paused(db) and w["state"] == "REPOSITORY_PREFLIGHT", "workflowId", "Repository setup is not active",
+         "CONFLICT", 409)
+    queued = db.execute("SELECT body FROM v2_commands WHERE workflow_id=? AND kind='COORDINATOR_REPOSITORY_SETUP'",
+                        (w["id"],)).fetchone()
+    need(queued, "workflowId", "Coordinator setup command required")
+    command = json.loads(queued["body"])
+    prompt = db.execute("""SELECT id,response_ref FROM v2_prompts WHERE id=? AND conversation_id=?
+        AND stage='C_WORK' AND state='RESPONSE_CAPTURED'""", (body["promptId"], command["conversationId"])).fetchone()
+    need(prompt and prompt["id"] != command["priorPromptId"] and no_active_prompts(db, w["id"]),
+         "promptId", "Captured coordinator setup response required", "CONFLICT", 409)
+    number = body["pullRequestNumber"]
+    need(type(number) is int and 0 < number <= 2147483647, "pullRequestNumber", "Invalid PR number")
+    captured = db.execute("SELECT body FROM v2_responses WHERE id=? AND prompt_id=?", (prompt["response_ref"], prompt["id"])).fetchone()
+    try:
+        raw = captured["body"].strip() if captured else ""
+        raw = re.sub(r"^\x60{3}(?:json)?[ \t]*\n(.*)\n\x60{3}$", r"\1", raw, flags=re.IGNORECASE | re.DOTALL)
+        report = json.loads(raw)
+    except ValueError:
+        report = None
+    need(isinstance(report, dict) and report.get("type") == "REPOSITORY_SETUP" and
+         type(report.get("pullRequestNumber")) is int and report["pullRequestNumber"] == number,
+         "promptId", "PR number must match the captured coordinator report", "CONFLICT", 409)
+    result = verify_coordinator_pull_request(w["repository"], w["base_branch"], command["headBranch"], number)
+    db.execute("INSERT INTO v2_verified_repository_setup VALUES(?,?)", (w["id"], encoded(result)))
+    w = activate_cursor(db, w, client["id"])
+    task = active_task_row(db, w)
+    a0 = create_agent(db, w["id"], w["uploader"], "A0")
+    enqueue(db, w["uploader"], w["id"], "A0_TASK_HANDOFF", {
+        "workflowId": w["id"], **a0, "taskId": task["id"], "task": json.loads(task["body"]), "repositorySetup": result,
+    })
+    event(db, w, client["id"], "COORDINATOR_REPOSITORY_SETUP_VERIFIED", result)
+    return result
+
+
+def accept_a0_report(db, client, body):
+    fields(body, ("workflowId", "packet", "idempotencyKey"))
+    w = member(db, client, body["workflowId"])
+    need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+    task = active_task_row(db, w)
+    packet = body["packet"]
+    fields(packet, ("type", "workflowId", "taskId", "agentId", "summary"), ("evidence",))
+    a0 = db.execute("SELECT id FROM v2_agents WHERE workflow_id=? AND slot='A0' AND client_id=?",
+                    (w["id"], client["id"])).fetchone()
+    need(w["state"] == "EXECUTING_TASKS" and task and a0 and packet["workflowId"] == w["id"] and
+         packet["taskId"] == task["id"] and packet["agentId"] == a0["id"],
+         "packet", "Report does not match the active task and Chrome A0", "CONFLICT", 409)
+    need(packet["type"] in ("A0_TO_COORDINATOR", "A0_FINISH"), "packet.type", "Unsupported A0 report")
+    string(packet["summary"], "packet.summary", 12000)
+    entries = packet.get("evidence", [])
+    need(isinstance(entries, list) and len(entries) <= 20, "packet.evidence", "Expected up to 20 evidence strings")
+    for entry in entries:
+        string(entry, "packet.evidence", 1000)
+    report_id = uid()
+    db.execute("INSERT INTO v2_a0_inbox VALUES(?,?,?,?)", (report_id, w["id"], task["id"], encoded(packet)))
+    event(db, w, client["id"], "A0_REPORT_RECEIVED", {"reportId": report_id, "type": packet["type"]})
+    return {"reportId": report_id}
+
+
 def run(db, client, operation, body):
+    if operation == "a0_report":
+        return accept_a0_report(db, client, body)
+    if operation == "coordinator_repository_setup":
+        return complete_coordinator_setup(db, client, body)
     if operation == "dispatch_pause":
         fields(body, ("paused",))
         need(client["kind"] == "DESKTOP", "actor", "Desktop required", "FORBIDDEN", 403)
@@ -1566,6 +1677,10 @@ def run(db, client, operation, body):
         for w in rows:
             item = tracking_view(db, w)
             if client["kind"] == "EXTENSION":
+                handoff = db.execute("""SELECT body FROM v2_commands WHERE workflow_id=? AND client_id=?
+                    AND kind='A0_TASK_HANDOFF' ORDER BY rowid DESC LIMIT 1""", (w["id"], client["id"])).fetchone()
+                if handoff and w["state"] == "EXECUTING_TASKS" and not dispatch_paused(db):
+                    item["a0Handoff"] = json.loads(handoff["body"])
                 item["chats"] = [{"conversationId": c["id"], "slot": c["slot"], "url": c["provider_ref"]}
                                  for c in db.execute("""SELECT c.id,c.provider_ref,a.slot FROM v2_conversations c
                                      JOIN v2_agents a ON a.id=c.agent_id
@@ -1591,7 +1706,9 @@ def run(db, client, operation, body):
         for c in rows:
             state, kind = c["workflow_state"], c["kind"]
             payload = json.loads(c["body"])
-            eligible = ((kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
+            eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
+                        (kind == "A0_TASK_HANDOFF" and state == "EXECUTING_TASKS") or
+                        (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
                         (kind == "USER_DECISION_REQUIRED" and state == "WAITING_FOR_USER") or
                         (kind == "EXECUTION_DECISION" and state == "EXECUTING_TASKS") or
                         (kind == "WORKER_DECISION" and state == "EXECUTING_TASKS") or
@@ -1676,6 +1793,9 @@ def run(db, client, operation, body):
             result = {**tracking_view(db, w), "dispatchPaused": dispatch_paused(db), "agents": [{"agentId": a["id"], "slot": a["slot"], "state": a["state"],
                     "conversationId": a["conversation_id"], "ownershipEpoch": a["epoch"],
                     "leaseExpired": a["expires"] < time.time()} for a in agents]}
+            if client["id"] == w["desktop"]:
+                result["a0Inbox"] = [{"reportId": r["id"], **json.loads(r["body"])} for r in db.execute(
+                    "SELECT id,body FROM v2_a0_inbox WHERE workflow_id=? ORDER BY rowid DESC LIMIT 10", (w["id"],))]
             task = active_task_row(db, w)
             if task:
                 result["activeTaskId"] = task["id"]
@@ -1795,7 +1915,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

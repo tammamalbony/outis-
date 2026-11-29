@@ -162,6 +162,56 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(revoked.exception.status, 401)
         self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
 
+    def test_paired_first_task_waits_for_verified_coordinator_repository_setup(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+            db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
+            db.execute("INSERT INTO extension_sessions VALUES (?,?)", ("installed", v2.digest("paired-token")))
+            db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("installed", "a" * 32))
+            db.commit()
+        paired = v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32)
+        uploaded = self.upload(actor=paired)
+        wid = uploaded["workflowId"]
+        planning = self.ready_planning(wid)
+        self.message(wid, "TASK_LIST_SUBMITTED", {"originalInputRef": uploaded["originalInputRef"], "tasks": [{
+            "sourceTaskKey": "one", "title": "First", "description": "First task", "dependencies": [],
+            "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": [],
+            "repositoryContext": {"repository": "owner/repo", "baseBranch": "main"}
+        }]}, planning)
+        self.assertEqual(self.status(wid)["state"], "REPOSITORY_PREFLIGHT")
+        self.assertEqual(self.call(paired, "commands", {})["commands"], [])
+        self.assertEqual(self.status(wid)["agents"][0]["slot"], "PLANNING")
+        owned = {key: planning[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        prompt, packet = self.prepare(wid, owned, "C_WORK")
+        self.message(wid, "PROMPT_SUBMISSION", packet, prompt)
+        self.message(wid, "PROMPT_SUBMISSION", {**packet, "submissionState": "CONFIRMED"}, prompt)
+        recorded = self.mutate(wid, "record", kind="RESPONSE",
+                               content='{"type":"REPOSITORY_SETUP","pullRequestNumber":42}', correlation=prompt)
+        self.message(wid, "AGENT_RESPONSE", {"promptId": prompt["promptId"], "agentId": owned["agentId"],
+                     "conversationId": owned["conversationId"], "responseRef": recorded["ref"],
+                     "responseFingerprint": recorded["fingerprint"], "complete": True, "capturedAt": v2.now()}, prompt)
+        request = {"workflowId": wid, "promptId": prompt["promptId"], "pullRequestNumber": 42,
+                   "idempotencyKey": self.key()}
+        with patch.object(v2, "verify_coordinator_pull_request", side_effect=v2.Rejected("CONFLICT", "pullRequest", "Mismatch")):
+            with self.assertRaises(v2.Rejected):
+                self.call(self.desktop, "coordinator_repository_setup", request)
+        self.assertEqual(self.call(paired, "commands", {})["commands"], [])
+        verified = {"pullRequestNumber": 42, "headCommit": "a" * 40, "headBranch": f"agentsync/{wid}"}
+        with patch.object(v2, "verify_coordinator_pull_request", return_value=verified) as verify:
+            self.call(self.desktop, "coordinator_repository_setup", request)
+            self.call(self.desktop, "coordinator_repository_setup", request)
+            verify.assert_called_once_with("owner/repo", "main", f"agentsync/{wid}", 42)
+        handoffs = self.call(paired, "commands", {})["commands"]
+        self.assertEqual([item["kind"] for item in handoffs], ["A0_TASK_HANDOFF"])
+        handoff = handoffs[0]["payload"]
+        self.assertEqual(handoff["repositorySetup"], verified)
+        self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
+        report = {"type": "A0_FINISH", "workflowId": wid, "taskId": handoff["taskId"],
+                  "agentId": handoff["agentId"], "summary": "Awaiting review"}
+        self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
+        self.assertEqual(self.status(wid)["a0Inbox"][0]["type"], "A0_FINISH")
+        self.assertEqual(self.status(wid)["state"], "EXECUTING_TASKS")
+
     def test_global_pause_and_owned_chat_recovery(self):
         workflow = self.upload()["workflowId"]
         chat = self.planning(workflow)

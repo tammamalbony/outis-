@@ -353,6 +353,11 @@ public partial class MainWindow
             $"Extension installation  {ReadText(snapshot, "extensionInstallation") ?? "Unknown"}",
             $"Coordinator  {ReadText(snapshot, "coordinatorChat") ?? "Awaiting chat registration"}"
         };
+        if (snapshot.TryGetProperty("repositorySetup", out var setup) && setup.ValueKind == JsonValueKind.Object)
+            lines.Add($"Verified pull request  {ReadText(setup, "pullRequestUrl")} | {ReadText(setup, "headBranch")}");
+        if (snapshot.TryGetProperty("a0Inbox", out var inbox) && inbox.ValueKind == JsonValueKind.Array)
+            foreach (var message in inbox.EnumerateArray())
+                lines.Add($"A0 inbox  {ReadText(message, "type")} | {ReadText(message, "summary")}");
         if (snapshot.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
         {
             var position = 0;
@@ -384,7 +389,7 @@ public partial class MainWindow
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;
@@ -397,7 +402,7 @@ public partial class MainWindow
     private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
     {
         var command = commands.EnumerateArray().FirstOrDefault(item =>
-            ReadText(item, "kind") == "PREPARE_TASK_LIST" &&
+            ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP") &&
             ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
             (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
         if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)

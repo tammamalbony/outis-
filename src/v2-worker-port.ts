@@ -35,6 +35,7 @@ export interface WorkflowView {
   taskCount?: number;
   completedTaskCount?: number;
   progressPercent?: number;
+  a0Handoff?: Record<string, unknown>;
   chats?: {conversationId:string;slot:string;url:string}[];
   blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];
 }

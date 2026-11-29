@@ -36,3 +36,7 @@ The separate **ChatGPT test > Repository test** tab generates a TODO from AgentS
 Use **Pause all workflows** or **Resume all workflows** to control new server dispatch. ChatGPT can finish responses it is already generating. A workflow paused individually stays paused when global dispatch resumes. The Chrome Workspace has separate controls for local batches.
 
 Use **Copy coordinator recovery** or **Open coordinator recovery draft** to recover saved initialization, instructions, the last confirmed command and available replies. Chrome has corresponding controls for its saved chats. A recovery draft opens in a fresh ChatGPT composer for review. It does not register that new chat as the workflow's replacement.
+
+For workflows submitted by a paired Chrome profile, Desktop runs a separate coordinator repository-and-PR prompt after planning. The server checks the open PR against the exact GitHub repository, base and workflow branch before Chrome shows **Open first task in A0**. For private repositories, provide a GitHub credential with pull request read access in the local server process environment as GH_TOKEN or GITHUB_TOKEN.
+
+Chrome includes the installed A0 supervisor instructions in the first-task draft. **Send A0 report** accepts cleaned JSON for coordinator reports and Finish requests and stores it in the Desktop workflow inbox. Opening the first-task draft and reporting from Chrome are manual actions in this build. A recorded Finish request does not perform task completion or chat cleanup.
