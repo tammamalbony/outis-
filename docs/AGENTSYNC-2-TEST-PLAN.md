@@ -112,8 +112,8 @@ Agent 1 also passed Python compilation, authenticated HTTP heartbeat, MCP dispat
 
 - No live Chrome/ChatGPT, provider recovery, real archive, or external repository closeout was executed. The full multi-client, multi-workflow A–E scenario remains unverified.
 - Desktop implements planning, active task plans, blocker decisions, D_FOLLOW_UP/FOLLOW_UP_PLAN, and E_FINISH/TASK_COMPLETE after validating worker results and latest finish IDs across rounds. It pauses before dispatch until the trusted local preflight gate runs; task cursor advancement remains behind trusted local `verify-task`. TASK_FAILED and Desktop-owned cleanup remain absent, and exact chat-title rename requires the operator.
-- Extension worker lifecycle, simulated uncertain-send recovery, worker blocker continuation, and owner/epoch-gated ARCHIVE cleanup are implemented. The observed worker journal is simulated/in-memory; live provider identity, response capture, archive UI, and real cross-process crash recovery remain unverified. Extension repository closeout remains unsupported.
-- Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Execution-stage blocker handling and independent truth verification for external evidence are incomplete.
+- Extension worker lifecycle, simulated uncertain-send recovery, worker blocker continuation, and owner/epoch-gated ARCHIVE cleanup are implemented. The production worker journal uses Chrome local storage. The recovery fixture substitutes an in-memory journal. Live provider identity, response capture, archive UI, and real cross-process crash recovery remain unverified. Extension repository closeout remains unsupported.
+- Server manual preflight/task verification and closeout authorization remain operator gates. MCP is hidden by default; if enabled, its token is process-bound and not bound to a particular A0 conversation. Cleanup supports authorized ARCHIVE only, with no automatic uncertainty resolution. Selected execution-stage blocker continuations are covered. Independent verification of external evidence remains incomplete, and archive authorization does not check the uploaded cleanup policy.
 - Therefore Phases 12–13 and the overall definition of done remain **PARTIAL / NOT COMPLETE**. The component commits are available for review on separate branches and the integration branch; no merge to `main` is authorized by this work.
 
 ### Subsequent interface review and targeted additions
@@ -138,3 +138,19 @@ These suites were run after the component branches were committed and integrated
 Remaining test gaps: production A0/Desktop workflow with trusted preflight, real provider UI identities, actual closeout/repository mutations, cleanup against controlled real chats, cross-process crash recovery, and HTTP/MCP-to-Chrome end-to-end. The worker test uses simulated browser/server ports and an in-memory journal that survives executor recreation only; it does not prove crash durability or provider behavior. Do not promote these cases to PASS from this branch alone.
 
 Interface concern reviewed: server-reserved IDs, scoped actor identity, owner epochs, lease grants, and observed conversation references are wired through the extension adapter and Desktop API. The code-level checks pass on the integrated branch; real HTTP/MCP conversations and UI actions remain unverified. No shared protocol schemas were modified during component integration.
+
+## Phase audit rerun
+
+On November 28, 2026, the audit used clean integration checkout `5908ba9eeee41072488fe94aadae7f67c05513d9` on Windows with Node 22.17.0, pnpm 11.25.0, Python 3.13.5, jsonschema 4.26.0 and .NET SDK 10.0.404. The server suites used disposable SQLite stores. The four pinned workstream tips were verified as descendants of the documented base and ancestors of the audit head.
+
+| Command | Observed result |
+|---|---|
+| `pnpm install --frozen-lockfile` | Passed |
+| `python -m unittest discover -s tests/agentsync2 -v` | 18/18, including 9 schema and 9 dispatcher tests |
+| `python -m unittest discover -s local-mcp-test-plugin/server -p test_orchestrator.py -v` | 10/10 |
+| `node --experimental-transform-types --test tests/agentsync2/worker-recovery.test.mjs` | 8/8 simulated cases |
+| `dotnet build desktop/AgentSync.Desktop/AgentSync.Desktop.csproj` | Passed with zero warnings and errors |
+| `dotnet run --project tests/desktop-composer/DesktopComposer.Check.csproj` | Passed on the fixture |
+| `pnpm verify` | **Failed** at the manifest audit. Its 84 standalone, 6 parser and 11 database tests, TypeScript check and production build all passed. |
+
+The built manifest declares mandatory `storage`, `alarms` and `http://127.0.0.1:8765/*` in addition to the permissions allowed by the current audit. Release verification remains open pending reconciliation of the permission contract with the actual runtime needs. No live service, chat or external repository operations were exercised in this rerun.
