@@ -87,7 +87,9 @@ Codex integrated the four component branches on the separate `agentsync2/integra
 | Server | `agentsync2/server-orchestrator` | `c14ad694152a3e64ac00c3759ec150ef5f519717` |
 | Extension | `agentsync2/extension-workers` | `7abf648c1e8d288a391180680d2c92981730965d` |
 | Desktop | `agentsync2/desktop-orchestration` | `ac52f317e991894b061ec91a804886c782b96975` |
-| QA | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` before the final integration evidence update |
+| QA test authoring | `agentsync2/integration-qa` | `ea615d95112268d9e76dca3ed675ea3cdf50626b` (QA-only commit before Codex integration merges) |
+
+Integrated review branch head after the final evidence update: `897b666a99cbf2d640399448f1f0ae78b03c1056`.
 
 The following checks passed on the integrated tree unless otherwise noted:
 
