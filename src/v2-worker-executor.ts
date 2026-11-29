@@ -20,6 +20,7 @@ export interface WorkerJournal {
   tabId?: number;
   url?: string;
   baselineUserId?: string;
+  intendedAt?: string;
   candidate?: {replyId: string; fingerprint: string; observedAt: string};
   submission?: SubmissionEvidence;
   capture?: RawCapture;
@@ -85,6 +86,7 @@ export class WorkerExecutor {
       let j=await this.journal.get(c.promptId);
       if(j && commandIdentity(j.command)!==commandIdentity(c)) throw new Error('Conflicting prompt replay; do not operate chat.');
       if(j?.phase==='ACKED') return;
+      if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
       const other=(await this.journal.list()).find(item=>item.command.conversationId===c.conversationId &&
         item.command.promptId!==c.promptId && item.phase!=='ACKED');
       if(other) throw new Error('Previous conversation command is unresolved.');
@@ -102,7 +104,8 @@ export class WorkerExecutor {
       if(j.phase==='PREPARED'){
         await authorize('submit');
         // Persist the server intent before opening a tab or touching the composer.
-        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.command.leaseExpiresAt},c.promptId+':intent');
+        if(!j.intendedAt){j.intendedAt=new Date().toISOString();await save();}
+        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt},c.promptId+':intent');
         j.phase='OPENING';await save();
         const target=await this.browser.prepare(c);
         j.tabId=target.tabId;j.url=target.url;
@@ -143,6 +146,7 @@ export class WorkerExecutor {
           await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
           j.phase='CONFIRMED';await save();
         }
+        if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
         if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
           if(j.candidate){delete j.candidate;await save();}
           return;
