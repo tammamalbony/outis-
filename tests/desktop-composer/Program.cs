@@ -48,6 +48,10 @@ internal static class Program
             "An explicitly selected Chat mode should identify ChatGPT when its workspace switcher is hidden.");
         Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,
             "An unidentified workspace and mode must block workflow initialization.");
+        Require(DesktopChat.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed,
+            requireKnownWorkspace: false).Ready, "Detailed Test should accept a verified blank composer without the workspace and mode labels.");
+        Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed,
+            requireKnownWorkspace: false).Ready, "Detailed Test should reject the Codex workspace.");
         Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Workspace = "Codex" }, detailed).Ready,
             "A known Codex workspace must block workflow initialization.");
         Require(!DesktopChat.EvaluateNewView(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, detailed).Ready,

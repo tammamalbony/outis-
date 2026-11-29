@@ -9,18 +9,20 @@ internal static partial class DesktopChat
         snapshot.Window == "Detected" &&
         (snapshot.Workspace == "ChatGPT" || snapshot.Workspace == "Unknown" && snapshot.Mode is ("Chat" or "Work"));
 
-    internal static (bool Ready, string Result) CheckNewView()
+    internal static (bool Ready, string Result) CheckNewView(bool requireKnownWorkspace = true)
     {
         var snapshot = DesktopChat.Observe();
         var check = DesktopChatLifecycle.CheckNewChat(snapshot.Conversation, DesktopChat.ReadComposerStatus());
-        return EvaluateNewView(snapshot, check);
+        return EvaluateNewView(snapshot, check, requireKnownWorkspace);
     }
 
     internal static (bool Ready, string Result) EvaluateNewView(
-        DesktopChat.DesktopSignals snapshot, (bool Ready, string Result) detailedCheck)
+        DesktopChat.DesktopSignals snapshot, (bool Ready, string Result) detailedCheck, bool requireKnownWorkspace = true)
     {
         var stop = snapshot.Controls.GetValueOrDefault("Stop") ?? "Unknown";
-        var ready = detailedCheck.Ready && IsChatWorkspace(snapshot) && stop == "Not detected";
+        var workspaceReady = IsChatWorkspace(snapshot) ||
+            (!requireKnownWorkspace && snapshot.Window == "Detected" && snapshot.Workspace == "Unknown");
+        var ready = detailedCheck.Ready && workspaceReady && stop == "Not detected";
         return (ready, $"{detailedCheck.Result} Window: {snapshot.Window}. Workspace: {snapshot.Workspace}. Mode: {snapshot.Mode}. Stop: {stop}.");
     }
 

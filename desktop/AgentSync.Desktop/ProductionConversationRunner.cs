@@ -1077,7 +1077,7 @@ internal sealed class ProductionConversationRunner
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
             await report("Detecting an empty new composer using the Detailed test checks.");
-            var check = await DesktopChatAutoRun.Check(DesktopChat.CheckNewView,
+            var check = await DesktopChatAutoRun.Check(() => DesktopChat.CheckNewView(),
                 TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (check is not { Ready: true })
