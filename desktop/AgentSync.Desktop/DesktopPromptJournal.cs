@@ -158,9 +158,15 @@ internal static class DesktopPromptRecovery
             : now.ExactUniqueTitle && Same(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
         if (!verifiedTarget || !now.Idle || submitted) return DesktopPromptObservation.Reconcile;
         if (now.Draft.Length == 0) return DesktopPromptObservation.ReadyForDraft;
-        return journal.Phase == DesktopPromptPhase.DraftIntended && Same(now.Draft, command.Body)
+        return journal.Phase == DesktopPromptPhase.DraftIntended && SameDraft(now.Draft, command.Body)
             ? DesktopPromptObservation.DraftPresent : DesktopPromptObservation.Reconcile;
     }
+
+    // A TextPattern document can expose a synthetic final paragraph break.
+    // For single-line prompts, preserve every other character.
+    internal static bool SameDraft(string? actual, string expected) =>
+        Same(actual, expected) || actual is not null && !expected.Contains('\n') &&
+        (Same(actual, expected + "\n") || string.Equals(actual, expected + "\r", StringComparison.Ordinal));
 
     // Deliberately stricter than the test wizard's whitespace-collapsing comparison. Ambiguous
     // accessibility readback blocks automation; it cannot silently change code or JSON in a prompt.

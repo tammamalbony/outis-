@@ -1222,8 +1222,8 @@ internal sealed class ProductionConversationRunner
             if (decision == ProductionRunnerDecision.PrepareDraft)
             {
                 var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
-                if (!entered.Supported || !await Task.Run(() => ReadExactDraft(body), cancellationToken))
-                    throw new IOException("Prompt draft did not pass exact readback. Review the ChatGPT composer; it was not sent.");
+                if (!await Task.Run(() => ReadExactDraft(body), cancellationToken))
+                    throw new IOException($"Prompt draft did not pass exact readback. {entered.Detail} It was not sent.");
             }
             else if (decision != ProductionRunnerDecision.SubmitOnce)
                 throw new IOException("The owned ChatGPT conversation is not uniquely verified and ready. Draft was preserved; reconcile in the UI.");
@@ -1367,7 +1367,7 @@ internal sealed class ProductionConversationRunner
     private static bool ReadExactDraft(string expected)
     {
         var read = DesktopChatAdapter.ReadCurrentComposer();
-        return read.Supported && DesktopPromptRecovery.Same(read.Detail, expected);
+        return read.Supported && DesktopPromptRecovery.SameDraft(read.Detail, expected);
     }
 
     private static bool ReadSubmission(string expected)
