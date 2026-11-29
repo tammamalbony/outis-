@@ -46,7 +46,7 @@ function commandIdentity(c: PromptCommand): string {
     c.conversationId,c.agentSlot,c.stage,c.ownerClientId,c.ownershipEpoch,c.promptFingerprint,c.prompt,c.instructionVersion,c.blockerMessageId]);
 }
 function assertCommand(c: PromptCommand, client: ClientIdentity) {
-  if (c.ownerClientId !== client.clientId || !/^A[1-5]$/.test(c.agentSlot) ||
+  if (c.ownerClientId !== client.clientId || !/^A[0-5]$/.test(c.agentSlot) ||
       !['A_INITIALIZE','B_INSTRUCTIONS','C_WORK','D_FOLLOW_UP','E_FINISH'].includes(c.stage) ||
       !Number.isSafeInteger(c.ownershipEpoch) || c.ownershipEpoch < 1 ||
       !Number.isSafeInteger(c.stateVersion) || c.stateVersion < 0 ||
@@ -90,9 +90,11 @@ export class WorkerExecutor {
       if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
       // A following server command proves that the prior structured transition
       // committed, even if the browser journal was interrupted before its ACK write.
-      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'){
+      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||(c.agentSlot==='A0'&&c.stage==='C_WORK')){
         for(const prior of await this.journal.list()){
-          const followsInit=c.stage==='B_INSTRUCTIONS'&&prior.command.conversationId===c.conversationId&&prior.command.stage==='A_INITIALIZE';
+          const followsInit=prior.command.conversationId===c.conversationId&&
+            (c.stage==='B_INSTRUCTIONS'&&prior.command.stage==='A_INITIALIZE'||
+             c.agentSlot==='A0'&&c.stage==='C_WORK'&&prior.command.stage==='B_INSTRUCTIONS');
           const followsWork=c.stage==='E_FINISH'&&prior.command.conversationId===c.conversationId&&prior.command.executionId===c.executionId&&
             (prior.command.stage==='C_WORK'||prior.command.stage==='D_FOLLOW_UP');
           if(!followsInit&&!followsWork||prior.phase==='ACKED')continue;
@@ -186,7 +188,7 @@ export class WorkerExecutor {
       if(j.phase==='ACCEPTED'){
         // A/B share one server delivery command. Keep it outstanding after A so
         // the server-authorized B_INSTRUCTIONS stage can be delivered next.
-        if(c.stage!=='A_INITIALIZE'){
+        if(c.stage!=='A_INITIALIZE'&&!(c.agentSlot==='A0'&&c.stage==='B_INSTRUCTIONS')){
           await this.server.ackCommand(client,c,c.commandId+':ack');
           j.phase='ACKED';await save();
         }

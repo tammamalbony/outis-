@@ -28,6 +28,9 @@ public partial class MainWindow
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
     private TextBlock? workflowTracking;
+    private Panel? workflowOverview;
+    private bool workflowOverviewBusy;
+    private readonly HashSet<string> expandedWorkflowStatus = [];
     private TextBox? workflowCommands;
     private Button? runWorkflowCommand;
     private Button? runA0ActiveTask;
@@ -40,7 +43,7 @@ public partial class MainWindow
     {
         workflowTimer.Tick += async (_, _) =>
         {
-            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshDesktopRepositoryTest());
+            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest());
         };
         Loaded += async (_, _) =>
         {
@@ -80,6 +83,9 @@ public partial class MainWindow
             Action("Refresh", async () => await RefreshWorkflowsAsync(true)),
             Action("Pause all workflows", async () => await SetGlobalDispatchPauseAsync(true)),
             Action("Resume all workflows", async () => await SetGlobalDispatchPauseAsync(false)));
+
+        workflowOverview = new StackPanel();
+        Section(target, "All workflow and agent status", workflowOverview);
 
         workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
         workflowSelector.SelectionChanged += async (_, _) =>
@@ -191,6 +197,7 @@ public partial class MainWindow
                 throw new IOException("Command list contract unavailable.");
             if (WorkflowDashboardVisible && dispatchPauseStatus is not null)
                 dispatchPauseStatus.Text = IsTrue(pending, "dispatchPaused") ? "All workflow dispatch paused" : "Workflow dispatch enabled";
+            _ = RefreshWorkflowOverviewAsync();
             if (!dispatchPauseBusy && await TryStartCoordinatorAsync(client, commands))
             {
                 pending = await client.CommandsAsync(workflowShutdown.Token);
@@ -339,6 +346,61 @@ public partial class MainWindow
         await RefreshWorkflowsAsync(true);
     }
 
+    private async Task RefreshWorkflowOverviewAsync()
+    {
+        if (workflowOverviewBusy || !WorkflowDashboardVisible || workflowOverview is not { } overview ||
+            workflowClient is not { Registered: true } client || workflowShutdown.IsCancellationRequested) return;
+        workflowOverviewBusy = true;
+        try
+        {
+            var result = await client.WorkflowsAsync(workflowShutdown.Token);
+            if (!WorkflowDashboardVisible || workflowOverview != overview || workflowClient != client) return;
+            var rows = result.GetProperty("workflows").EnumerateArray();
+            overview.Children.Clear();
+            foreach (var row in rows)
+            {
+                var id = WorkflowV2Client.RequiredString(row, "workflowId");
+                var title = ReadText(row, "name") ?? id;
+                var state = ReadText(row, "state");
+                var progress = row.GetProperty("progressPercent").GetInt32();
+                var expand = new Expander { Header = $"{title} | {state} | {progress}%", Foreground = Ink,
+                    Content = Text($"{id}{Environment.NewLine}{FormatAgentTracking(row)}", 13, Ink),
+                    IsExpanded = expandedWorkflowStatus.Contains(id) };
+                expand.Expanded += (_, _) => expandedWorkflowStatus.Add(id);
+                expand.Collapsed += (_, _) => expandedWorkflowStatus.Remove(id);
+                overview.Children.Add(expand);
+            }
+            if (overview.Children.Count == 0) overview.Children.Add(Text("No workflows registered.", 13, Muted));
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (WorkflowDashboardVisible && workflowOverview == overview && !workflowShutdown.IsCancellationRequested)
+            {
+                overview.Children.Clear();
+                overview.Children.Add(Text("Workflow status unavailable.", 13, Muted));
+            }
+        }
+        finally { workflowOverviewBusy = false; }
+    }
+
+    private static string FormatAgentTracking(JsonElement workflow)
+    {
+        if (!workflow.TryGetProperty("agentTracking", out var agents) || agents.ValueKind != JsonValueKind.Array)
+            return "Agent status unavailable";
+        var lines = new List<string>();
+        foreach (var agent in agents.EnumerateArray())
+        {
+            var slot = ReadText(agent, "slot");
+            var label = slot == "PLANNING" ? "Coordinator" : slot;
+            var state = ReadText(agent, "state");
+            var detail = ReadText(agent, "assignment") == "NOT_REQUIRED" ? "Skipped this pass" :
+                ReadText(agent, "outcome") ?? ReadText(agent, "promptState") ?? state;
+            var contact = state == "NOT_INITIALIZED" ? "" : IsTrue(agent, "connected") ? " | Connected" : " | Offline";
+            lines.Add($"{label}  {detail}{contact}");
+        }
+        return string.Join(Environment.NewLine, lines);
+    }
+
     private static string FormatWorkflowTracking(string id, JsonElement snapshot)
     {
         var active = ReadText(snapshot, "activeTaskId");
@@ -368,6 +430,7 @@ public partial class MainWindow
             }
             if (position == 0) lines.Add("Awaiting task list");
         }
+        lines.Add(FormatAgentTracking(snapshot));
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -389,7 +452,7 @@ public partial class MainWindow
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;
@@ -402,7 +465,7 @@ public partial class MainWindow
     private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
     {
         var command = commands.EnumerateArray().FirstOrDefault(item =>
-            ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP") &&
+            ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT") &&
             ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
             (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
         if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)

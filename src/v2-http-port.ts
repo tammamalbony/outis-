@@ -1,3 +1,4 @@
+import supervisorSkill from '../.agents/skills/agentsync-supervisor/SKILL.md?raw';
 import {normalizeCopiedJson} from './json-cleanup';
 import {browser} from 'wxt/browser';
 import {fingerprint} from './v2-worker-executor';
@@ -14,7 +15,7 @@ function string(value:unknown):string{if(typeof value!=='string'||!value.trim())
 function version(value:unknown):number{if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0)throw new Error('Invalid v2 state version.');return value;}
 function array(value:unknown):unknown[]{if(!Array.isArray(value))throw new Error('Invalid v2 server list.');return value;}
 function correlation(c:PromptCommand){return {agentId:c.agentId,conversationId:c.conversationId,ownershipEpoch:c.ownershipEpoch,
-  promptId:c.promptId,taskId:c.taskId,roundId:c.roundId,executionId:c.executionId,...(c.blockerMessageId?{blockerMessageId:c.blockerMessageId}:{})};}
+  promptId:c.promptId,taskId:c.taskId,...(c.agentSlot==='A0'?{}:{roundId:c.roundId,executionId:c.executionId}),...(c.blockerMessageId?{blockerMessageId:c.blockerMessageId}:{})};}
 async function restrictStorage(){
   const storage=browser.storage.local as typeof browser.storage.local&{setAccessLevel?:(settings:{accessLevel:'TRUSTED_CONTEXTS'})=>Promise<void>};
   if(!storage.setAccessLevel)throw new Error('This Chrome version cannot restrict credential storage.');
@@ -87,7 +88,7 @@ async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCo
   const key=command.commandId+':prompt:'+command.stage+':'+command.executionId;
   const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'PROMPT',content:command.prompt,
     idempotencyKey:key,correlation:{agentId:command.agentId,conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,
-      taskId:command.taskId,roundId:command.roundId,executionId:command.executionId,...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage});
+      taskId:command.taskId,...(command.agentSlot==='A0'?{}:{roundId:command.roundId,executionId:command.executionId}),...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage});
   return {...command,promptId:string(result.ref),promptFingerprint:string(result.fingerprint),stateVersion:version(result.version)};
 }
 function parsePacket(body:string,expected:string):Json{
@@ -95,6 +96,14 @@ function parsePacket(body:string,expected:string):Json{
   const packet=object(parsed);if(packet.type!==expected)throw new Error('Worker response packet type does not match the server transition.');return object(packet.payload);
 }
 function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
+  if(c.agentSlot==='A0'){
+    const identity=`AgentSync A0 · workflow ${c.workflowId} · task ${c.taskId} · agent ${c.agentId} · conversation ${c.conversationId}.`;
+    if(stage==='A_INITIALIZE')return identity+' Initialize and wait. Return {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}.';
+    if(stage==='B_INSTRUCTIONS')return [identity,supervisorSkill,'Acknowledge instructions with {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-supervisor-1","ready":true}}. Wait for the task.'].join('\n\n');
+    return [identity,'Verified task and repository context:',JSON.stringify(c.assignment),
+      'Inspect the task for blockers. Ask the user any necessary decisions in one batch, or report readiness.',
+      'To notify Desktop, reply with one JSON object {"type":"A0_TO_COORDINATOR","workflowId":"exact ID","taskId":"exact ID","agentId":"exact ID","summary":"report","evidence":[]}. Use A0_FINISH instead only when requesting Finish.'].join('\n\n');
+  }
   const identity=`AgentSync worker ${c.agentSlot}; agent ID ${c.agentId}; workflow ${c.workflowId}; task ${c.taskId}; execution ${c.executionId}; conversation ${c.conversationId}.`;
   if(stage==='A_INITIALIZE')return [identity,'Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.',
     'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'].join('\n\n');
@@ -123,6 +132,14 @@ function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVer
     assignment,repository:typeof payload.repository==='string'?payload.repository:undefined,baseBranch:typeof payload.baseBranch==='string'?payload.baseBranch:undefined};
 }
 const leaseKey=(commandId:string,epoch:number)=>commandId+':lease:'+Math.floor(Date.now()/30_000)+':'+epoch;
+export async function relayA0Reply(workflowId:string,raw:string):Promise<void>{
+  let packet:unknown;
+  try{packet=JSON.parse(normalizeCopiedJson(raw));}catch{return;}
+  if(!packet||typeof packet!=='object'||Array.isArray(packet))return;
+  const type=(packet as Json).type;
+  if(type==='A0_TO_COORDINATOR'||type==='A0_FINISH')await submitA0Report(workflowId,raw);
+}
+
 export async function submitA0Report(workflowId:string,raw:string):Promise<string>{
   const c=await credential();
   const cleaned=normalizeCopiedJson(raw);
@@ -177,7 +194,7 @@ export const v2HttpPort:WorkerServerPort={
     const w=object(value),workflowId=string(w.workflowId);
     const chats=array(w.chats??[]).map(object).map(chat=>({
       conversationId:string(chat.conversationId),slot:string(chat.slot),url:string(chat.url)}));
-    return {workflowId,chats,...(w.a0Handoff?{a0Handoff:object(w.a0Handoff)}:{}),name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
+    return {workflowId,chats,coordinatorReplies:array(w.coordinatorReplies??[]).map(object).map(r=>({reportId:string(r.reportId),summary:string(r.summary)})),...(w.a0Handoff?{a0Handoff:object(w.a0Handoff)}:{}),name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
       ...(typeof w.activeTaskId==='string'?{activeTaskId:w.activeTaskId}:{}),...(typeof w.taskCount==='number'?{taskCount:version(w.taskCount)}:{}),
       ...(typeof w.completedTaskCount==='number'?{completedTaskCount:version(w.completedTaskCount)}:{}),
       ...(typeof w.progressPercent==='number'?{progressPercent:version(w.progressPercent)}:{})};});},
@@ -188,11 +205,19 @@ export const v2HttpPort:WorkerServerPort={
     for(const raw of array(history.commands)){const row=object(raw);
       if(row.kind==='WORKER_DECISION'&&row.acknowledged!==true&&!seen.has(String(row.commandId))){commandRows.push(row);seen.add(String(row.commandId));}}
     for(const raw of commandRows){
-      const row=object(raw);if(row.kind!=='WORKER_ASSIGNMENT'&&row.kind!=='WORKER_FINISH'&&row.kind!=='WORKER_DECISION')continue;const payload=object(row.payload);if(payload.workflowId!==row.workflowId)continue;
+      let row=object(raw);const isA0=row.kind==='A0_TASK_HANDOFF';if(!isA0&&row.kind!=='WORKER_ASSIGNMENT'&&row.kind!=='WORKER_FINISH'&&row.kind!=='WORKER_DECISION')continue;let payload=object(row.payload);if(payload.workflowId!==row.workflowId)continue;
+      if(isA0&&row.reclaimable===true){
+        const key=string(row.commandId)+':claim:'+version(payload.ownershipEpoch);
+        await mutate(c,'claim_initialization',key,{workflowId:string(row.workflowId),commandId:string(row.commandId),idempotencyKey:key});
+        const updated=await request('commands',{limit:10},c.token);
+        const claimed=array(updated.commands).map(object).find(item=>item.commandId===row.commandId);
+        if(!claimed)continue;
+        row=claimed;payload=object(row.payload);
+      }
       const s=await status(c,string(row.workflowId));const agents=array(s.agents).map(object),agent=agents.find(a=>a.agentId===payload.agentId);if(!agent)continue;
       const owned=array(s.ownedConversations).map(object).find(v=>v.conversationId===payload.conversationId);if(!owned)continue;
       const prior=array(owned.prompts).map(object);
-      const execution=array(s.executions).map(object).find(x=>x.executionId===payload.executionId);
+      const execution=array(s.executions??[]).map(object).find(x=>x.executionId===payload.executionId);
       if(execution?.outcome&&execution.outcome!=='WORK_COMPLETE')continue;
       const isFinish=row.kind==='WORKER_FINISH',isDecision=row.kind==='WORKER_DECISION';
       const decisionCorrelation=isDecision?object(payload.correlation):undefined;
@@ -201,14 +226,14 @@ export const v2HttpPort:WorkerServerPort={
         decisionCorrelation?.ownershipEpoch!==payload.ownershipEpoch||decisionCorrelation?.taskId!==payload.taskId||
         decisionCorrelation?.roundId!==payload.roundId||decisionCorrelation?.executionId!==payload.executionId||
         typeof payload.blockerMessageId!=='string'))continue;
-      const assignment=isFinish?(payload.promptProtocol&&typeof payload.promptProtocol==='object'?object(payload.promptProtocol):{}):
+      const assignment=isA0?{agentSlot:'A0',task:payload.task,repositorySetup:payload.repositorySetup}:isFinish?(payload.promptProtocol&&typeof payload.promptProtocol==='object'?object(payload.promptProtocol):{}):
         isDecision?{agentSlot:agent.slot,role:agent.slot,scope:payload.blocker,decision:payload.decision,selectedOptionId:payload.selectedOptionId}:object(payload.assignment);
-      const stage=isFinish?'E_FINISH':isDecision?'D_FOLLOW_UP':stageFor(string(agent.state),assignment,prior,execution);
+      const stage=isA0?(agent.state==='INITIALIZING'?'A_INITIALIZE':agent.state==='INITIALIZED'?'B_INSTRUCTIONS':'C_WORK'):isFinish?'E_FINISH':isDecision?'D_FOLLOW_UP':stageFor(string(agent.state),assignment,prior,execution);
       // Keep an already prepared prompt through restart. A captured prompt is replayed
       // from the local journal; the status snapshot supplies only its durable reference.
-      const current=prior.find(p=>p.executionId===payload.executionId&&p.stage===stage&&
+      const current=prior.find(p=>(isA0?p.taskId===payload.taskId:p.executionId===payload.executionId)&&p.stage===stage&&
         (!isDecision||p.blockerMessageId===payload.blockerMessageId));
-      const commandPayload=isFinish?{...payload,assignment,repository:s.repository,baseBranch:s.baseBranch}:
+      const commandPayload=isA0?{...payload,assignment,executionId:row.commandId,roundId:row.commandId}:isFinish?{...payload,assignment,repository:s.repository,baseBranch:s.baseBranch}:
         isDecision?{...payload,...decisionCorrelation,assignment,repository:s.repository,baseBranch:s.baseBranch}:payload;
       const baseCommand=commandFrom(commandPayload,string(row.commandId),c.clientId,version(s.version),stage,
         current?string(current.promptId):'pending', '',current?string(current.fingerprint):'',row.dispatchAllowed===true);
@@ -237,7 +262,7 @@ export const v2HttpPort:WorkerServerPort={
       const history=await request('commands',{limit:10,includeAcknowledged:true},c.token);
       const rows=array(history.commands).map(object),byId=new Map(rows.map(row=>[row.commandId,row]));
       for(const journal of journals){const saved=journal.command;if(!saved||!['ATTEMPTED','CONFIRMED','CAPTURED'].includes(String(journal.phase))||seen.has(saved.commandId))continue;
-        const row=byId.get(saved.commandId);if(!row||!['WORKER_ASSIGNMENT','WORKER_FINISH'].includes(String(row.kind)))continue;
+        const row=byId.get(saved.commandId);if(!row||!['A0_TASK_HANDOFF','WORKER_ASSIGNMENT','WORKER_FINISH'].includes(String(row.kind)))continue;
         if(saved.ownerClientId!==c.clientId||row.workflowId!==saved.workflowId)continue;
         commands.push({...saved,dispatchAllowed:false});seen.add(saved.commandId);
       }
@@ -297,6 +322,10 @@ export const v2HttpPort:WorkerServerPort={
     await sendMessage(c,command.workflowId,'AGENT_RESPONSE',{promptId:command.promptId,agentId:command.agentId,conversationId:command.conversationId,
       responseRef:receipt.responseRef,responseFingerprint:receipt.fingerprint,complete:true,capturedAt:capture.capturedAt,
       ...(capture.providerMessageId?{providerMessageId:capture.providerMessageId}:{})},correlation(command),key+':response');
+    if(command.agentSlot==='A0'&&command.stage==='C_WORK'){
+      await relayA0Reply(command.workflowId,capture.body);
+      return;
+    }
     let type:string,payload:Json;
     if(command.stage==='A_INITIALIZE'){
       const p=parsePacket(capture.body,'INITIALIZATION_ACK');if(p.acknowledgedIdentity!==true||p.waitConfirmed!==true)throw new Error('Initialization acknowledgment is incomplete.');

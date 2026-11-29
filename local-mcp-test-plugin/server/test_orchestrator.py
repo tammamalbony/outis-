@@ -169,7 +169,8 @@ class FoundationTests(unittest.TestCase):
             db.execute("INSERT INTO extension_sessions VALUES (?,?)", ("installed", v2.digest("paired-token")))
             db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("installed", "a" * 32))
             db.commit()
-        paired = v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32)
+        paired = {**v2.register_paired_extension(self.path, {"installationId": "paired-workflow"}, "paired-token", "a" * 32),
+                  "kind": "EXTENSION"}
         uploaded = self.upload(actor=paired)
         wid = uploaded["workflowId"]
         planning = self.ready_planning(wid)
@@ -206,11 +207,35 @@ class FoundationTests(unittest.TestCase):
         handoff = handoffs[0]["payload"]
         self.assertEqual(handoff["repositorySetup"], verified)
         self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
+        chrome = {name: handoff[name] for name in ("agentId", "conversationId", "ownershipEpoch", "taskId")}
+        chrome_place = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Verified Chrome A0 URL")
+        self.mutate(wid, "conversation", paired, **{k:v for k,v in chrome.items() if k != "taskId"},
+                    verifiedProviderReference="https://chatgpt.com/c/verified-a0", evidenceRef=chrome_place["ref"])
+        init = self.capture(wid, chrome, "A_INITIALIZE", paired)
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+        instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                     "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
+        self.capture(wid, chrome, "C_WORK", paired)
+        self.assertEqual(self.status(wid)["agentTracking"][1]["state"], "READY")
         report = {"type": "A0_FINISH", "workflowId": wid, "taskId": handoff["taskId"],
                   "agentId": handoff["agentId"], "summary": "Awaiting review"}
         self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
         self.assertEqual(self.status(wid)["a0Inbox"][0]["type"], "A0_FINISH")
         self.assertEqual(self.status(wid)["state"], "EXECUTING_TASKS")
+
+        command = next(row for row in self.call(self.desktop, "commands", {})["commands"]
+                       if row["kind"] == "COORDINATOR_A0_REPORT")
+        self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": command["commandId"],
+                  "idempotencyKey": self.key()})
+        review = self.capture(wid, {**owned, "taskId": handoff["taskId"]}, "C_WORK")
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
+        self.call(self.desktop, "coordinator_review", {"workflowId": wid, "commandId": command["commandId"],
+                  "responseRef": ref, "idempotencyKey": self.key()})
+        self.assertEqual(self.call(paired, "workflows", {})["workflows"][0]["coordinatorReplies"][0]["summary"],
+                         "Captured C_WORK")
 
     def test_global_pause_and_owned_chat_recovery(self):
         workflow = self.upload()["workflowId"]

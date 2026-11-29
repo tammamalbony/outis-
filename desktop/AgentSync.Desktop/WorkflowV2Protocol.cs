@@ -30,7 +30,7 @@ internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentI
     {
         var slot = WorkflowV2Client.RequiredString(command, "kind") switch
         {
-            "PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" => "PLANNING",
+            "PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" => "PLANNING",
             "INITIALIZE_A0" => "A0",
             _ => throw new IOException("Unsupported Desktop preparation command.")
         };

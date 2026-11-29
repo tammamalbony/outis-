@@ -5,7 +5,7 @@
  * Implement the transport only after the server mapping is published.
  */
 export type Stage = 'A_INITIALIZE'|'B_INSTRUCTIONS'|'C_WORK'|'D_FOLLOW_UP'|'E_FINISH';
-export type Slot = 'A1'|'A2'|'A3'|'A4'|'A5';
+export type Slot = 'A0'|'A1'|'A2'|'A3'|'A4'|'A5';
 export type SubmissionState = 'INTENDED'|'CONFIRMED'|'UNCERTAIN'|'REJECTED';
 export type Outcome = 'WORK_COMPLETE'|'FOLLOW_UP_REQUIRED'|'BLOCKED'|'FAILED'|'CANCELLED'|'NOT_REQUIRED';
 export interface ClientIdentity {
@@ -35,6 +35,7 @@ export interface WorkflowView {
   taskCount?: number;
   completedTaskCount?: number;
   progressPercent?: number;
+  coordinatorReplies?: {reportId:string;summary:string}[];
   a0Handoff?: Record<string, unknown>;
   chats?: {conversationId:string;slot:string;url:string}[];
   blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];

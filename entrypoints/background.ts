@@ -1,7 +1,7 @@
 import supervisorSkill from '../.agents/skills/agentsync-supervisor/SKILL.md?raw';
-import {openChatRecoveryDraft} from '../src/v2-chrome-worker';
+import {openChatRecoveryDraft,observeOpenSupervisorChat} from '../src/v2-chrome-worker';
 import {ExtensionWorkflowClient,type TodoContext} from '../src/v2-workflow-client';
-import {v2HttpPort,workflowChatRecovery,submitA0Report} from '../src/v2-http-port';
+import {v2HttpPort,workflowChatRecovery,submitA0Report,relayA0Reply} from '../src/v2-http-port';
 import { browser } from 'wxt/browser';
 import { db,queuePrompt,getPendingPrompt,confirmOrder,observeRegisteredChat,getBridgeObservation,getPendingBridgeUpdates,acknowledgeNotification,recordBridgePrompt,registerChat,importProtocolMessage,importProtocolBatch,isChatSetupRetryAuthorized,approveTeamPlan } from '../src/database';
 import { conversationUrl,event,standbyPrompt,initialPrompt } from '../src/core';
@@ -422,6 +422,31 @@ async function handleContinueA0Workflow(message:unknown,sender:BridgeSender){
 
 // V2 workflow state is separate from local Dexie teams.
 const v2Client=new ExtensionWorkflowClient(v2HttpPort);
+let supervisorSync:Promise<void>|undefined;
+function synchronizeWorkflows():Promise<void>{
+  if(supervisorSync)return supervisorSync;
+  supervisorSync=(async()=>{
+    await v2Client.synchronize();
+    const saved=await v2Client.cachedViews();
+    for(const flow of saved?.workflows??[]){
+      if(flow.state!=='EXECUTING_TASKS')continue;
+      for(const chat of flow.chats??[]){
+        if(chat.slot!=='A0')continue;
+        const key='agentsync.v2.supervisor-observation.'+chat.conversationId;
+        let page;
+        try{page=await observeOpenSupervisorChat(chat.url);}catch{continue;}
+        if(!page?.complete||page.state!=='IDLE'||!page.replyAfterUser||!page.replyId||!page.reply.trim())continue;
+        const value=(await browser.storage.local.get(key))[key] as {id:string;body:string;relayed?:boolean}|undefined;
+        if(value?.id===page.replyId&&value.body===page.reply){
+          if(value.relayed)continue;
+          await relayA0Reply(flow.workflowId,page.reply);
+          await browser.storage.local.set({[key]:{...value,relayed:true}});
+        }else await browser.storage.local.set({[key]:{id:page.replyId,body:page.reply}});
+      }
+    }
+  })().finally(()=>{supervisorSync=undefined;});
+  return supervisorSync;
+}
 async function handleV2Request(message:unknown,sender:BridgeSender){
   if(sender.id!==browser.runtime.id||sender.tab?.id!==undefined)throw new Error('Untrusted v2 extension request.');
   const request=message as {type:string;files?:unknown;context?:unknown;workflowId?:unknown;conversationId?:unknown;draft?:unknown;packet?:unknown};
@@ -429,19 +454,6 @@ async function handleV2Request(message:unknown,sender:BridgeSender){
     if(typeof request.workflowId!=='string'||typeof request.packet!=='string'||request.packet.length>60000)
       throw new Error('Workflow identity and bounded A0 JSON required.');
     return {reportId:await submitA0Report(request.workflowId,request.packet)};
-  }
-  if(request.type==='AGENTSYNC_V2_OPEN_A0'){
-    if(typeof request.workflowId!=='string')throw new Error('Workflow identity required.');
-    await v2Client.synchronize();
-    const saved=await v2Client.cachedViews();
-    const handoff=saved?.workflows.find(row=>row.workflowId===request.workflowId)?.a0Handoff;
-    if(!handoff)throw new Error('No verified task handoff is available.');
-    await openChatRecoveryDraft([
-      supervisorSkill, 'Verified first task and repository setup:', JSON.stringify(handoff,null,2),
-      'Confirm your A0 identity and inspect this task for blockers. Reply with your readiness or ask the user the decisions needed before dispatch.',
-      'When you have a coordinator report, output {"type":"A0_TO_COORDINATOR","workflowId":"exact workflow ID","taskId":"exact task ID","agentId":"exact A0 ID","summary":"report","evidence":["optional evidence"]}. Use A0_FINISH with the same fields only when requesting Finish. The extension forwards either JSON packet through Send A0 report. Finish is a recorded request awaiting workflow integration.',
-    ].join('\n\n'));
-    return {draftReady:true};
   }
   if(request.type==='AGENTSYNC_V2_RECOVERY'){
     if(typeof request.workflowId!=='string'||typeof request.conversationId!=='string')throw new Error('Chat identity required.');
@@ -457,11 +469,13 @@ async function handleV2Request(message:unknown,sender:BridgeSender){
        typeof context.instructions!=='string'||(context.chromeProfile!==undefined&&
          (typeof context.chromeProfile!=='string'||!context.chromeProfile.trim()||context.chromeProfile.length>120))||![context.requirements,context.preferences,context.permissions]
         .every(list=>Array.isArray(list)&&list.every(value=>typeof value==='string')))throw new Error('Invalid TODO context.');
-    return {receipts:await v2Client.upload(request.files,context)};
+    const receipts=await v2Client.upload(request.files,context);
+    void synchronizeWorkflows().catch(()=>{});
+    return {receipts};
   }
   if(request.type==='AGENTSYNC_V2_STATUS'){
     let error:string|undefined;
-    try{await v2Client.synchronize();}catch(cause){error=errorText(cause);}
+    try{await synchronizeWorkflows();}catch(cause){error=errorText(cause);}
     return {views:await v2Client.cachedViews(),error};
   }
   throw new Error('Unsupported v2 extension request.');
@@ -472,7 +486,7 @@ export default defineBackground(() => {
   const pingLocalMcp = () => {
     // The local server may be stopped intentionally. The next alarm retries.
     void sendLocalMcpHeartbeat().catch(() => {});
-    void v2Client.synchronize().catch(() => {});
+    void synchronizeWorkflows().catch(() => {});
   };
   const ensureHeartbeatAlarm = async () => {
     if (!(await browser.alarms.get(heartbeatAlarm)))
@@ -498,7 +512,7 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener((message,sender,sendResponse)=>{
     if(!message||typeof message!=='object')return false;
     const type=(message as {type?:string}).type;
-    if(type==='AGENTSYNC_V2_A0_REPORT'||type==='AGENTSYNC_V2_OPEN_A0'||type==='AGENTSYNC_V2_RECOVERY'||type==='AGENTSYNC_V2_UPLOAD'||type==='AGENTSYNC_V2_STATUS'){
+    if(type==='AGENTSYNC_V2_A0_REPORT'||type==='AGENTSYNC_V2_RECOVERY'||type==='AGENTSYNC_V2_UPLOAD'||type==='AGENTSYNC_V2_STATUS'){
       void handleV2Request(message,sender).then(sendResponse,error=>sendResponse({error:errorText(error)}));
       return true;
     }

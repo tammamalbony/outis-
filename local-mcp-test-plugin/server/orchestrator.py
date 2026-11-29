@@ -81,6 +81,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_conversations (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, agent_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, provider_ref TEXT UNIQUE, epoch INTEGER NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_prompts (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT, stage TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response_ref TEXT)",
     "CREATE TABLE IF NOT EXISTS v2_responses (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, prompt_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, provider_message_id TEXT, UNIQUE(prompt_id,fingerprint))",
+    "CREATE TABLE IF NOT EXISTS v2_coordinator_replies (report_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, response_ref TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_a0_inbox (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_verified_repository_setup (workflow_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_repository_ready (workflow_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, body TEXT NOT NULL)",
@@ -672,8 +673,10 @@ def store_record(db, client, w, body):
                 task_id = active["id"]
                 round_row = latest_round(db, task_id)
                 if a["slot"] == "A0":
-                    need(a["state"] == "READY", "agentId", "Supervisor not ready")
-                    if round_row:
+                    if a["state"] in ("INITIALIZING", "INITIALIZED"):
+                        need(client["kind"] == "EXTENSION" and not round_row and
+                             not set(corr) & {"roundId", "executionId"}, "agentId", "Supervisor initialization not active")
+                    elif round_row:
                         execution = execution_for(db, w, a, corr)
                         need(round_row["state"] == "REVIEW" and stage in ("D_FOLLOW_UP", "E_FINISH"),
                              "stage", "Supervisor can review only after worker outcomes")
@@ -684,6 +687,11 @@ def store_record(db, client, w, body):
                         need("roundId" not in corr and "executionId" not in corr,
                              "correlation", "Initial supervisor work precedes round allocation")
                         expected_stage = "C_WORK"
+                elif a["slot"] == "PLANNING":
+                    need(client["kind"] == "DESKTOP" and not set(corr) & {"roundId", "executionId"} and
+                         db.execute("SELECT 1 FROM v2_commands WHERE workflow_id=? AND kind='COORDINATOR_A0_REPORT' AND acked=0",
+                                    (w["id"],)).fetchone(), "agentId", "No coordinator report is queued")
+                    expected_stage = "C_WORK"
                 elif a["slot"] in WORKER_SLOTS:
                     execution = execution_for(db, w, a, corr)
                     need(dependencies_satisfied(db, execution), "executionId", "Worker dependencies unresolved", "CONFLICT", 409)
@@ -1443,6 +1451,36 @@ def snapshot(w):
             "cursor": w["cursor"], "repository": w["repository"], "baseBranch": w["base_branch"]}
 
 
+def agent_tracking(db, workflow_id, task):
+    tracked = {}
+    for row in db.execute("""SELECT a.slot,a.id,a.state,c.provider_ref,c.expires,client.seen,client.revoked,
+        (SELECT state FROM v2_prompts p WHERE p.conversation_id=c.id ORDER BY p.rowid DESC LIMIT 1) AS last_prompt
+        FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id JOIN v2_clients client ON client.id=a.client_id
+        WHERE a.workflow_id=?""", (workflow_id,)):
+        tracked[row["slot"]] = {"slot": row["slot"], "agentId": row["id"], "state": row["state"],
+            "chat": row["provider_ref"], "promptState": row["last_prompt"],
+            "connected": not row["revoked"] and row["seen"] >= time.time() - limit("STALE_SECONDS", 60),
+            "leaseExpired": row["expires"] < time.time()}
+    round_row = latest_round(db, task["id"]) if task else None
+    assignments = {} if not round_row else {entry["agentSlot"]: entry["status"]
+                                               for entry in json.loads(round_row["body"])["assignments"]}
+    if round_row:
+        for run in db.execute("SELECT * FROM v2_executions WHERE round_id=?", (round_row["id"],)):
+            agent = tracked.get(run["slot"])
+            if agent:
+                agent["executionId"] = run["id"]
+                agent["outcome"] = result_outcome(run)
+                if run["finish_body"]:
+                    agent["finished"] = True
+    result = []
+    for slot in ("PLANNING", "A0", "A1", "A2", "A3", "A4", "A5"):
+        agent = tracked.get(slot, {"slot": slot, "state": "NOT_INITIALIZED"})
+        if slot in assignments:
+            agent["assignment"] = assignments[slot]
+        result.append(agent)
+    return result
+
+
 def tracking_view(db, w):
     workflow_id = w["id"]
     original = db.execute("SELECT body FROM v2_inputs WHERE workflow_id=?", (workflow_id,)).fetchone()
@@ -1455,7 +1493,7 @@ def tracking_view(db, w):
     complete = sum(t["state"] == "COMPLETED" for t in tasks)
     current = active_task_row(db, w)
     repository_setup = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (workflow_id,)).fetchone()
-    return {**snapshot(w), "repositorySetup": json.loads(repository_setup["body"]) if repository_setup else None, "name": json.loads(original["body"])["name"] if original else w["repository"],
+    return {**snapshot(w), "agentTracking": agent_tracking(db, workflow_id, current), "repositorySetup": json.loads(repository_setup["body"]) if repository_setup else None, "name": json.loads(original["body"])["name"] if original else w["repository"],
             "extensionInstallation": pairing["pairing_installation"] if pairing else uploader["installation"] if uploader else None,
             "chromeProfile": json.loads(w["context"]).get("policy", {}).get("chromeProfile"),
             "coordinatorConversationId": coordinator["id"] if coordinator else None,
@@ -1502,7 +1540,7 @@ def begin_cleanup(db, client, w, body):
             "conversationId": c["id"], "ownershipEpoch": c["epoch"], "version": w["version"]}
 
 
-INITIALIZATION_STATES = {"PREPARE_TASK_LIST": "PREPARING_TASK_LIST", "INITIALIZE_A0": "INITIALIZING_A0"}
+INITIALIZATION_STATES = {"PREPARE_TASK_LIST": "PREPARING_TASK_LIST", "INITIALIZE_A0": "INITIALIZING_A0", "A0_TASK_HANDOFF": "EXECUTING_TASKS"}
 
 
 def unused_initialization(db, command, payload, state, client_id):
@@ -1520,7 +1558,7 @@ def unused_initialization(db, command, payload, state, client_id):
 
 def claim_initialization(db, client, body):
     fields(body, ("workflowId", "commandId", "expectedVersion", "idempotencyKey"))
-    w = member(db, client, body["workflowId"], desktop=True)
+    w = member(db, client, body["workflowId"])
     expected(w, body)
     command = db.execute("SELECT * FROM v2_commands WHERE id=? AND workflow_id=? AND client_id=?",
                          (body["commandId"], w["id"], client["id"])).fetchone()
@@ -1628,10 +1666,54 @@ def accept_a0_report(db, client, body):
     report_id = uid()
     db.execute("INSERT INTO v2_a0_inbox VALUES(?,?,?,?)", (report_id, w["id"], task["id"], encoded(packet)))
     event(db, w, client["id"], "A0_REPORT_RECEIVED", {"reportId": report_id, "type": packet["type"]})
+    coordinator = db.execute("""SELECT c.id,c.agent_id,c.epoch,c.expires FROM v2_conversations c
+        JOIN v2_agents a ON a.id=c.agent_id WHERE c.workflow_id=? AND a.slot='PLANNING' AND c.provider_ref IS NOT NULL""",
+        (w["id"],)).fetchone()
+    if coordinator:
+        enqueue(db, w["desktop"], w["id"], "COORDINATOR_A0_REPORT", {
+            "workflowId": w["id"], "taskId": task["id"], "reportId": report_id, "packet": packet,
+            "agentId": coordinator["agent_id"], "conversationId": coordinator["id"], "ownershipEpoch": coordinator["epoch"],
+        })
     return {"reportId": report_id}
 
 
+def coordinator_review(db, client, body):
+    fields(body, ("workflowId", "commandId", "idempotencyKey"), ("responseRef",))
+    w = member(db, client, body["workflowId"], desktop=True)
+    command = db.execute("SELECT body FROM v2_commands WHERE id=? AND workflow_id=? AND client_id=? AND kind='COORDINATOR_A0_REPORT' AND acked=0",
+                         (body["commandId"], w["id"], client["id"])).fetchone()
+    need(command, "commandId", "Pending coordinator report required", "CONFLICT", 409)
+    payload = json.loads(command["body"])
+    task = active_task_row(db, w)
+    need(w["state"] == "EXECUTING_TASKS" and task and task["id"] == payload["taskId"],
+         "taskId", "Coordinator report is no longer on the active task", "CONFLICT", 409)
+    conv, _ = owned_conversation(db, client, w, payload, fresh=False)
+    if "responseRef" not in body:
+        need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
+        if conv["expires"] < time.time():
+            need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
+                                (conv["id"],)).fetchone(), "conversationId", "Outstanding coordinator prompt requires reconciliation",
+                 "CONFLICT", 409)
+            db.execute("UPDATE v2_conversations SET expires=? WHERE id=?", (time.time() + limit("LEASE_SECONDS", 120), conv["id"]))
+        if not payload.get("priorPromptId"):
+            prior = db.execute("""SELECT id,response_ref FROM v2_prompts WHERE conversation_id=?
+                AND state='RESPONSE_CAPTURED' ORDER BY rowid DESC LIMIT 1""", (conv["id"],)).fetchone()
+            need(prior, "conversationId", "No captured coordinator turn is available", "CONFLICT", 409)
+            payload.update(priorPromptId=prior["id"], priorResponseRef=prior["response_ref"])
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(payload), body["commandId"]))
+        return {"priorPromptId": payload["priorPromptId"], "priorResponseRef": payload["priorResponseRef"]}
+    response = db.execute("""SELECT r.id FROM v2_responses r JOIN v2_prompts p ON p.id=r.prompt_id
+        WHERE r.id=? AND r.client_id=? AND p.conversation_id=? AND p.task_id=? AND p.state='RESPONSE_CAPTURED' AND p.id<>?""",
+        (body["responseRef"], client["id"], conv["id"], task["id"], payload.get("priorPromptId", ""))).fetchone()
+    need(response, "responseRef", "Captured coordinator reply required", "CONFLICT", 409)
+    db.execute("INSERT OR IGNORE INTO v2_coordinator_replies VALUES(?,?,?)", (payload["reportId"], w["id"], response["id"]))
+    db.execute("UPDATE v2_commands SET acked=1 WHERE id=?", (body["commandId"],))
+    return {"reportId": payload["reportId"]}
+
+
 def run(db, client, operation, body):
+    if operation == "coordinator_review":
+        return coordinator_review(db, client, body)
     if operation == "a0_report":
         return accept_a0_report(db, client, body)
     if operation == "coordinator_repository_setup":
@@ -1681,6 +1763,9 @@ def run(db, client, operation, body):
                     AND kind='A0_TASK_HANDOFF' ORDER BY rowid DESC LIMIT 1""", (w["id"], client["id"])).fetchone()
                 if handoff and w["state"] == "EXECUTING_TASKS" and not dispatch_paused(db):
                     item["a0Handoff"] = json.loads(handoff["body"])
+                item["coordinatorReplies"] = [{"reportId": r["report_id"], "summary": r["body"][:12000]}
+                    for r in db.execute("""SELECT c.report_id,r.body FROM v2_coordinator_replies c
+                        JOIN v2_responses r ON r.id=c.response_ref WHERE c.workflow_id=? ORDER BY c.rowid DESC LIMIT 5""", (w["id"],))]
                 item["chats"] = [{"conversationId": c["id"], "slot": c["slot"], "url": c["provider_ref"]}
                                  for c in db.execute("""SELECT c.id,c.provider_ref,a.slot FROM v2_conversations c
                                      JOIN v2_agents a ON a.id=c.agent_id
@@ -1707,7 +1792,7 @@ def run(db, client, operation, body):
             state, kind = c["workflow_state"], c["kind"]
             payload = json.loads(c["body"])
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
-                        (kind == "A0_TASK_HANDOFF" and state == "EXECUTING_TASKS") or
+                        (kind in ("A0_TASK_HANDOFF", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
                         (kind == "USER_DECISION_REQUIRED" and state == "WAITING_FOR_USER") or
                         (kind == "EXECUTION_DECISION" and state == "EXECUTING_TASKS") or
@@ -1760,7 +1845,7 @@ def run(db, client, operation, body):
             reclaimable = (not paused and not history and eligible and not lease_valid and
                            unused_initialization(db, c, payload, state, client["id"]) is not None)
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
-                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and lease_valid,
+                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT"),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
             if len(commands) == count:
@@ -1915,7 +2000,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

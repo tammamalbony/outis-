@@ -187,6 +187,16 @@ export async function openChatRecoveryDraft(prompt:string):Promise<void>{
   throw new Error('A fresh ChatGPT composer was not available. Use Copy recovery instead.');
 }
 
+export async function observeOpenSupervisorChat(rawUrl:string):Promise<WorkerPage|undefined>{
+  await requireAccess();
+  const url=exactConversation(rawUrl);
+  await checkLegacy(url);
+  const tab=chooseConversationTab(await browser.tabs.query({url:'https://chatgpt.com/c/*'}),url);
+  if(tab?.id===undefined||tab.incognito||tab.pendingUrl)return;
+  const page=await inspect(tab.id,url,null,'');
+  return page.url===url?page:undefined;
+}
+
 export const v2ChromeWorkerPort:WorkerBrowserPort={
   async prepare(command){
     await requireAccess();

@@ -138,7 +138,11 @@
             row.textContent = `${task.title} · ${task.state}${task.taskId === workflow.activeTaskId ? " · Current task" : ""}`;
             return row;
           }));
-          card.append(heading, metadata, source, coordinator, tasks);
+          const agents = document.createElement("p");
+          agents.textContent = (workflow.agentTracking ?? []).map(agent =>
+            `${agent.slot === "PLANNING" ? "Coordinator" : agent.slot}: ${agent.assignment === "NOT_REQUIRED" ? "Skipped" : agent.outcome ?? agent.promptState ?? agent.state}${agent.connected === false ? " (offline)" : ""}`
+          ).join(" · ");
+          card.append(heading, metadata, source, coordinator, agents, tasks);
           return card;
         }));
         status.textContent = workflows.length ? "" : "No workflows registered.";
