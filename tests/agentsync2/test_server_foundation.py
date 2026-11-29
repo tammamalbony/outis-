@@ -5,6 +5,7 @@ ready server branch plus this QA branch in a disposable checkout. Missing
 orchestrator is a hard error, not a skip/pass. Future gates remain in test plan.
 """
 import copy
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -69,7 +70,7 @@ class ServerFoundationTests(unittest.TestCase):
 
     def rows(self, sql, params=()):
         uri = self.path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True) as db:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             return db.execute(sql, params).fetchall()
 
     def test_independent_credentials_revoke_and_legacy_token_denied(self):
@@ -98,6 +99,16 @@ class ServerFoundationTests(unittest.TestCase):
                          [first["workflowId"]])
         self.assertEqual(len(self.rows("SELECT id FROM v2_inputs")), 2)
         self.assertEqual(len(self.rows("SELECT id FROM v2_events WHERE kind='TODO_UPLOADED'")), 2)
+
+    def test_foreign_desktop_cannot_observe_or_ack_owned_commands(self):
+        workflow = self.upload()
+        outsider = self.register('DESKTOP', 'desktop-2')
+        command = self.call(self.d, 'commands')['commands'][0]
+        self.assertEqual(self.call(outsider, 'commands')['commands'], [])
+        self.rejected(outsider, 'status', {'workflowId': workflow['workflowId']}, 'FORBIDDEN')
+        self.rejected(outsider, 'ack', dict(commandId=command['commandId'],
+                                           idempotencyKey='foreign-ack'), 'FORBIDDEN')
+        self.assertEqual(self.call(self.d, 'commands')['commands'], [command])
 
     def test_lost_ack_and_restart_preserve_owned_queue(self):
         workflow = self.upload()
