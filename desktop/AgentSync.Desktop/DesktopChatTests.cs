@@ -250,10 +250,17 @@ internal static partial class DesktopChatAdapter
     private static string? ReadComposer(AutomationElement control, out bool placeholder)
     {
         string? raw = null;
-        if (control.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
+        if (control.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+        {
+            var document = ((TextPattern)text).DocumentRange.GetText(-1);
+            if (NormalizeComposerText(document, out var hint) is { Length: > 0 } editable &&
+                !hint && !IsMatchingComposerHint(editable, control.Current.Name, control.Current.HelpText))
+                raw = document;
+        }
+        if (raw is null && control.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
             raw = ((ValuePattern)value).Current.Value;
-        else if (control.TryGetCurrentPattern(TextPattern.Pattern, out var text))
-            raw = ((TextPattern)text).DocumentRange.GetText(4096).TrimEnd('\r', '\n');
+        else if (raw is null && text is TextPattern documentPattern)
+            raw = documentPattern.DocumentRange.GetText(-1);
 
         // The ChatGPT accessibility provider can expose only the placeholder
         // in ValuePattern, with no corresponding name, help text, or child.
