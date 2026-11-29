@@ -28,7 +28,6 @@ public partial class MainWindow
     private Button? runA0ActiveTask;
     private Button? reviewA0Round;
     private Button? runA0Closeout;
-    private PasswordBox? workflowEnrollment;
     private readonly List<Button> workflowActions = new();
     private bool updatingWorkflowSelector;
 
@@ -67,22 +66,8 @@ public partial class MainWindow
         target ??= Page;
         workflowActions.Clear();
         workflowState = Text("Loading v2 workflow state…", 14, Muted);
-        workflowEnrollment = new PasswordBox { MinHeight = 30, Padding = new Thickness(5) };
-        var enrollment = workflowEnrollment;
-        var register = Action("Register Desktop", async () =>
-        {
-            var code = enrollment.Password;
-            enrollment.Clear();
-            await RunWorkflowActionAsync(async client =>
-            {
-                await client.RegisterAsync(code, workflowShutdown.Token);
-                Feedback.Text = "Desktop registration saved for this Windows user.";
-            });
-            await RefreshWorkflowsAsync(true);
-        });
-        Section(target, "AgentSync 2 · Desktop registration", Stack(workflowState,
-            Text("One-time server enrollment code (not a legacy extension pairing code).", 12, Muted),
-            workflowEnrollment), register, Action("Refresh", async () => await RefreshWorkflowsAsync(true)));
+        Section(target, "Workflow connection", workflowState,
+            Action("Refresh", async () => await RefreshWorkflowsAsync(true)));
 
         workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
         workflowSelector.SelectionChanged += async (_, _) =>
@@ -184,15 +169,10 @@ public partial class MainWindow
         if (WorkflowDashboardVisible && workflowState is not null) workflowState.Text = "Refreshing server state…";
         var refreshed = await RunWorkflowActionAsync(async client =>
         {
-            if (!client.Registered)
-            {
-                if (WorkflowDashboardVisible && workflowState is not null)
-                    workflowState.Text = "Not registered. Enter a trusted v2 enrollment code.";
-                return;
-            }
+            await client.EnsureRegisteredAsync(workflowShutdown.Token);
             await client.HeartbeatAsync(workflowShutdown.Token);
             if (!WorkflowDashboardVisible) return;
-            if (workflowState is not null) workflowState.Text = "Registered · " + client.ClientId;
+            if (workflowState is not null) workflowState.Text = "Connected";
             var result = await client.WorkflowsAsync(workflowShutdown.Token);
             if (!WorkflowDashboardVisible) return;
             if (!result.TryGetProperty("workflows", out var rows) || rows.ValueKind != JsonValueKind.Array)

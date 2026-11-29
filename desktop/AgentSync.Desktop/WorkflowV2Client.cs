@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -48,15 +49,45 @@ internal sealed class WorkflowV2Client : IDisposable
         }
     }
 
-    internal async Task RegisterAsync(string enrollmentCode, CancellationToken cancellationToken)
+    internal async Task EnsureRegisteredAsync(CancellationToken cancellationToken)
     {
-        if (Registered) throw new InvalidOperationException("Desktop is already registered for this server.");
-        if (string.IsNullOrWhiteSpace(enrollmentCode)) throw new ArgumentException("Enter a trusted enrollment code.");
-        var reply = await CallAsync("register", new { kind = "DESKTOP", installationId = identity.InstallationId,
-            code = enrollmentCode }, cancellationToken, authenticated: false);
-        var clientId = RequiredString(reply, "clientId");
-        var token = RequiredString(reply, "token");
-        var updated = identity with { ClientId = clientId, Token = token };
+        if (Registered) return;
+        var database = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LocalMcpTest", "events.sqlite3");
+        if (!File.Exists(database)) throw new IOException("Start the local AgentSync server first.");
+        var script = Path.Combine(AppContext.BaseDirectory, "Server", "orchestrator.py");
+        if (!File.Exists(script)) throw new IOException("The bundled workflow server file is missing.");
+
+        // Save the credential before provisioning so a retry can recover the same client.
+        if (identity.Token is null)
+        {
+            var pending = identity with { Token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)) };
+            DesktopSecretFile.Write(identityPath, JsonSerializer.SerializeToUtf8Bytes(pending));
+            identity = pending;
+        }
+
+        var start = new ProcessStartInfo("py")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var argument in new[] { "-3", script, "--db", database, "provision-desktop" })
+            start.ArgumentList.Add(argument);
+        start.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        using var process = Process.Start(start) ?? throw new IOException("Could not start local workflow setup.");
+        var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var errors = process.StandardError.ReadToEndAsync(cancellationToken);
+        await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            installationId = identity.InstallationId, token = identity.Token
+        }));
+        process.StandardInput.Close();
+        await process.WaitForExitAsync(cancellationToken);
+        await errors;
+        var reply = await output;
+        if (process.ExitCode != 0) throw new IOException("Local workflow setup failed.");
+        using var document = JsonDocument.Parse(reply);
+        var updated = identity with { ClientId = RequiredString(document.RootElement, "clientId") };
         DesktopSecretFile.Write(identityPath, JsonSerializer.SerializeToUtf8Bytes(updated));
         identity = updated;
     }
@@ -113,7 +144,7 @@ internal sealed class WorkflowV2Client : IDisposable
     {
         if (!operation.All(c => char.IsAsciiLetterLower(c) || c == '_') || operation.Length == 0)
             throw new ArgumentException("Invalid operation.");
-        if (authenticated && !Registered) throw new InvalidOperationException("Register this Desktop first.");
+        if (authenticated && !Registered) throw new InvalidOperationException("Desktop workflow setup has not completed.");
         var body = JsonSerializer.SerializeToUtf8Bytes(arguments);
         if (body.Length > 300 * 1024) throw new InvalidOperationException("Request exceeds the proposed v2 limit.");
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "/api/v2/" + operation));

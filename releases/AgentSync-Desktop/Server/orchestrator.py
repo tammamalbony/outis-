@@ -124,6 +124,27 @@ def issue_enrollment(path, kind):
     return code
 
 
+def provision_desktop(path, body):
+    """Provision through the local database CLI under the Desktop process's OS account."""
+    fields(body, ("installationId", "token"))
+    installation = string(body["installationId"], "installationId")
+    token = string(body["token"], "token")
+    need(len(token) == 64 and all(char in "0123456789ABCDEF" for char in token),
+         "token", "Invalid Desktop credential")
+    token_hash = digest(token)
+    with transaction(path) as db:
+        client = db.execute("SELECT id, token_hash, revoked FROM v2_clients WHERE kind=? AND installation=?",
+                            ("DESKTOP", installation)).fetchone()
+        if client:
+            need(not client["revoked"] and secrets.compare_digest(client["token_hash"], token_hash),
+                 "installationId", "Existing Desktop identity does not match", "CONFLICT", 409)
+            return {"clientId": client["id"]}
+        client_id = uid()
+        db.execute("INSERT INTO v2_clients VALUES(?,?,?,?,?,0)",
+                   (client_id, "DESKTOP", installation, token_hash, time.time()))
+        return {"clientId": client_id}
+
+
 def revoke_client(path, client_id):
     """Trusted local operator only. Does not transfer any ownership."""
     with transaction(path) as db:
@@ -1673,6 +1694,7 @@ if __name__ == "__main__":
     sub = parser.add_subparsers(dest="action", required=True)
     enroll = sub.add_parser("enroll")
     enroll.add_argument("kind", choices=["DESKTOP", "EXTENSION"])
+    sub.add_parser("provision-desktop")
     revoke = sub.add_parser("revoke")
     revoke.add_argument("client_id")
     verify = sub.add_parser("verify-preflight")
@@ -1697,6 +1719,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.action == "enroll":
         print(issue_enrollment(args.db, args.kind))
+    elif args.action == "provision-desktop":
+        import sys
+        try:
+            print(encoded(provision_desktop(args.db, json.load(sys.stdin))))
+        except (Rejected, ValueError, sqlite3.Error):
+            sys.exit("Local Desktop provisioning failed")
     elif args.action == "revoke":
         revoke_client(args.db, args.client_id)
     elif args.action == "verify-preflight":
