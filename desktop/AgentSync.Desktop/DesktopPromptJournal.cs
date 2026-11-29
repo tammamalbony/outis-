@@ -32,7 +32,7 @@ internal sealed class DesktopPromptJournal
         Directory.CreateDirectory(directory);
     }
 
-    private string FileFor(string commandId) => Path.Combine(directory, Fingerprint(commandId) + ".dpapi");
+    private string FileFor(string commandId, string promptId) => Path.Combine(directory, Fingerprint(commandId + "\n" + promptId) + ".dpapi");
     internal static string Fingerprint(string body) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
 
     internal DesktopPromptCheckpoint Open(DesktopPromptCommand command)
@@ -40,7 +40,7 @@ internal sealed class DesktopPromptJournal
         Validate(command);
         lock (gate)
         {
-            var path = FileFor(command.CommandId);
+            var path = FileFor(command.CommandId, command.PromptId);
             if (File.Exists(path))
             {
                 var previous = Read(path);
@@ -63,7 +63,7 @@ internal sealed class DesktopPromptJournal
     {
         lock (gate)
         {
-            var path = FileFor(current.Command.CommandId);
+            var path = FileFor(current.Command.CommandId, current.Command.PromptId);
             if (Read(path) != current)
                 throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
             var legal = (current.Phase, next) switch
@@ -104,7 +104,9 @@ internal sealed class DesktopPromptJournal
         if (command.Stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS &&
             string.IsNullOrWhiteSpace(command.ExpectedAcknowledgment))
             throw new InvalidOperationException("Initialization/instructions require an explicit acknowledgment.");
-        if (command.Role == "A0" && command.Stage is DesktopPromptStage.C_WORK or DesktopPromptStage.D_FOLLOW_UP &&
+        // C_WORK also represents repository preflight before an active task exists.
+        // Server-authoritative active task checks remain mandatory for actual task work.
+        if (command.Role == "A0" && command.Stage == DesktopPromptStage.D_FOLLOW_UP &&
             string.IsNullOrWhiteSpace(command.TaskId))
             throw new InvalidOperationException("A0 work requires the active task ID.");
     }
