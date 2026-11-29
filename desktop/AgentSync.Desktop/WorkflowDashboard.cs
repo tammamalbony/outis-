@@ -90,7 +90,7 @@ public partial class MainWindow
             var button = Action(label, async () => await ControlSelectedWorkflowAsync(operation));
             button.Margin = new Thickness(0, 4, 6, 0);
             button.Tag = operation;
-            if (operation == "RECOVER") button.ToolTip = "Unavailable until the server implements fenced recovery." ;
+            if (operation == "RECOVER") button.ToolTip = "Move this workflow into recovery. Reconcile uncertain prompts before resuming.";
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
@@ -99,7 +99,7 @@ public partial class MainWindow
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
-        Section("Workflows", Stack(Text("Server-authoritative snapshot. Detailed agent, blocker, history and cleanup data require the corresponding server APIs.", 12, Muted), workflowSelector, buttons, workflowDetail),
+        Section("Workflows", Stack(Text("Server-authoritative snapshot. Recovery preserves uncertain work; inspect prompt records and reconcile them before resuming. Cleanup is not exposed by the current server API.", 12, Muted), workflowSelector, buttons, workflowDetail),
             Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
@@ -117,9 +117,10 @@ public partial class MainWindow
             button.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && ((string)button.Tag switch
             {
                 "PAUSE" => selectedWorkflowState is "PREPARING_TASK_LIST" or "TASK_LIST_READY" or "INITIALIZING_A0" or "REPOSITORY_PREFLIGHT" or "EXECUTING_TASKS",
-                "RESUME" => selectedWorkflowState == "PAUSED",
+                "RESUME" => selectedWorkflowState is "PAUSED" or "RECOVERING",
                 "STOP" => selectedWorkflowState is not null and not ("COMPLETED" or "CANCELLED" or "FAILED"),
-                _ => false // RECOVER is proposed but not implemented by the server slice.
+                "RECOVER" => selectedWorkflowState is "PREPARING_TASK_LIST" or "INITIALIZING_A0" or "REPOSITORY_PREFLIGHT" or "EXECUTING_TASKS" or "REPOSITORY_CLOSEOUT",
+                _ => false
             });
         if (reconcileWorkflowControl is not null)
             reconcileWorkflowControl.IsEnabled = enabled && !workflowBusy && pendingWorkflowControl;
@@ -229,6 +230,9 @@ public partial class MainWindow
         if (workflowBusy || selectedWorkflowId is not { } id || selectedWorkflowVersion is not { } version) return;
         if (action == "STOP" && MessageBox.Show(this, "Stop only this workflow? In-flight and uncertain work remain recorded.",
             "Stop workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        if (action == "RECOVER" && MessageBox.Show(this,
+            "Move this workflow into RECOVERING? This does not resend prompts or clear uncertainty. Inspect and reconcile every pending prompt, then use Resume only after the server confirms recovery prerequisites.",
+            "Recover workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         selectedWorkflowVersion = null;
         await RunWorkflowActionAsync(async client =>
         {
