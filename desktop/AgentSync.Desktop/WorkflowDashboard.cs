@@ -90,6 +90,7 @@ public partial class MainWindow
             var button = Action(label, async () => await ControlSelectedWorkflowAsync(operation));
             button.Margin = new Thickness(0, 4, 6, 0);
             button.Tag = operation;
+            if (operation == "RECOVER") button.ToolTip = "Unavailable until the server implements fenced recovery." ;
             workflowActions.Add(button);
             buttons.Children.Add(button);
         }
@@ -98,7 +99,7 @@ public partial class MainWindow
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
-        Section("Workflows", Stack(workflowSelector, buttons, workflowDetail),
+        Section("Workflows", Stack(Text("Server-authoritative snapshot. Detailed agent, blocker, history and cleanup data require the corresponding server APIs.", 12, Muted), workflowSelector, buttons, workflowDetail),
             Action("Copy status", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
