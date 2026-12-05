@@ -291,6 +291,7 @@ public partial class MainWindow
         var index = 0;
         var steps = detailed ? new ChatTestStep[]
         {
+            new("Select and verify Codex workspace", () => run.SelectCodexWorkspace()),
             new("Create a new chat", () => run.Create()),
             new("Detect an empty new composer", () => run.CheckNewChat()),
             new("Post the unique test prompt", () => run.Post()),
@@ -499,8 +500,8 @@ public partial class MainWindow
             var started = Stopwatch.StartNew();
             var budget = !waitForResult ? TimeSpan.Zero : stepIndex switch
             {
-                1 or 5 => TimeSpan.FromSeconds(10),
-                6 => TimeSpan.FromSeconds(45),
+                2 or 6 => TimeSpan.FromSeconds(10),
+                7 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
             var observed = await DesktopChatService.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),
