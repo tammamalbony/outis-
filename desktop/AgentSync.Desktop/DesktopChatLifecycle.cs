@@ -14,36 +14,46 @@ internal sealed class DesktopChatLifecycle
 
     internal (string Detection, string Validation, string Confirmation) StepEvidence(int index) => index switch
     {
-        0 => ("Find the main New Chat control in the active workspace.",
-            "Require one main New Chat action.", "Windows accepts the request. Step 2 confirms the new view."),
-        1 => ("Read the chat toolbar, welcome screen, composer, Voice, and conversation markers.",
+        0 => ("Locate the ChatGPT Desktop workspace switcher.",
+            "Select Codex and verify it is active.", "Pause if Codex cannot be verified."),
+        1 => ("Find the main New Chat control in the active workspace.",
+            "Require one main New Chat action.", "Windows accepts the request. The next step confirms the new view."),
+        2 => ("Read the chat toolbar, welcome screen, composer, Voice, and conversation markers.",
             "Require a new-chat view, no submitted messages or replies, and an empty composer. Placeholder text does not count.",
             "Report which new-chat evidence was found and whether the empty composer was verified."),
-        2 => ("Recheck the new chat and locate its unique composer.",
+        3 => ("Recheck the new chat and locate its unique composer.",
             "Require an empty composer before entering the unique prompt.", "Read the composer and compare it with the full prompt."),
-        3 => ("Read the composer through Windows accessibility.",
+        4 => ("Read the composer through Windows accessibility.",
             "Compare the entire readback with the generated prompt, allowing editor padding and line wrapping.", "Advance only when every word and the test code match."),
-        4 => ("Find the enabled Send button next to the composer.",
-            "Require the same exact draft and avoid repeating an uncertain Send.", "Confirm the composer emptied, then verify delivery in Step 6."),
-        5 => ("Read the latest submitted message from the chat.",
+        5 => ("Find the enabled Send button next to the composer.",
+            "Require the same exact draft and avoid repeating an uncertain Send.", "Confirm the composer emptied, then verify delivery in the submitted-message step."),
+        6 => ("Read the latest submitted message from the chat.",
             "Compare it with the unique prompt, allowing line wrapping.", "Advance only when the submitted message matches."),
-        6 => ("Read the latest reply and the Stop control.",
+        7 => ("Read the latest reply and the Stop control.",
             "Require a finished reply that contains only this run's exact code.", "Confirm the reply belongs to the verified test prompt."),
-        7 => ("Read the title from ChatGPT’s chat toolbar.",
+        8 => ("Read the title from ChatGPT’s chat toolbar.",
             $"Require “{Title}”. Use Chat actions → Rename if needed.",
             "Confirm the title and both test messages in the same chat."),
-        8 => ("Find the exact test title in ChatGPT search.",
+        9 => ("Find the exact test title in ChatGPT search.",
             "Require an exact search result.", "Open the result and verify the displayed title."),
-        9 => ("Read the reopened conversation title, last message, and last response.",
+        10 => ("Read the reopened conversation title, last message, and last response.",
             "Match all three to the current run.", "Confirm the search opened the same temporary chat."),
-        10 => ("Check whether the verified test chat is still open.",
+        11 => ("Check whether the verified test chat is still open.",
             "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Verify cleanup in ChatGPT or pause for operator confirmation."),
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
     };
 
+    internal (bool Ready, string Result) SelectCodexWorkspace()
+    {
+        var result = DesktopChatAdapter.SwitchWorkspace("Codex");
+        var snapshot = DesktopChatAdapter.Observe();
+        return (snapshot.Window == "Detected" && snapshot.Workspace == "Codex",
+            $"{result} Active workspace: {snapshot.Workspace}.");
+    }
+
     internal (bool Ready, string Result) Create()
     {
-        var result = DesktopChatAdapter.OpenNewChat();
+        var result = DesktopChatAdapter.OpenNewChat(requireCodexWorkspace: true);
         return (result.StartsWith("New Chat requested", StringComparison.Ordinal), result);
     }
 
