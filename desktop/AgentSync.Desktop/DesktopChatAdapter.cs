@@ -82,7 +82,9 @@ internal static partial class DesktopChatAdapter
 
     internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace, ConversationSnapshot? Conversation = null);
 
-    public static string OpenNewChat()
+    public static string OpenNewChat() => OpenNewChat(false);
+
+    internal static string OpenNewChat(bool requireCodexWorkspace)
     {
         var windows = FindWindows();
         if (windows.Count == 0)
@@ -93,6 +95,8 @@ internal static partial class DesktopChatAdapter
         try
         {
             var window = AutomationElement.FromHandle(windows[0]);
+            if (requireCodexWorkspace && FindWorkspaceSwitcher(window).Workspace != "Codex")
+                return "Codex workspace is not verified. Select Codex before creating a test chat.";
             var match = new AndCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
                 new OrCondition(
@@ -112,6 +116,8 @@ internal static partial class DesktopChatAdapter
             }
             if (candidates.Length != 1)
                 return "Open the ChatGPT Desktop sidebar so the main New Chat action can be identified.";
+            if (requireCodexWorkspace && FindWorkspaceSwitcher(window).Workspace != "Codex")
+                return "Codex workspace is no longer verified. Select Codex before creating a test chat.";
             if (!SelectWorkspaceControl(candidates[0], windows[0]))
                 return "ChatGPT Desktop does not expose an accessible New Chat action.";
 
