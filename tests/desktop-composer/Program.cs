@@ -282,8 +282,11 @@ internal static class Program
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             using var lease = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
-            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false}");
+            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"prompt\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
+            using var foreignReceipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"other\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
             var observed = new ProductionChatObservation(true, true, false, false, true, "", text, "ready");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, foreignReceipt.RootElement, observed, observed),
+                "A receipt for another prompt must not recover this submission.");
             RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,
                 observed with { Generating = true, Idle = false }), "Generating chats must not recover a submission.");
             RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,

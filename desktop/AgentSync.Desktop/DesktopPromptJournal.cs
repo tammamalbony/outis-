@@ -73,6 +73,9 @@ internal sealed class DesktopPromptJournal
                 !leaseReceipt.TryGetProperty("ownershipEpoch", out var epoch) || !epoch.TryGetInt64(out var newEpoch) || newEpoch != command.OwnershipEpoch + 1 ||
                 !leaseReceipt.TryGetProperty("retryAllowed", out var leaseRetry) || leaseRetry.ValueKind != JsonValueKind.False ||
                 !submissionReceipt.TryGetProperty("promptState", out var state) || state.GetString() != "SUBMITTED" ||
+                !submissionReceipt.TryGetProperty("promptId", out var promptId) || promptId.GetString() != command.PromptId ||
+                !submissionReceipt.TryGetProperty("conversationId", out var receiptConversation) || receiptConversation.GetString() != command.ConversationId ||
+                !submissionReceipt.TryGetProperty("ownershipEpoch", out var receiptEpoch) || !receiptEpoch.TryGetInt64(out var reconciledEpoch) || reconciledEpoch != newEpoch ||
                 !submissionReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False ||
                 !observed.Readable || !observed.ExactUniqueTitle || !observed.Idle || observed.Generating || observed.Draft != "" ||
                 !stable.Readable || !stable.ExactUniqueTitle || !stable.Idle || stable.Generating || stable.Draft != "" ||

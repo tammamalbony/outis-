@@ -1097,7 +1097,8 @@ def apply_message(db, client, body):
             raise Rejected("NOT_IMPLEMENTED", "payload.action", "Recovery action unsupported; retain uncertainty", 501)
         w = bump(db, w, client, "PROMPT_RECOVERY_REPORTED",
                  {"promptId": prompt["id"], "outcome": p["outcome"], "evidenceRefs": p["evidenceRefs"]})
-        result = {"promptState": target, "retryAllowed": False}
+        result = {"promptState": target, "retryAllowed": False, "promptId": prompt["id"],
+                  "conversationId": c["id"], "ownershipEpoch": c["epoch"]}
     elif kind in ("EXECUTION_PLAN", "FOLLOW_UP_PLAN"):
         c, a = owned_conversation(db, client, w, corr)
         need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId", "blockerMessageId"},

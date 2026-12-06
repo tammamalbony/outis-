@@ -484,6 +484,8 @@ class FoundationTests(unittest.TestCase):
         result = self.message(wid, "RECOVERY_REPORT", recovery, recovered_prompt)
         self.assertEqual(result["promptState"], "SUBMITTED")
         self.assertFalse(result["retryAllowed"])
+        self.assertEqual((result["promptId"], result["conversationId"], result["ownershipEpoch"]),
+                         (recovered_prompt["promptId"], fresh["conversationId"], fresh["ownershipEpoch"]))
         response = self.mutate(wid, "record", kind="RESPONSE", content="Expected fixture acknowledgment", correlation=recovered_prompt)
         self.message(wid, "AGENT_RESPONSE", {"promptId": pc["promptId"], "agentId": corr["agentId"],
             "conversationId": corr["conversationId"], "responseRef": response["ref"],
