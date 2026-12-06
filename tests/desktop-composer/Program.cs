@@ -60,6 +60,12 @@ internal static class Program
         Require(!DesktopChatService.CheckBlankComposer(blank, (false, "Draft text present")).Ready,
             "The shared check must reject a nonempty composer.");
         var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        Require(DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "Codex" }),
+            "Coordinator creation requires an explicitly detected Codex workspace.");
+        Require(!DesktopChatService.IsCodexWorkspace(hiddenSwitcher) &&
+            !DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "ChatGPT" }) &&
+            !DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Window = "Multiple windows", Workspace = "Codex" }),
+            "Unknown, ChatGPT, and ambiguous windows must not pass the coordinator workspace guard.");
         Require(DesktopChatService.EvaluateNewView(hiddenSwitcher, detailed).Ready,
             "An explicitly selected Chat mode should identify ChatGPT when its workspace switcher is hidden.");
         Require(!DesktopChatService.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,

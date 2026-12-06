@@ -1186,9 +1186,24 @@ internal sealed class ProductionConversationRunner
 
         if (checkpoint.Phase == DesktopPromptPhase.Prepared && createChat)
         {
+            if (owned.Slot == "PLANNING")
+            {
+                var before = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
+                if (!DesktopChatService.IsCodexWorkspace(before))
+                {
+                    var draft = await Task.Run(DesktopChatAdapter.ReadCurrentComposer, cancellationToken);
+                    if (!draft.Supported || draft.Detail != "")
+                        throw new IOException("Cannot switch to Codex: the current composer is unavailable or contains a draft. Inspect it before retrying.");
+                    var switched = await Task.Run(() => DesktopChatAdapter.SwitchWorkspace("Codex"), cancellationToken);
+                    if (!DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
+                        throw new IOException("Codex workspace could not be verified before creating the coordinator chat: " + switched);
+                }
+            }
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
             await report("Opening a fresh ChatGPT conversation for the server-owned identity.");
-            var result = await Task.Run(DesktopChatAdapter.OpenNewChat, cancellationToken);
+            var result = await Task.Run(() => owned.Slot == "PLANNING"
+                ? DesktopChatAdapter.OpenNewChat(requireCodexWorkspace: true)
+                : DesktopChatAdapter.OpenNewChat(), cancellationToken);
             if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
                 throw new IOException("New chat creation could not be verified: " + result);
         }
@@ -1214,6 +1229,9 @@ internal sealed class ProductionConversationRunner
 
         if (checkpoint.Phase == DesktopPromptPhase.DraftIntended)
         {
+            if (createChat && owned.Slot == "PLANNING" &&
+                !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
+                throw new IOException("Codex workspace is no longer verified. The coordinator prompt was not sent.");
             ProductionChatObservation target;
             if (createChat)
                 target = await Task.Run(() => ProductionConversation.ObserveNewDraft(owned.Slot != "PLANNING"), cancellationToken);
@@ -1238,6 +1256,9 @@ internal sealed class ProductionConversationRunner
             }
             else if (decision != ProductionRunnerDecision.SubmitOnce)
                 throw new IOException("The owned ChatGPT conversation is not uniquely verified and ready. Draft was preserved; reconcile in the UI.");
+            if (createChat && owned.Slot == "PLANNING" &&
+                !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
+                throw new IOException("Codex workspace changed before Send. The coordinator draft was preserved.");
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);

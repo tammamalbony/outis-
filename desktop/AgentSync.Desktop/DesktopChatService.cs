@@ -4,6 +4,9 @@ namespace AgentSync.Desktop;
 
 internal static class DesktopChatService
 {
+    internal static bool IsCodexWorkspace(DesktopChatAdapter.DesktopSignals snapshot) =>
+        snapshot.Window == "Detected" && snapshot.Workspace == "Codex";
+
     internal static bool IsChatWorkspace(DesktopChatAdapter.DesktopSignals snapshot) =>
         snapshot.Window == "Detected" &&
         (snapshot.Workspace == "ChatGPT" || snapshot.Workspace == "Unknown" && snapshot.Mode is ("Chat" or "Work"));
