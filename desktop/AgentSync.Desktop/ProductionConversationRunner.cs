@@ -1133,8 +1133,9 @@ internal sealed class ProductionConversationRunner
         var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
             WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
         var prompts = conversation.GetProperty("prompts").EnumerateArray().Where(item =>
-            ReadRecoveryText(item, "stage") == "A_INITIALIZE" && ReadRecoveryText(item, "state") == "SUBMITTED").ToArray();
-        if (prompts.Length != 1) throw new IOException("Exactly one submitted coordinator initialization prompt is required.");
+            ReadRecoveryText(item, "stage") is ("A_INITIALIZE" or "B_INSTRUCTIONS") &&
+            ReadRecoveryText(item, "state") is ("SUBMITTED" or "RECONCILING")).ToArray();
+        if (prompts.Length != 1) throw new IOException("Exactly one submitted or uncertain coordinator initialization or instructions prompt is required.");
         var prompt = await ReadWholeRecordAsync(workflowId, "PROMPT", WorkflowV2Client.RequiredString(prompts[0], "promptId"));
         var before = await Task.Run(DesktopChatAdapter.ReadCurrentComposer, cancellationToken);
         if (!before.Supported || before.Detail != "") throw new IOException("The current composer is not verified empty. Its draft was preserved.");
@@ -1144,14 +1145,16 @@ internal sealed class ProductionConversationRunner
         var first = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
         await Task.Delay(1500, cancellationToken);
         var second = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
-        var expected = IdentityPrompt(owned, title).Expected;
+        var stage = WorkflowV2Client.RequiredString(prompts[0], "stage");
+        var expected = stage == "A_INITIALIZE" ? IdentityPrompt(owned, title).Expected :
+            PlanningInstructions(PlanningInput.FromCommand(command), owned, title).Expected;
         bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
             chat.Title == title && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
         if (!Valid(first) || !Valid(second) || first.Conversation != second.Conversation)
-            throw new IOException("The exact coordinator title, submitted prompt and stable initialization reply could not all be verified. No recovery was performed.");
-        return $"Coordinator recovery inspection | Workflow {workflowId}\nChat: {title}\nServer prompt state: SUBMITTED\n" +
-            $"The exact last message and stable initialization reply match. Server ownership and registration still require reconciliation. No prompt was sent.\n\n" +
+            throw new IOException("The exact coordinator title, submitted prompt and stable expected reply could not all be verified. No recovery was performed and nothing was resent.");
+        return $"Coordinator recovery inspection | Workflow {workflowId}\nChat: {title}\nStage: {stage}\nServer prompt state: {ReadRecoveryText(prompts[0], "state")}\n" +
+            $"The exact last message and stable expected reply match. Server ownership and prompt state still require reconciliation. No prompt was sent.\n\n" +
             $"Last submitted message:\n{second.Conversation!.LastMessage}\n\nLast response:\n{second.Conversation.LastResponse}";
     }
 
