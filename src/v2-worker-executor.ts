@@ -144,7 +144,7 @@ export class WorkerExecutor {
         j.phase='ATTEMPTED';await save();
         const grant=await authorize('submit');
         try {await this.browser.submit({...c,leaseExpiresAt:grant.leaseExpiresAt},j.tabId!,j.url!);}
-        catch {await report('External submission result is uncertain; inspect exact last user message.');}
+        catch { /* The persisted attempt permits observation only; the next pass verifies the saved chat without resending. */ }
         return;
       }
       if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){

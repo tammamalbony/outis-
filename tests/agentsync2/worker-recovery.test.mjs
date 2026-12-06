@@ -68,6 +68,7 @@ test('R01/R02: uncertain Send, Stop-only provisional evidence and restart never 
   const f=await fixture();f.failSend();
   await f.step();
   assert.equal(await f.phase(),'ATTEMPTED');
+  assert.equal(f.recovery.length,0,'A lost send acknowledgment must remain observable without prematurely fencing recovery.');
   assert.ok(f.calls.indexOf('INTENDED')<f.calls.indexOf('send'));
   f.restart();
   f.setPage({state:'GENERATING',observedAt:at(1)});

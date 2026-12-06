@@ -1142,6 +1142,16 @@ internal sealed class ProductionConversationRunner
         var search = await Task.Run(() => DesktopChatAdapter.Search(title, verifyAbsence: false, requireUnique: true), cancellationToken);
         if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
             throw new IOException("Could not reopen the unique coordinator chat: " + search);
+        var idle = await DesktopChatService.Check(() =>
+        {
+            var snapshot = DesktopChatAdapter.Observe();
+            var ready = DesktopChatService.IsCodexWorkspace(snapshot) &&
+                snapshot.Conversation is { IsNew: false } chat && chat.Title == title &&
+                snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
+            return (ready, "Waiting for the exact coordinator chat to become idle; no prompt will be resent.");
+        }, TimeSpan.FromMinutes(6), TimeSpan.FromMilliseconds(1500), null, cancellationToken);
+        if (idle is not { Ready: true })
+            throw new IOException("The exact coordinator chat did not become verifiably idle. No recovery was performed or prompt resent.");
         var first = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
         await Task.Delay(1500, cancellationToken);
         var second = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
