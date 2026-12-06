@@ -302,6 +302,8 @@ public partial class MainWindow
             new("Verify the test chat title", () => run.CheckTitle()),
             new("Search and reopen the exact chat", () => run.Search()),
             new("Confirm title and both messages after reopening", () => run.CheckReopened()),
+            new("Send a second test message", () => run.SendSecond()),
+            new("Verify the second message and reply", () => run.CheckSecondReply()),
             new("Delete or archive the test chat in ChatGPT", null),
         } : DesktopChatAdapter.TestControls.Select(item =>
             new ChatTestStep(item.Label, () => DesktopChatAdapter.InspectTestControl(item.Label))).ToArray();
@@ -501,7 +503,7 @@ public partial class MainWindow
             var budget = !waitForResult ? TimeSpan.Zero : stepIndex switch
             {
                 2 or 6 => TimeSpan.FromSeconds(10),
-                7 => TimeSpan.FromSeconds(45),
+                7 or 12 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
             var observed = await DesktopChatService.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),

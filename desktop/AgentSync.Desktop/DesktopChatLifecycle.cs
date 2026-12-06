@@ -5,10 +5,13 @@ internal sealed class DesktopChatLifecycle
     private readonly string marker = Guid.NewGuid().ToString("N");
     private bool sendAttempted;
     private bool searchConfirmed;
+    private bool secondSendAttempted;
     private string? requestedCleanup;
 
     internal string Title => $"AgentSync test {marker}";
     internal string Reply => $"AGENTSYNC-{marker}";
+    internal string SecondReply => $"AGENTSYNC-SECOND-{marker}";
+    internal string SecondPrompt => $"This is the second AgentSync test message. Reply with only this code: {SecondReply}";
     internal string Prompt => $"This is a temporary AgentSync Desktop control test. " +
         $"Name this conversation exactly: {Title}. Reply with only this code: {Reply}";
 
@@ -38,7 +41,11 @@ internal sealed class DesktopChatLifecycle
             "Require an exact search result.", "Open the result and verify the displayed title."),
         10 => ("Read the reopened conversation title, last message, and last response.",
             "Match all three to the current run.", "Confirm the search opened the same temporary chat."),
-        11 => ("Check whether the verified test chat is still open.",
+        11 => ("Check the reopened test chat, then enter and send a second unique prompt.",
+            "Require the exact verified title and first exchange; send once.", "Confirm the second message in the same conversation."),
+        12 => ("Read the second response and generation status.",
+            "Require the second prompt and its exact response in the same titled chat.", "Wait until generation stops."),
+        13 => ("Check whether the verified test chat is still open.",
             "Use Delete, or Archive if Delete is unavailable, on the verified temporary chat.", "Verify cleanup in ChatGPT or pause for operator confirmation."),
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
     };
@@ -135,11 +142,39 @@ internal sealed class DesktopChatLifecycle
     internal (bool Ready, string Result) CheckReopened() =>
         searchConfirmed ? CheckTitle() : (false, "The exact title has not been reopened from search.");
 
+    internal (bool Ready, string Result) SendSecond()
+    {
+        var chat = DesktopChatAdapter.ReadCurrentConversation();
+        if (!searchConfirmed || chat?.Title != Title) return (false, "The reopened test chat is not verified.");
+        if (DesktopChatAdapter.DraftMatches(chat.LastMessage, SecondPrompt))
+            return (true, "Second message is already visible in the verified test chat.");
+        if (secondSendAttempted) return (false, "Second Send is uncertain. Inspect the chat before another run.");
+        if (!MatchesMessage(chat) || !MatchesReply(chat)) return (false, "The first test exchange could not be verified.");
+        var draft = DesktopChatAdapter.EditDraft(SecondPrompt, false);
+        if (!draft.Supported) return draft;
+        secondSendAttempted = true;
+        var sent = DesktopChatAdapter.SendDraft(SecondPrompt);
+        if (!sent.Supported && (sent.Detail == "No unique enabled Send button was found near the composer." ||
+            sent.Detail == "The enabled Send button could not be activated.")) secondSendAttempted = false;
+        return sent;
+    }
+
+    internal (bool Ready, string Result) CheckSecondReply()
+    {
+        var snapshot = DesktopChatAdapter.Observe();
+        var chat = snapshot.Conversation;
+        return snapshot.Window == "Detected" && snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" &&
+            chat?.Title == Title && DesktopChatAdapter.DraftMatches(chat.LastMessage, SecondPrompt) &&
+            DesktopChatAdapter.DraftMatches(chat.LastResponse, SecondReply)
+            ? (true, "Second message and exact reply verified in the test chat.")
+            : (false, "Wait for the second message and exact reply in the verified test chat.");
+    }
+
     internal string CleanUpTestChat(bool autoConfirm = false)
     {
         if (requestedCleanup is not null) return requestedCleanup;
         var chat = DesktopChatAdapter.ReadCurrentConversation();
-        if (!searchConfirmed || chat is null || chat.Title != Title || !MatchesMessage(chat) || !MatchesReply(chat))
+        if (!searchConfirmed || chat is null || chat.Title != Title || !CheckSecondReply().Ready)
             return "Reopen the verified test chat from Step 9 before cleanup.";
         var result = DesktopChatAdapter.RunCurrentChatCommand(chat, archive: false, allowArchiveFallback: true, confirmTestDeletion: autoConfirm);
         if (result.Contains(" requested for “", StringComparison.Ordinal)) requestedCleanup = result;
@@ -172,7 +207,8 @@ internal sealed class DesktopChatLifecycle
         var snapshot = DesktopChatAdapter.ReadCurrentConversation();
         if (!searchConfirmed || snapshot is null)
             return (false, "First verify the reopened chat and keep ChatGPT Desktop available.");
-        if (snapshot.Title == Title || MatchesMessage(snapshot) || MatchesReply(snapshot))
+        if (snapshot.Title == Title || MatchesMessage(snapshot) || MatchesReply(snapshot) ||
+            DesktopChatAdapter.DraftMatches(snapshot.LastMessage, SecondPrompt) || DesktopChatAdapter.DraftMatches(snapshot.LastResponse, SecondReply))
             return (false, $"The test chat is still open. Delete only “{Title}” from ChatGPT's Chat actions menu.");
         return (true, "The verified test chat is no longer open.");
     }
