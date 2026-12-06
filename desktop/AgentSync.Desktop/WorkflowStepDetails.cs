@@ -46,6 +46,8 @@ internal static class WorkflowStepDetails
         };
         if (prompt == "SUBMITTED" && expired == "Expired")
             lines.Add("Attention: the submitted prompt has an expired lease. Ownership reconciliation is required; do not resend it.");
+        else if (prompt == "PREPARED" && !runnerActive)
+            lines.Add("Attention: initialization is prepared but not recorded as sent. Preserve existing drafts, open a fresh empty Codex chat, and select Run queued action. Do not send the prompt manually.");
         else if (prompt == "RECONCILING")
             lines.Add("Attention: the prompt outcome remains uncertain. Reconciliation is required before proceeding.");
         else if (stop == "Visible") lines.Add("ChatGPT reports a Stop control; wait for generation to finish.");

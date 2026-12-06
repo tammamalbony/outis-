@@ -1250,7 +1250,7 @@ internal sealed class ProductionConversationRunner
                 TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (check is not { Ready: true })
-                throw new IOException("Could not verify the new composer. " + check?.Result);
+                throw new IOException("Could not verify a fresh empty Codex chat. Preserve any existing draft, open a fresh empty Codex chat, then select Run queued action. Do not send the prompt manually. " + check?.Result);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
         }
         else if (checkpoint.Phase == DesktopPromptPhase.Prepared)

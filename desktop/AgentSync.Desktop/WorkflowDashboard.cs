@@ -288,8 +288,15 @@ public partial class MainWindow
                     !pendingWorkflowControl && DateTimeOffset.UtcNow - monitoredSince >= TimeSpan.FromSeconds(30))
                 {
                     inactivityInspected = true;
+                    var planning = snapshot.TryGetProperty("agentTracking", out var tracking) && tracking.ValueKind == JsonValueKind.Array
+                        ? tracking.EnumerateArray().FirstOrDefault(agent => ReadText(agent, "slot") == "PLANNING") : default;
+                    var promptState = ReadText(planning, "promptState");
                     var observed = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
-                    if (observed.Window != "Detected" || observed.Controls.GetValueOrDefault("Stop") != "Not detected")
+                    if (promptState == "PREPARED")
+                    {
+                        inactivityNotice = "Coordinator initialization is prepared but not recorded as sent. Preserve any existing draft, open a fresh empty Codex chat, then use Run queued action. Do not send the prompt manually.";
+                    }
+                    else if (observed.Window != "Detected" || observed.Controls.GetValueOrDefault("Stop") != "Not detected")
                     {
                         inactivityNotice = "Inactivity check: ChatGPT is generating or unavailable; waiting without sending.";
                         inactivityInspected = false;

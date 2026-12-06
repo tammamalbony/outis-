@@ -69,6 +69,14 @@ internal static class Program
                 detail.Contains("dispatch: Not allowed", StringComparison.Ordinal) && detail.Contains("chat registered: No", StringComparison.Ordinal),
                 "A submitted prompt with expired ownership must be reported as requiring reconciliation, not completion.");
         }
+        using (var preparedDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"PREPARED\",\"chat\":null,\"leaseExpired\":true}]}"))
+        using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false,\"reclaimable\":true}]"))
+        {
+            var detail = WorkflowStepDetails.Describe(preparedDoc.RootElement, commandsDoc.RootElement, hiddenSwitcher, false);
+            Require(detail.Contains("fresh empty Codex chat", StringComparison.Ordinal) && detail.Contains("Run queued action", StringComparison.Ordinal) &&
+                detail.Contains("Do not send the prompt manually", StringComparison.Ordinal),
+                "A prepared coordinator should show safe recovery steps without suggesting a duplicate send.");
+        }
         Require(DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "Codex" }),
             "Coordinator creation requires an explicitly detected Codex workspace.");
         Require(!DesktopChatService.IsCodexWorkspace(hiddenSwitcher) &&
