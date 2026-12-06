@@ -22,6 +22,11 @@ public partial class MainWindow
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;
+    private string? monitoredWorkflow;
+    private long? monitoredVersion;
+    private DateTimeOffset monitoredSince;
+    private bool inactivityInspected;
+    private string? inactivityNotice;
     private bool pendingWorkflowControl;
     private Button? reconcileWorkflowControl;
     private TextBlock? workflowState;
@@ -261,6 +266,41 @@ public partial class MainWindow
                 selectedWorkflowState = WorkflowV2Client.RequiredString(snapshot, "state");
                 pendingWorkflowControl = client.ReadPendingControl(idSelected) is not null;
                 workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
+                if (monitoredWorkflow != idSelected || monitoredVersion != selectedWorkflowVersion)
+                {
+                    monitoredWorkflow = idSelected;
+                    monitoredVersion = selectedWorkflowVersion;
+                    monitoredSince = DateTimeOffset.UtcNow;
+                    inactivityInspected = false;
+                    inactivityNotice = null;
+                }
+                else if (!inactivityInspected && selectedWorkflowVersion.HasValue &&
+                    selectedWorkflowState == "PREPARING_TASK_LIST" && !IsTrue(pending, "dispatchPaused") &&
+                    !pendingWorkflowControl && DateTimeOffset.UtcNow - monitoredSince >= TimeSpan.FromSeconds(30))
+                {
+                    inactivityInspected = true;
+                    var observed = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
+                    if (observed.Window != "Detected" || observed.Controls.GetValueOrDefault("Stop") != "Not detected")
+                    {
+                        inactivityNotice = "Inactivity check: ChatGPT is generating or unavailable; waiting without sending.";
+                        inactivityInspected = false;
+                        monitoredSince = DateTimeOffset.UtcNow;
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
+                            await runner.InspectCoordinatorRecoveryAsync(idSelected);
+                            inactivityNotice = "Inactivity check: submitted message and reply verified. Ownership reconciliation is required; no prompt was resent.";
+                        }
+                        catch (Exception error) when (error is IOException or InvalidOperationException or JsonException)
+                        {
+                            inactivityNotice = "Inactivity check paused: " + error.Message;
+                        }
+                    }
+                }
+                if (inactivityNotice is not null) workflowTracking.Text += "\n" + inactivityNotice;
                 workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
