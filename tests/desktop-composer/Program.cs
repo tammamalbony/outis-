@@ -48,6 +48,7 @@ internal static class Program
         Require(DesktopChatAdapter.NewChatEvidence("New task", true, false, false, true, true) is null,
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
+        CheckCoordinatorJournalRebind();
         CheckA0PlanValidation();
         CheckA0ExecutionContinuation();
         CheckA0RoundReviewPackets();
@@ -247,6 +248,38 @@ internal static class Program
         Require(interrupted is { Ready: false, Result: "Waiting for reply" },
             "Stopping during a wait lost the last observation.");
         Console.WriteLine("PASS Auto-run: pauses, resumes, retries observations, stops after failures, and preserves evidence on cancel.");
+    }
+
+    private static void CheckCoordinatorJournalRebind()
+    {
+        var oldRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
+        try
+        {
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", Path.Combine(Path.GetTempPath(), "agentsync-journal-" + Guid.NewGuid().ToString("N")));
+            var journal = new DesktopPromptJournal("http://127.0.0.1:8765", "fixture-client");
+            const string text = "fixture initialization";
+            var command = new DesktopPromptCommand("cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
+                1, 1, "prompt", DesktopPromptStage.A_INITIALIZE, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
+                null, null, "ack", null, null, null);
+            var checkpoint = journal.Open(command);
+            using var invalid = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            RequireThrows(() => journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement), "An unsent checkpoint must not migrate.");
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
+            using var wrong = JsonDocument.Parse("{\"conversationId\":\"other\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            RequireThrows(() => journal.RebindSubmittedInitialization(checkpoint, wrong.RootElement), "An unrelated lease must not migrate the checkpoint.");
+            var migrated = journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement);
+            Require(migrated.Phase == DesktopPromptPhase.Submitted && migrated.Command.OwnershipEpoch == 2,
+                "Recovery must preserve the submitted phase and fence the old epoch.");
+            Require(journal.Open(migrated.Command) == migrated, "The migrated checkpoint must survive reopening.");
+            Require(journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement) == migrated,
+                "Replaying the same lease receipt must recover the committed migration without another transition.");
+            RequireThrows(() => journal.Open(command), "The old ownership epoch must be rejected after migration.");
+            Console.WriteLine("PASS Coordinator journal migration preserves submission and fences the old epoch.");
+        }
+        finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", oldRoot); }
     }
 
     private static void CheckProductionRunnerDecisions()

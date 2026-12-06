@@ -58,6 +58,29 @@ internal sealed class DesktopPromptJournal
         JsonSerializer.Deserialize<DesktopPromptCheckpoint>(DesktopSecretFile.Read(path))
         ?? throw new IOException("Unreadable command checkpoint. No action is safe.");
 
+    // Rebind only a durably submitted initialization after the server fenced its old owner.
+    // This transition never authorizes chat creation or another send.
+    internal DesktopPromptCheckpoint RebindSubmittedInitialization(DesktopPromptCheckpoint current, JsonElement leaseReceipt)
+    {
+        lock (gate)
+        {
+            var path = FileFor(current.Command.CommandId, current.Command.PromptId);
+            if (current.Phase != DesktopPromptPhase.Submitted || current.Command.Role != "PLANNING" ||
+                current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+                !leaseReceipt.TryGetProperty("conversationId", out var conversation) || conversation.GetString() != current.Command.ConversationId ||
+                !leaseReceipt.TryGetProperty("ownershipEpoch", out var epoch) || !epoch.TryGetInt64(out var newEpoch) ||
+                newEpoch != current.Command.OwnershipEpoch + 1 ||
+                !leaseReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False)
+                throw new InvalidOperationException("A matching fenced lease and submitted coordinator checkpoint are required.");
+            var rebound = current with { Command = current.Command with { OwnershipEpoch = newEpoch } };
+            var stored = Read(path);
+            if (stored == rebound) return stored;
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(rebound));
+            return rebound;
+        }
+    }
+
     internal DesktopPromptCheckpoint Transition(DesktopPromptCheckpoint current, DesktopPromptPhase next,
         string? response = null, string? responseRef = null)
     {
