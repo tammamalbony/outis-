@@ -75,6 +75,7 @@ test('R01/R02: uncertain Send, Stop-only provisional evidence and restart never 
   await f.step();
   assert.equal(f.count('CONFIRMED'),0);
   f.response(3);await f.step();
+  assert.equal(f.count('CONFIRMED'),0,'One idle response observation is not yet a stable confirmation.');
   f.response(5);await f.step();
   assert.equal(f.count('send'),1);
   assert.equal(f.count('CONFIRMED'),1);

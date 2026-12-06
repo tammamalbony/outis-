@@ -10,7 +10,7 @@ export type ChromeSnapshot = {
   pageLoaded:boolean; composerVisible:boolean; composerEmpty:boolean; composerTextTruncated:boolean;
   voiceVisible:boolean; voiceEnabled:boolean; arrowVisible:boolean; arrowEnabled:boolean; stopVisible:boolean; pauseVisible:boolean;
   state:string; latestUserMessage:string; latestUserMessageTruncated:boolean;
-  latestReplyText:string; latestReplyTruncated:boolean; conversationUrl:string; hasConversationUrl:boolean;
+  latestReplyText:string; latestReplyTruncated:boolean; conversationUrl:string; hasConversationUrl:boolean; userMessageCount:number;
 };
 
 export function commonChromeObservation(s:ChromeSnapshot, attemptedPrompt?:string):CommonChatObservation {
@@ -19,10 +19,12 @@ export function commonChromeObservation(s:ChromeSnapshot, attemptedPrompt?:strin
   const composer=!known||s.composerTextTruncated?'UNKNOWN':s.composerEmpty?'EMPTY':'NOT_EMPTY';
   const submitted=composer==='EMPTY' && !!attemptedPrompt && !s.latestUserMessageTruncated &&
     s.latestUserMessage.replace(/\r\n/g,'\n')===attemptedPrompt.replace(/\r\n/g,'\n');
+  const isNew=s.state==='NEW' && !s.hasConversationUrl && s.userMessageCount===0 && !s.latestUserMessage;
+  const knownChat=isNew || (s.hasConversationUrl && !!s.conversationUrl && !s.latestUserMessageTruncated && !!s.latestUserMessage);
   return {
-    chat:s.state==='NEW'?'NEW':'UNKNOWN',
+    chat:isNew?'NEW':'UNKNOWN',
     activity:composer==='EMPTY' && stop===true?'WORKING':
-      composer==='EMPTY' && stop===false && s.voiceVisible && s.voiceEnabled?'IDLE':'UNKNOWN',
+      composer==='EMPTY' && stop===false && s.voiceVisible && s.voiceEnabled && knownChat?'IDLE':'UNKNOWN',
     prompt:submitted?'SUBMITTED':composer==='NOT_EMPTY' && s.arrowVisible && s.arrowEnabled?'READY':'UNKNOWN',
     composer,
     detectors:{voice:known?s.voiceVisible:null,arrow:known?s.arrowVisible:null,stop},

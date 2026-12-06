@@ -74,6 +74,9 @@ internal static class Program
         Require(generatingCommon.activity == "WORKING", "Stop with an empty composer should be working.");
         var sentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "sent text" } }, (true, ""), "sent text");
         Require(sentCommon.prompt == "SUBMITTED", "An empty composer and exact attempted message should be submitted.");
+        var knownExisting = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat", LastMessage = "sent text" } }, (true, ""));
+        var missingTurn = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat" } }, (true, ""));
+        Require(knownExisting.activity == "IDLE" && missingTurn.activity == "UNKNOWN", "A saved idle chat must have its name and a readable last user turn.");
         var differentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "different" } }, (true, ""), "sent text");
         Require(differentCommon.prompt == "UNKNOWN", "A different last message must not confirm submission.");
         using (var stateDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"SUBMITTED\",\"chat\":null,\"leaseExpired\":true}]}"))
@@ -357,6 +360,13 @@ internal static class Program
             DesktopPromptJournal.Fingerprint(prompt), previousPrompt, previousResponse, null, null, null, null);
         var checkpoint = new DesktopPromptCheckpoint(command, DesktopPromptPhase.DraftIntended, null, null, null, null);
         var ownedReady = new ProductionChatObservation(true, true, false, false, true, "", previousPrompt, previousResponse);
+        var observedReply = ownedReady with { LastPrompt = prompt, LastResponse = stableResponse };
+        Require(ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply),
+            "Two matching idle observations should confirm the existing turn.");
+        Require(!ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { Generating = true, Idle = false }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { LastPrompt = "other" }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { LastResponse = "changed" }),
+            "Generating, wrong-prompt and unstable-response samples must not confirm recovery.");
         Require(ProductionConversationRunner.Decide(checkpoint, ownedReady) == ProductionRunnerDecision.PrepareDraft,
             "A verified idle chat with the previous turn should permit preparing a new draft.");
         var ownedDraft = ownedReady with { Draft = prompt };

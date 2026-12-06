@@ -151,12 +151,21 @@ export class WorkerExecutor {
         await authorize('observe');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         j.tabId=page.tabId;await save();
+        if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
+        if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
+          if(j.candidate){delete j.candidate;await save();}
+          return;
+        }
         if(!sameText(page.latestUser,c.prompt)||!page.latestUserId||page.latestUserId===j.baselineUserId){
-          if(page.state==='GENERATING') return; // provisional stop-control evidence, not a confirmed send
           await report('Latest user message does not prove the recorded prompt was submitted.');return;
         }
         const url=exactConversation(page.url);
         if(j.url!==home&&j.url!==url) throw new Error('Unexpected conversation navigation.');
+        const hash=await fingerprint(page.reply);
+        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
+          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
+        }
+        if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
         if(j.phase==='ATTEMPTED'){
           if(c.stage==='A_INITIALIZE') await this.server.bindConversation(client,c,url,c.promptId+':bind');
           j.url=url;
@@ -164,16 +173,6 @@ export class WorkerExecutor {
           await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
           j.phase='CONFIRMED';await save();
         }
-        if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
-        if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
-          if(j.candidate){delete j.candidate;await save();}
-          return;
-        }
-        const hash=await fingerprint(page.reply);
-        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
-          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
-        }
-        if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
         j.phase='CAPTURED';await save();
       }

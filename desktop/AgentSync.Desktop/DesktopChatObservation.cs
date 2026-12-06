@@ -25,8 +25,10 @@ internal static class DesktopChatObservation
         var composerState = !composer.Supported || signals.Window != "Detected" ? "UNKNOWN" :
             composer.Detail == "" ? "EMPTY" : "NOT_EMPTY";
         var conversation = signals.Conversation;
+        var knownChat = conversation?.IsNew == true ||
+            (!string.IsNullOrWhiteSpace(conversation?.Title) && !string.IsNullOrWhiteSpace(conversation?.LastMessage));
         var activity = composerState == "EMPTY" && stop == true ? "WORKING" :
-            composerState == "EMPTY" && stop == false && signals.Controls.GetValueOrDefault("Voice") == "Visible" ? "IDLE" : "UNKNOWN";
+            composerState == "EMPTY" && stop == false && signals.Controls.GetValueOrDefault("Voice") == "Visible" && knownChat ? "IDLE" : "UNKNOWN";
         var submitted = composerState == "EMPTY" && !string.IsNullOrEmpty(attemptedPrompt) &&
             DesktopPromptRecovery.Same(conversation?.LastMessage, attemptedPrompt);
         var prompt = submitted ? "SUBMITTED" : composerState == "NOT_EMPTY" && arrow == true && signals.Controls.GetValueOrDefault("Send arrow") == "Visible"

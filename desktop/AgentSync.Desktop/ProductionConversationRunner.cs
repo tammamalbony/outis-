@@ -1313,17 +1313,13 @@ internal sealed class ProductionConversationRunner
             await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
             var sent = await Task.Run(() => DesktopChatAdapter.SendDraft(body), cancellationToken);
-            if (!sent.Supported)
-            {
-                await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
-                    CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-                throw new IOException("Send outcome is uncertain. Do not retry; inspect the exact prompt and reconcile.");
-            }
-            var submission = await DesktopChatService.Check(
+            var submission = sent.Supported ? await DesktopChatService.Check(
                 () => (ReadSubmission(body), "Waiting for ChatGPT to show the exact submitted turn and an empty composer."),
-                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken);
+                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
-            if (submission is not { Ready: true })
+            var recovered = submission is { Ready: true } ||
+                (!createChat && await WaitForExistingTurnAsync(checkpoint, owned));
+            if (!recovered)
             {
                 await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
                     CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -1464,6 +1460,50 @@ internal sealed class ProductionConversationRunner
         return new(DesktopChatService.IsUsableWindow(snapshot, owned.Slot != "PLANNING") && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
             common.activity == "WORKING", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
+    }
+
+    private async Task<bool> WaitForExistingTurnAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
+    {
+        ProductionChatObservation? prior = null;
+        var reopened = false;
+        var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DateTimeOffset.UtcNow >= nextRenewal)
+            {
+                var status = await StatusAsync(owned.WorkflowId);
+                await client.CallAsync("lease", new { workflowId = owned.WorkflowId, agentId = owned.AgentId,
+                    conversationId = owned.ConversationId, ownershipEpoch = owned.OwnershipEpoch, action = "RENEW",
+                    expectedVersion = CurrentVersion(status), idempotencyKey = Guid.NewGuid().ToString("N") }, cancellationToken);
+                nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
+            }
+            var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen: !reopened), cancellationToken);
+            reopened = current.Readable && current.ExactUniqueTitle;
+            var responseMatches = current.LastResponse is not null &&
+                !DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.PreviousResponse) &&
+                (checkpoint.Command.ExpectedAcknowledgment is null ||
+                 DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.ExpectedAcknowledgment));
+            if (current.Readable && current.ExactUniqueTitle && current.Idle && !current.Generating && current.Draft == "" &&
+                DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
+            {
+                if (prior is not null && MatchesRecoveredTurn(checkpoint.Command, prior, current)) return true;
+                prior = current;
+            }
+            else prior = null;
+            await report("Checking the registered chat for the sent prompt and an idle, stable response; no prompt will be resent.");
+            await Task.Delay(1500, cancellationToken);
+        }
+        return false;
+    }
+
+    internal static bool MatchesRecoveredTurn(DesktopPromptCommand command, ProductionChatObservation first, ProductionChatObservation second)
+    {
+        bool Valid(ProductionChatObservation sample) => sample.Readable && sample.ExactUniqueTitle && sample.Idle &&
+            !sample.Generating && sample.Draft == "" && DesktopPromptRecovery.Same(sample.LastPrompt, command.Body) &&
+            !string.IsNullOrWhiteSpace(sample.LastResponse) && !DesktopPromptRecovery.Same(sample.LastResponse, command.PreviousResponse) &&
+            (command.ExpectedAcknowledgment is null || DesktopPromptRecovery.Same(sample.LastResponse, command.ExpectedAcknowledgment));
+        return Valid(first) && Valid(second) && DesktopPromptRecovery.Same(first.LastResponse, second.LastResponse);
     }
 
     private static bool ReadExactDraft(string expected)

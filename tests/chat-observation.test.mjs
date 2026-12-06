@@ -5,7 +5,7 @@ import {commonChromeObservation} from '../src/chat-observation.ts';
 const base={pageLoaded:true,composerVisible:true,composerEmpty:true,composerTextTruncated:false,
   voiceVisible:true,voiceEnabled:true,arrowVisible:false,arrowEnabled:false,stopVisible:false,pauseVisible:false,state:'IDLE',
   latestUserMessage:'hello',latestUserMessageTruncated:false,latestReplyText:'ready',latestReplyTruncated:false,
-  conversationUrl:'https://chatgpt.com/c/123',hasConversationUrl:true};
+  conversationUrl:'https://chatgpt.com/c/123',hasConversationUrl:true,userMessageCount:1};
 test('maps independently observed chat, composer, controls and turns',()=>{
   const o=commonChromeObservation(base);
   assert.equal(o.activity,'IDLE'); assert.equal(o.composer,'EMPTY');
@@ -33,4 +33,10 @@ test('submission requires the exact attempted prompt and an empty composer',()=>
   assert.equal(commonChromeObservation(base,'different').prompt,'UNKNOWN');
   assert.equal(commonChromeObservation({...base,latestUserMessageTruncated:true},'hello').prompt,'UNKNOWN');
   assert.equal(commonChromeObservation({...base,composerEmpty:false},'hello').prompt,'UNKNOWN');
+});
+test('idle existing chat requires its link and last submitted message',()=>{
+  assert.equal(commonChromeObservation({...base,latestUserMessage:''}).activity,'UNKNOWN');
+  assert.equal(commonChromeObservation({...base,hasConversationUrl:false}).activity,'UNKNOWN');
+  const fresh=commonChromeObservation({...base,state:'NEW',hasConversationUrl:false,conversationUrl:'',userMessageCount:0,latestUserMessage:''});
+  assert.equal(fresh.chat,'NEW'); assert.equal(fresh.activity,'IDLE');
 });
