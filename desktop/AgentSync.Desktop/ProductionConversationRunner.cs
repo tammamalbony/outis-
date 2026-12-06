@@ -1118,6 +1118,43 @@ internal sealed class ProductionConversationRunner
         await report("User decision recorded by server. Refresh for the next planning command.");
     }
 
+    internal async Task<string> InspectCoordinatorRecoveryAsync(string workflowId)
+    {
+        var commands = await client.CommandsAsync(cancellationToken);
+        var matches = commands.GetProperty("commands").EnumerateArray().Where(item =>
+            ReadRecoveryText(item, "workflowId") == workflowId && ReadRecoveryText(item, "kind") == "PREPARE_TASK_LIST").ToArray();
+        if (matches.Length != 1) throw new IOException("A unique pending coordinator command is required.");
+        var command = matches[0];
+        var payload = command.GetProperty("payload");
+        var owned = new OwnedDesktopConversation(workflowId, WorkflowV2Client.RequiredString(payload, "agentId"),
+            WorkflowV2Client.RequiredString(payload, "conversationId"), payload.GetProperty("ownershipEpoch").GetInt64(), "PLANNING");
+        var title = CommandTitle(command, owned);
+        var status = await StatusAsync(workflowId);
+        var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
+            WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
+        var prompts = conversation.GetProperty("prompts").EnumerateArray().Where(item =>
+            ReadRecoveryText(item, "stage") == "A_INITIALIZE" && ReadRecoveryText(item, "state") == "SUBMITTED").ToArray();
+        if (prompts.Length != 1) throw new IOException("Exactly one submitted coordinator initialization prompt is required.");
+        var prompt = await ReadWholeRecordAsync(workflowId, "PROMPT", WorkflowV2Client.RequiredString(prompts[0], "promptId"));
+        var before = await Task.Run(DesktopChatAdapter.ReadCurrentComposer, cancellationToken);
+        if (!before.Supported || before.Detail != "") throw new IOException("The current composer is not verified empty. Its draft was preserved.");
+        var search = await Task.Run(() => DesktopChatAdapter.Search(title, verifyAbsence: false, requireUnique: true), cancellationToken);
+        if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+            throw new IOException("Could not reopen the unique coordinator chat: " + search);
+        var first = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
+        await Task.Delay(1500, cancellationToken);
+        var second = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
+        var expected = IdentityPrompt(owned, title).Expected;
+        bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
+            snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
+            chat.Title == title && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
+        if (!Valid(first) || !Valid(second) || first.Conversation != second.Conversation)
+            throw new IOException("The exact coordinator title, submitted prompt and stable initialization reply could not all be verified. No recovery was performed.");
+        return $"Coordinator recovery inspection | Workflow {workflowId}\nChat: {title}\nServer prompt state: SUBMITTED\n" +
+            $"The exact last message and stable initialization reply match. Server ownership and registration still require reconciliation. No prompt was sent.\n\n" +
+            $"Last submitted message:\n{second.Conversation!.LastMessage}\n\nLast response:\n{second.Conversation.LastResponse}";
+    }
+
     internal async Task<string> BuildCoordinatorRecoveryAsync(string workflowId)
     {
         var status = await StatusAsync(workflowId);

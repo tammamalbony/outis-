@@ -133,6 +133,7 @@ public partial class MainWindow
         workflowTracking.LineHeight = 23;
         workflowTracking.Margin = new Thickness(0, 10, 0, 0);
         var recovery = new WrapPanel();
+        recovery.Children.Add(DashboardAction("Inspect existing coordinator", "\uE8B6", async () => await InspectExistingCoordinatorAsync()));
         recovery.Children.Add(DashboardAction("Copy recovery", "\uE8C8", async () => await RecoverCoordinatorAsync(false)));
         recovery.Children.Add(DashboardAction("Open recovery draft", "\uE8A7", async () => await RecoverCoordinatorAsync(true)));
         recovery.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
@@ -302,6 +303,23 @@ public partial class MainWindow
         }
         finally { dispatchPauseBusy = false; }
         await RefreshWorkflowsAsync(true);
+    }
+
+    private async Task InspectExistingCoordinatorAsync()
+    {
+        if (selectedWorkflowId is not { } workflowId) return;
+        await RunWorkflowActionAsync(async client =>
+        {
+            if (openingChat) throw new IOException("Another chat operation is active.");
+            openingChat = true;
+            try
+            {
+                var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
+                var inspection = await runner.InspectCoordinatorRecoveryAsync(workflowId);
+                Copy(inspection, "Coordinator inspection copied. Ownership recovery is still required.");
+            }
+            finally { openingChat = false; }
+        });
     }
 
     private async Task RecoverCoordinatorAsync(bool draft)
