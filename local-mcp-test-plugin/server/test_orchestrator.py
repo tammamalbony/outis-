@@ -492,6 +492,36 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_prompts WHERE conversation_id=?", (corr["conversationId"],)).fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT state FROM v2_prompts WHERE id=?", (pc["promptId"],)).fetchone()[0], "RESPONSE_CAPTURED")
 
+    def test_uncertain_coordinator_instructions_recover_without_a_second_send(self):
+        wid = self.upload()["workflowId"]
+        corr = self.planning(wid)
+        initial = self.capture(wid, corr, "A_INITIALIZE")
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                     "acknowledgedIdentity": True, "waitConfirmed": True}, initial)
+        prompt, sent = self.prepare(wid, corr, "B_INSTRUCTIONS")
+        self.message(wid, "PROMPT_SUBMISSION", sent, prompt)
+        self.message(wid, "PROMPT_SUBMISSION", {**sent, "submissionState": "UNCERTAIN"}, prompt)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture: exact idle chat, prompt and reply observed")
+        lease = self.mutate(wid, "lease", **corr, action="RECONCILE", evidenceRef=evidence["ref"])
+        fresh = {**prompt, "ownershipEpoch": lease["ownershipEpoch"]}
+        result = self.message(wid, "RECOVERY_REPORT", {"scope": "PROMPT", "action": "SUBMISSION_CONFIRMED",
+            "outcome": "RECONCILED", "evidenceRefs": [evidence["ref"]], "retryAllowed": False}, fresh)
+        self.assertEqual(result["promptState"], "SUBMITTED")
+        self.assertFalse(result["retryAllowed"])
+        response = self.mutate(wid, "record", kind="RESPONSE", content="fixture ready", correlation=fresh)
+        self.message(wid, "AGENT_RESPONSE", {"promptId": fresh["promptId"], "agentId": fresh["agentId"],
+            "conversationId": fresh["conversationId"], "responseRef": response["ref"],
+            "responseFingerprint": response["fingerprint"], "complete": True, "capturedAt": v2.now()}, fresh)
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": fresh["agentId"], "conversationId": fresh["conversationId"],
+            "instructionVersion": "1", "ready": True}, fresh)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_prompts WHERE conversation_id=? AND stage='B_INSTRUCTIONS'",
+                                        (fresh["conversationId"],)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT state FROM v2_agents WHERE id=?", (fresh["agentId"],)).fetchone()[0], "READY")
+
     def test_fencing_and_uncertain_prompt_recovery(self):
         wid = self.upload()["workflowId"]
         corr = self.planning(wid)
