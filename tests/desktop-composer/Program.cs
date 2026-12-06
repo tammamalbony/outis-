@@ -502,7 +502,7 @@ internal static class Program
         var draft = new TextBox { Text = FixturePlaceholder, AcceptsReturn = true };
         var send = new Button { Content = "Send", Visibility = Visibility.Collapsed };
         // Keep Voice visible after typing to verify that the coexisting Send wins.
-        var voice = new Button { Content = "Start voice mode" };
+        var voice = new Button { Content = "Start voice chat" };
         draft.TextChanged += (_, _) => send.Visibility =
             draft.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         send.Click += (_, _) =>

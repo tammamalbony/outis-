@@ -10,7 +10,7 @@ internal static partial class DesktopChatAdapter
         ("Workspace", ControlType.Button, ["ChatGPT", "Codex"]),
         ("New chat", ControlType.Button, ["New chat", "New conversation"]),
         ("Composer", ControlType.Edit, ["Message ChatGPT", "Ask anything", "Prompt", "Work with Codex", "Ask ChatGPT", "Message", "Type a message"]),
-        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
+        ("Voice", ControlType.Button, ["Voice", "Start voice", "Start voice mode", "Start voice chat", "Use voice mode", "Voice mode", "Open voice mode", "Enter voice mode", "Start advanced voice", "Voice conversation", "Start voice conversation", "Talk to ChatGPT", "Voice chat", "Start a voice conversation", "Start a voice chat"]),
         ("Send arrow", ControlType.Button, ["Send", "Send message", "Send prompt"]),
         ("Stop", ControlType.Button, ["Stop", "Stop generating", "Stop streaming", "Stop response"]),
         ("Attachments", ControlType.Button, ["Add files and more", "Add files", "Attach files", "Upload files"]),
