@@ -274,7 +274,7 @@
     if(priorComposerValue&& !currentText && currentUsers.length>priorUserCount)submittedUntil=Date.now()+12_000;
     priorComposerValue=currentText;
     priorUserCount=currentUsers.length;
-    const generating=Boolean(stop&&enabledButton(stop));
+    const generating=hasComposer&&!currentText&&Boolean(stop&&enabledButton(stop));
     const assistantText=latestRole==='assistant'?latestMessage:'';
     const assistantKey=assistantText?`${cleanUrl()}|${latestMessageId}|${assistantText}`:'';
     if(assistantKey!==lastAssistantKey){lastAssistantKey=assistantKey;assistantStableSince=assistantKey?Date.now():0;}
@@ -315,7 +315,7 @@
     let state='WAITING';
     if(!pageLoaded)state='LOADING';
     else if(text&&arrow&&enabledButton(arrow))state='PROMPT_READY';
-    else if(stop&&enabledButton(stop))state='WORKING';
+    else if(visible&&!text&&((stop&&enabledButton(stop))||(pause&&enabledButton(pause))))state='WORKING';
     else if(visible&&!text&&voice&&enabledButton(voice))state=conversation?'IDLE':'NEW';
     const latestUserMessageRaw=fullTextOf(userMessages().at(-1));
     const latestUserMessage=latestUserMessageRaw.slice(0,40_000);

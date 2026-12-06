@@ -1459,11 +1459,11 @@ internal sealed class ProductionConversationRunner
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
         var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
-        var stop = snapshot.Controls.GetValueOrDefault("Stop");
-        var idle = stop == "Not detected";
+        var common = DesktopChatObservation.FromSignals(snapshot, composer, checkpoint.Command.Body);
+        var idle = common.activity == "IDLE";
         return new(DesktopChatService.IsUsableWindow(snapshot, owned.Slot != "PLANNING") && chat is not null && composer.Supported,
             exact, chat is { IsNew: true, HasTurnMarkers: false, LastMessage: null, LastResponse: null },
-            stop == "Visible", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
+            common.activity == "WORKING", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }
 
     private static bool ReadExactDraft(string expected)

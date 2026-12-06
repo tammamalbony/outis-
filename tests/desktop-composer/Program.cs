@@ -63,11 +63,19 @@ internal static class Program
             "The shared check must reject a nonempty composer.");
         var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
         var common = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible", ["Send arrow"] = "Visible", ["Voice"] = "Not detected" } }, (true, "draft"));
-        Require(common.activity == "WORKING" && common.prompt == "READY" && common.composer == "NOT_EMPTY" && common.detectors.stop == true,
+        Require(common.activity == "UNKNOWN" && common.prompt == "READY" && common.composer == "NOT_EMPTY" && common.detectors.stop == true,
             "Common chat observation must keep generation, prompt, composer and detectors independent.");
         var unknownCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Window = "Unavailable" }, (false, ""));
         Require(unknownCommon.activity == "UNKNOWN" && unknownCommon.composer == "UNKNOWN" && unknownCommon.detectors.stop is null,
             "Unreadable Desktop controls must not be interpreted as idle or empty.");
+        var idleCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" } }, (true, ""));
+        Require(idleCommon.activity == "IDLE", "An empty composer with enabled voice and no stop should be idle.");
+        var generatingCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, (true, ""));
+        Require(generatingCommon.activity == "WORKING", "Stop with an empty composer should be working.");
+        var sentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "sent text" } }, (true, ""), "sent text");
+        Require(sentCommon.prompt == "SUBMITTED", "An empty composer and exact attempted message should be submitted.");
+        var differentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "different" } }, (true, ""), "sent text");
+        Require(differentCommon.prompt == "UNKNOWN", "A different last message must not confirm submission.");
         using (var stateDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"SUBMITTED\",\"chat\":null,\"leaseExpired\":true}]}"))
         using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false}]"))
         {

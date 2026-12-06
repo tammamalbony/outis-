@@ -7,7 +7,7 @@ internal sealed record CommonChatObservation(string chat, string activity, strin
 
 internal static class DesktopChatObservation
 {
-    internal static CommonChatObservation FromSignals(DesktopChatAdapter.DesktopSignals signals, (bool Supported, string Detail) composer)
+    internal static CommonChatObservation FromSignals(DesktopChatAdapter.DesktopSignals signals, (bool Supported, string Detail) composer, string? attemptedPrompt = null)
     {
         bool? Detection(string key)
         {
@@ -24,10 +24,13 @@ internal static class DesktopChatObservation
         var arrow = Detection("Send arrow");
         var composerState = !composer.Supported || signals.Window != "Detected" ? "UNKNOWN" :
             composer.Detail == "" ? "EMPTY" : "NOT_EMPTY";
-        var activity = stop == true ? "WORKING" : stop == false && composer.Supported ? "IDLE" : "UNKNOWN";
-        var prompt = composerState == "NOT_EMPTY" && arrow == true && signals.Controls.GetValueOrDefault("Send arrow") == "Visible"
-            ? "READY" : "UNKNOWN";
         var conversation = signals.Conversation;
+        var activity = composerState == "EMPTY" && stop == true ? "WORKING" :
+            composerState == "EMPTY" && stop == false && signals.Controls.GetValueOrDefault("Voice") == "Visible" ? "IDLE" : "UNKNOWN";
+        var submitted = composerState == "EMPTY" && !string.IsNullOrEmpty(attemptedPrompt) &&
+            DesktopPromptRecovery.Same(conversation?.LastMessage, attemptedPrompt);
+        var prompt = submitted ? "SUBMITTED" : composerState == "NOT_EMPTY" && arrow == true && signals.Controls.GetValueOrDefault("Send arrow") == "Visible"
+            ? "READY" : "UNKNOWN";
         return new(conversation?.IsNew == true ? "NEW" : "UNKNOWN", activity, prompt, composerState,
             new(voice, arrow, stop), conversation?.LastMessage, conversation?.LastResponse, null, conversation?.Title);
     }

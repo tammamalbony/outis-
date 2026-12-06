@@ -81,10 +81,10 @@ export const chatAdapter = {
     if(!snapshot)throw new Error('ChatGPT did not return a status snapshot.');
     return snapshot;
   },
-  async readCommonObservation(tabId:number){
+  async readCommonObservation(tabId:number,attemptedPrompt?:string){
     const snapshot=await sendChatPageMessage<ChatStatusSnapshot>(tabId,'AGENTSYNC_TEST_SNAPSHOT');
     if(!snapshot)throw new Error('ChatGPT did not return a status snapshot.');
-    return commonChromeObservation(snapshot);
+    return commonChromeObservation(snapshot,attemptedPrompt);
   },
   async setComposerMode(tabId:number,mode:'CHAT'|'WORK'){
     return sendChatPageMessage<BridgeActionResult>(tabId,'AGENTSYNC_SET_COMPOSER_MODE',{mode});

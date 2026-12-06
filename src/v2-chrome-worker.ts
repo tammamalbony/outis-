@@ -38,7 +38,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     const user=nodes.filter(n=>n.dataset.messageAuthorRole==='user').at(-1);
     const reply=nodes.at(-1)?.dataset.messageAuthorRole==='assistant'?nodes.at(-1):undefined;
     const draft=!!value(composer()).trim();
-    const state=blocked()?'BLOCKED':stop()?'GENERATING':
+    const state=blocked()?'BLOCKED':stop()&&!draft?'GENERATING':
       document.readyState==='complete'&&visible(composer())&&!draft&&voice()?
       (url==='https://chatgpt.com/'&&!nodes.length?'NEW':/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+$/.test(url)?'IDLE':'UNKNOWN'):'UNKNOWN';
     // Do not truncate. If too large, capture is blocked instead of persisting a partial reply.

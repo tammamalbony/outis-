@@ -45,9 +45,9 @@ internal static class ProductionConversation
         if (chat != recheck || !DesktopChatService.IsUsableWindow(snapshot, command.Role != "PLANNING") || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
-        var stop = snapshot.Controls.GetValueOrDefault("Stop");
-        var idle = stop == "Not detected";
-        var generating = stop == "Visible";
+        var common = DesktopChatObservation.FromSignals(snapshot, composer, command.Body);
+        var idle = common.activity == "IDLE";
+        var generating = common.activity == "WORKING";
         // The title is necessary, but we also correlate with either the previous accepted turn
         // or the exact current prompt. Ambiguous readback is not interpreted as absence.
         var verified = DesktopPromptRecovery.Same(chat.LastMessage, command.Body) ||
@@ -62,7 +62,7 @@ internal static class ProductionConversation
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
         var newView = DesktopChatService.IsUsableWindow(snapshot, requireKnownWorkspace) && DesktopChatService.IsFreshConversation(chat);
-        var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
+        var idle = DesktopChatObservation.FromSignals(snapshot, composer).activity == "IDLE";
         return new(newView && composer.Supported, false, newView, false, idle, composer.Supported ? composer.Detail : null,
                    chat?.LastMessage, chat?.LastResponse);
     }

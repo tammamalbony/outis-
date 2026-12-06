@@ -26,7 +26,7 @@ public partial class MainWindow
             ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
-        AddStatusGroup("ChatGPT detectors", ("Workspace", "\uE8AB"), ("Chat", "\uE8BD"),
+        AddStatusGroup("ChatGPT detectors", ("Workspace", "\uE8AB"), ("Chat", "\uE8BD"), ("Activity", "\uE768"), ("Prompt", "\uE724"),
             ("Last message", "\uE724"), ("Last response", "\uE8F2"), ("Composer", "\uE8A5"),
             ("Voice", "\uE720"), ("Send arrow", "\uE724"), ("Stop", "\uE73B"), ("Attachments", "\uE723"));
 
@@ -167,11 +167,14 @@ public partial class MainWindow
             var chatState = conversation is null ? "Unavailable" : conversation.IsNew ? "New chat" :
                 conversation.HasTurnMarkers || conversation.NewChatEvidence == "Saved chat actions are visible" ? "Existing chat" : "Unknown";
             SetSignal("Chat", chatState, chatState is "New chat" or "Existing chat" ? SignalTone.Positive : SignalTone.Warning);
+            SetSignal("Activity", common.activity, common.activity == "UNKNOWN" ? SignalTone.Warning : SignalTone.Positive);
+            SetSignal("Prompt", common.prompt, common.prompt == "UNKNOWN" ? SignalTone.Neutral : SignalTone.Positive);
+            SetSignal("Composer", common.composer, common.composer == "UNKNOWN" ? SignalTone.Warning : SignalTone.Positive);
             SetSignal("Last message", TurnPreview(common.lastMessage, common.chat == "NEW"),
                 !string.IsNullOrWhiteSpace(common.lastMessage) ? SignalTone.Positive : SignalTone.Neutral);
             SetSignal("Last response", TurnPreview(common.lastResponse, common.chat == "NEW"),
                 !string.IsNullOrWhiteSpace(common.lastResponse) ? SignalTone.Positive : SignalTone.Neutral);
-            foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
+            foreach (var name in new[] { "Voice", "Send arrow", "Stop", "Attachments" })
             {
                 var detail = snapshot.Controls.GetValueOrDefault(name) ?? "Unavailable";
                 SetSignal(name, detail, detail == "Visible" ? SignalTone.Positive :
