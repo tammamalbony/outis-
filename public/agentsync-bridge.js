@@ -31,12 +31,21 @@
   const textOf = (node) => (node?.innerText || node?.textContent || '').replace(/\s+$/g, '').slice(0, 40_000);
   const fullTextOf=node=>String(node?.innerText||node?.textContent||'').replace(/\s+$/g,'');
   const userMessages = () => [...new Set(document.querySelectorAll('[data-message-author-role="user"], [data-user-message-bubble="true"]'))];
-  const composer = () => document.querySelector('[data-testid="prompt-textarea"]')
-    || document.querySelector('textarea[placeholder]')
-    || document.querySelector('[contenteditable="true"][role="textbox"]');
   const isVisible = element => !!element && (typeof element.getClientRects==='function'
     ? !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length)
     : true);
+  const composer = () => {
+    const selectors=['[data-testid="prompt-textarea"]','textarea[placeholder]','[contenteditable="true"][role="textbox"]'];
+    for(const selector of selectors){
+      const visible=[...document.querySelectorAll(selector)].filter(isVisible);
+      if(visible.length===1)return visible[0];
+      if(visible.length>1)return null;
+      // Some test harnesses expose only querySelector; still reject hidden controls.
+      const candidate=document.querySelector(selector);
+      if(isVisible(candidate))return candidate;
+    }
+    return null;
+  };
   const normalizeText = value => String(value || '').replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
   const composerText = element => element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement ? element.value : (element?.innerText || element?.textContent || '');
   const profileControl = () => [...document.querySelectorAll('[data-testid="profile-button"],[data-testid*="profile" i],button[aria-label*="profile" i],button[aria-label*="account" i]')].find(isVisible);
@@ -307,11 +316,11 @@
     if(!pageLoaded)state='LOADING';
     else if(text&&arrow&&enabledButton(arrow))state='PROMPT_READY';
     else if(stop&&enabledButton(stop))state='WORKING';
-    else if(!text&&voice&&enabledButton(voice))state=conversation?'IDLE':'NEW';
+    else if(visible&&!text&&voice&&enabledButton(voice))state=conversation?'IDLE':'NEW';
     const latestUserMessageRaw=fullTextOf(userMessages().at(-1));
     const latestUserMessage=latestUserMessageRaw.slice(0,40_000);
     const latestUserMessageTruncated=latestUserMessageRaw.length>40_000;
-    return {href:location.href,hasConversationUrl:conversation,conversationUrl:conversation?cleanUrl():'',pageLoaded,composerVisible:visible,composerText:visible?composerText(input).slice(0,5000):'',composerTextTruncated:visible&&composerText(input).length>5000,composerEmpty:!text,composerLength:text.length,composerMode,effort:effortLevel(),voiceVisible:Boolean(voice),voiceEnabled:enabledButton(voice),arrowVisible:Boolean(arrow),arrowEnabled:enabledButton(arrow),stopVisible:Boolean(stop),stopEnabled:enabledButton(stop),pauseVisible:Boolean(pause),pauseEnabled:enabledButton(pause),userMessageCount:userMessages().length,latestUserMessage,latestUserMessageTruncated,latestReplyText,latestReplyTruncated,latestReplyFirstLine:replyFirstLine.slice(0,500),latestReplyCopyStatus,state,observedAt:new Date().toISOString()};
+    return {href:location.href,hasConversationUrl:conversation,conversationUrl:conversation?cleanUrl():'',pageLoaded,composerVisible:visible,composerText:visible?composerText(input).slice(0,5000):'',composerTextTruncated:visible&&composerText(input).length>5000,composerEmpty:visible&&!text,composerLength:text.length,composerMode,effort:effortLevel(),voiceVisible:Boolean(voice),voiceEnabled:enabledButton(voice),arrowVisible:Boolean(arrow),arrowEnabled:enabledButton(arrow),stopVisible:Boolean(stop),stopEnabled:enabledButton(stop),pauseVisible:Boolean(pause),pauseEnabled:enabledButton(pause),userMessageCount:userMessages().length,latestUserMessage,latestUserMessageTruncated,latestReplyText,latestReplyTruncated,latestReplyFirstLine:replyFirstLine.slice(0,500),latestReplyCopyStatus,state,observedAt:new Date().toISOString()};
   }
 
   document.addEventListener('click',event=>{

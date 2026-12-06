@@ -3,6 +3,31 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
+test('test snapshots require a visible composer and ignore hidden duplicate inputs', async () => {
+  const source=await readFile(new URL('../public/agentsync-bridge.js',import.meta.url),'utf8');
+  const listeners=[];
+  const hidden={offsetWidth:0,offsetHeight:0,getClientRects:()=>[],getAttribute:()=>null};
+  const shown={offsetWidth:1,offsetHeight:1,getClientRects:()=>[{}],getAttribute:()=>null,innerText:''};
+  const voice={offsetWidth:1,getAttribute:name=>name==='aria-label'?'Start Voice':null,querySelectorAll:()=>[]};
+  let candidates=[hidden];
+  const document={readyState:'complete',documentElement:{},body:{innerText:''},addEventListener(){},
+    querySelector:selector=>selector.includes('prompt-textarea')?hidden:null,
+    querySelectorAll:selector=>selector==='[data-testid="prompt-textarea"]'?candidates:selector==='button'?[voice]:[]};
+  const context={document,location:{origin:'https://chatgpt.com',pathname:'/c/test',href:'https://chatgpt.com/c/test'},
+    chrome:{runtime:{id:'test',onMessage:{addListener:fn=>listeners.push(fn),removeListener(){}},sendMessage(_m,cb){cb?.();}}},
+    HTMLTextAreaElement:class{},HTMLInputElement:class{},MutationObserver:class{observe(){} disconnect(){}},
+    setTimeout,clearTimeout,Date,Map,Set,Promise,Error,JSON,RegExp,String,Boolean,globalThis:null};
+  context.globalThis=context;vm.runInNewContext(source,context);
+  const snapshot=()=>{let value;listeners[0]({type:'AGENTSYNC_TEST_SNAPSHOT'},{},result=>value=result);return value;};
+  assert.equal(snapshot().composerVisible,false);
+  assert.equal(snapshot().composerEmpty,false);
+  assert.equal(snapshot().state,'WAITING');
+  candidates=[hidden,shown];
+  assert.equal(snapshot().composerVisible,true);
+  assert.equal(snapshot().composerEmpty,true);
+  assert.equal(snapshot().state,'IDLE');
+});
+
 test('clears a stale draft, waits for the empty composer voice control, then sends the new setup prompt', async () => {
   const source = await readFile(new URL('../public/agentsync-bridge.js', import.meta.url), 'utf8');
   const messages = [];

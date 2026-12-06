@@ -18,7 +18,7 @@ const names:Record<Milestone,string>={voice:'Voice ready',arrow:'Arrow ready',su
 const testRunSteps=['Open a fresh test chat','Clear any old draft','Confirm Chat mode','Set High effort','Wait for voice ready','Prepare demo prompt','Submit the prompt','Receive the expected reply','Submit a second message','Receive the second reply','Delete the test chat'];
 const testStepValidations=['Tab ID returned and URL validates as a supported ChatGPT new-chat page','Page reports loaded and composer is visible; any draft is confirmed cleared','Composer mode buttons report Chat pressed and Work not pressed','Effort control reports High (slider value 2)','New-chat URL, empty composer, enabled voice button, Chat mode, and High effort','Composer readback contains the unique delivery ID and enabled send arrow is visible','Arrow clicked once; composer cleared, user count increased, exact last message verified, and generated chat URL saved','Idle state, empty composer, enabled voice button, and expected reply text detected','Same conversation, second unique prompt sent once and exact message verified','Same conversation is idle and second reply is detected','Second reply and conversation rechecked; delete confirmed and conversation changed'];
 const testStepRetryLimits=[0,2,1,1,2,2,1,2,1,2,1];
-const testStepWaitWindowsMs:(number|undefined)[]=[undefined,45_000,undefined,undefined,30_000,15_000,20_000,120_000,20_000,120_000,undefined];
+const testStepWaitWindowsMs:(number|undefined)[]=[undefined,45_000,undefined,undefined,30_000,15_000,20_000,120_000,45_000,120_000,undefined];
 const detectorSteps=['Validate ChatGPT URL','Check page loaded','Detect composer','Read composer text','Check composer empty','Detect voice button','Detect send arrow','Detect stop button','Detect Chat or Work mode','Detect effort level','Check primary action'];
 function validateChatGPTTabUrl(rawUrl?:string){
   if(!rawUrl)throw new Error('The active tab has no URL yet. Wait for it to finish loading, then try again.');
@@ -367,6 +367,7 @@ export default function ChatGPTTestWizard({savedAgents=[]}:{savedAgents?:Agent[]
           const proof=await chatAdapter.reconcileSubmission(id,ctx.conversationUrl,key,prompt,false);
           if(!proof.confirmed)throw new Error(`Second send is uncertain: ${proof.reason}. Inspect the chat; it was not resent.`);
         }else{
+          current=await waitForTestSnapshot(id,value=>value.composerVisible&&value.conversationUrl===ctx!.conversationUrl,30_000,true);
           if(!current.latestReplyFirstLine.toLowerCase().includes('agentsync test received'))throw new Error('The first reply must be verified before the second message.');
           if(current.composerEmpty){
             if(current.state!=='IDLE')throw new Error('Wait for the first reply to finish.');
