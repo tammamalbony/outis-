@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentSync chat observation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["chat", "activity", "prompt", "composer", "detectors", "lastMessage", "lastResponse", "link", "name"],
+  "properties": {
+    "chat": {"enum": ["NEW", "UNKNOWN"]},
+    "activity": {"enum": ["IDLE", "WORKING", "UNKNOWN"]},
+    "prompt": {"enum": ["READY", "SUBMITTED", "UNKNOWN"]},
+    "composer": {"enum": ["EMPTY", "NOT_EMPTY", "UNKNOWN"]},
+    "detectors": {"type": "object", "additionalProperties": false, "required": ["voice", "arrow", "stop"], "properties": {"voice": {"type": ["boolean", "null"]}, "arrow": {"type": ["boolean", "null"]}, "stop": {"type": ["boolean", "null"]}}},
+    "lastMessage": {"type": ["string", "null"]},
+    "lastResponse": {"type": ["string", "null"]},
+    "link": {"type": ["string", "null"]},
+    "name": {"type": ["string", "null"]}
+  }
+}

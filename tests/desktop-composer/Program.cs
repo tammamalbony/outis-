@@ -62,6 +62,12 @@ internal static class Program
         Require(!DesktopChatService.CheckBlankComposer(blank, (false, "Draft text present")).Ready,
             "The shared check must reject a nonempty composer.");
         var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        var common = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible", ["Send arrow"] = "Visible", ["Voice"] = "Not detected" } }, (true, "draft"));
+        Require(common.activity == "WORKING" && common.prompt == "READY" && common.composer == "NOT_EMPTY" && common.detectors.stop == true,
+            "Common chat observation must keep generation, prompt, composer and detectors independent.");
+        var unknownCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Window = "Unavailable" }, (false, ""));
+        Require(unknownCommon.activity == "UNKNOWN" && unknownCommon.composer == "UNKNOWN" && unknownCommon.detectors.stop is null,
+            "Unreadable Desktop controls must not be interpreted as idle or empty.");
         using (var stateDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"SUBMITTED\",\"chat\":null,\"leaseExpired\":true}]}"))
         using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false}]"))
         {

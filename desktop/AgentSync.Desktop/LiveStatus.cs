@@ -163,13 +163,14 @@ public partial class MainWindow
             SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
             SetSignal("Workspace", snapshot.Workspace, snapshot.Workspace == "Unknown" ? SignalTone.Warning : SignalTone.Positive);
             var conversation = snapshot.Conversation;
+            var common = DesktopChatObservation.FromSignals(snapshot, await Task.Run(DesktopChatAdapter.ReadCurrentComposer));
             var chatState = conversation is null ? "Unavailable" : conversation.IsNew ? "New chat" :
                 conversation.HasTurnMarkers || conversation.NewChatEvidence == "Saved chat actions are visible" ? "Existing chat" : "Unknown";
             SetSignal("Chat", chatState, chatState is "New chat" or "Existing chat" ? SignalTone.Positive : SignalTone.Warning);
-            SetSignal("Last message", TurnPreview(conversation?.LastMessage, conversation?.IsNew == true),
-                !string.IsNullOrWhiteSpace(conversation?.LastMessage) ? SignalTone.Positive : SignalTone.Neutral);
-            SetSignal("Last response", TurnPreview(conversation?.LastResponse, conversation?.IsNew == true),
-                !string.IsNullOrWhiteSpace(conversation?.LastResponse) ? SignalTone.Positive : SignalTone.Neutral);
+            SetSignal("Last message", TurnPreview(common.lastMessage, common.chat == "NEW"),
+                !string.IsNullOrWhiteSpace(common.lastMessage) ? SignalTone.Positive : SignalTone.Neutral);
+            SetSignal("Last response", TurnPreview(common.lastResponse, common.chat == "NEW"),
+                !string.IsNullOrWhiteSpace(common.lastResponse) ? SignalTone.Positive : SignalTone.Neutral);
             foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
             {
                 var detail = snapshot.Controls.GetValueOrDefault(name) ?? "Unavailable";
