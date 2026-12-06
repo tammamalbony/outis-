@@ -33,7 +33,7 @@ public partial class MainWindow
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
     private TextBlock? workflowTracking;
-    private TextBlock? workflowStepDetails;
+    private StackPanel? workflowStepDetails;
     private TextBlock? workflowRunnerStatus;
     private Panel? workflowOverview;
     private TextBlock? workflowOverviewCount;
@@ -139,8 +139,8 @@ public partial class MainWindow
         workflowTracking = Text("", 13, Ink);
         workflowTracking.LineHeight = 23;
         workflowTracking.Margin = new Thickness(0, 10, 0, 0);
-        workflowStepDetails = Text("Waiting for a workflow snapshot…", 13, Ink);
-        workflowStepDetails.LineHeight = 22;
+        workflowStepDetails = new StackPanel();
+        workflowStepDetails.Children.Add(Text("Waiting for a workflow snapshot…", 13, Muted));
         workflowRunnerStatus = Text("Runner update: none yet.", 13, Muted);
         var recovery = new WrapPanel();
         recovery.Children.Add(DashboardAction("Inspect existing coordinator", "\uE8B6", async () => await InspectExistingCoordinatorAsync()));
@@ -258,7 +258,7 @@ public partial class MainWindow
             selectedWorkflowVersion = null;
             workflowDetail!.Text = "No workflow selected.";
             workflowTracking!.Text = "";
-            if (workflowStepDetails is not null) workflowStepDetails.Text = "No workflow selected.";
+            if (workflowStepDetails is not null) ShowStepDetails("Current step: Select a workflow");
             if (selectedWorkflowId is { } idSelected)
             {
                 var status = await client.StatusAsync(idSelected, workflowShutdown.Token);
@@ -274,8 +274,7 @@ public partial class MainWindow
                 workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
                 var signals = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
                 if (!WorkflowDashboardVisible || selectedWorkflowId != idSelected) return;
-                if (workflowStepDetails is not null) workflowStepDetails.Text = $"Snapshot: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\n" +
-                    WorkflowStepDetails.Describe(snapshot, commands, signals, openingChat);
+                if (workflowStepDetails is not null) ShowStepDetails(WorkflowStepDetails.Describe(snapshot, commands, signals, openingChat), DateTimeOffset.Now);
                 if (monitoredWorkflow != idSelected || monitoredVersion != selectedWorkflowVersion)
                 {
                     monitoredWorkflow = idSelected;
@@ -326,7 +325,7 @@ public partial class MainWindow
                 selectedWorkflowVersion = null;
                 selectedWorkflowState = null;
                 if (workflowState is not null) workflowState.Text = "Unavailable · snapshots may be stale";
-                if (workflowStepDetails is not null) workflowStepDetails.Text = "Status unavailable. Refresh before relying on step details.";
+                if (workflowStepDetails is not null) ShowStepDetails("Attention: Status unavailable. Refresh before relying on step details.");
             }
             SetWorkflowActions(refreshed && selectedWorkflowVersion.HasValue);
         }
@@ -487,6 +486,58 @@ public partial class MainWindow
             }
         }
         finally { workflowOverviewBusy = false; }
+    }
+
+    private void ShowStepDetails(string details, DateTimeOffset? observedAt = null)
+    {
+        if (workflowStepDetails is not { } target) return;
+        target.Children.Clear();
+        var lines = details.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim()).ToArray();
+        var heading = lines.FirstOrDefault(line => line.StartsWith("Current step:", StringComparison.Ordinal));
+        if (heading is not null)
+        {
+            var title = Text(heading["Current step:".Length..].Trim(), 15, Ink, true);
+            title.Margin = new Thickness(0, 3, 0, 8);
+            target.Children.Add(Stack(DashboardCaption("\uE768", "CURRENT STEP", DashboardAccent, 12), title));
+        }
+        if (observedAt is { } time)
+        {
+            var timestamp = Text($"Last checked: {time:HH:mm:ss}", 11, Muted);
+            timestamp.Margin = new Thickness(0, 0, 0, 8);
+            target.Children.Add(timestamp);
+        }
+        foreach (var line in lines.Where(line => line.StartsWith("Attention:", StringComparison.Ordinal)))
+            target.Children.Add(StepDetailRow("\uE7BA", "Needs attention", line["Attention:".Length..].Trim(), "#EDBA66"));
+        foreach (var line in lines.Where(line => !line.StartsWith("Current step:", StringComparison.Ordinal) &&
+            !line.StartsWith("Attention:", StringComparison.Ordinal) && !line.StartsWith("Unknown or missing", StringComparison.Ordinal)))
+        {
+            var separator = line.IndexOf(':');
+            if (separator <= 0) { target.Children.Add(Text(line, 12, Muted)); continue; }
+            var label = line[..separator];
+            var icon = label switch
+            {
+                "Runner" => "\uE768", "Server" => "\uE968", "Command" => "\uE8EF",
+                "Coordinator chat registered" => "\uE8BD", "Desktop indicators" => "\uE9D9",
+                "Detection" => "\uE8B6", "Validation" => "\uE73E", "Confirmation" => "\uE73E",
+                _ => "\uE946"
+            };
+            target.Children.Add(StepDetailRow(icon, label, line[(separator + 1)..].Trim(), "#A9CBFF"));
+        }
+        target.Children.Add(Text("Unknown means the app cannot confirm that signal yet.", 11, Muted));
+    }
+
+    private static UIElement StepDetailRow(string icon, string label, string value, string color)
+    {
+        var panel = new DockPanel { Margin = new Thickness(0, 0, 0, 6), LastChildFill = true };
+        var glyph = DashboardIcon(icon, ColorBrush(color), 16);
+        glyph.Width = 26;
+        DockPanel.SetDock(glyph, Dock.Left);
+        panel.Children.Add(glyph);
+        var content = new StackPanel();
+        content.Children.Add(Text(label, 12, Ink, true));
+        content.Children.Add(Text(value, 12, Muted));
+        panel.Children.Add(content);
+        return panel;
     }
 
     private static string FormatWorkflowTracking(string id, JsonElement snapshot)
