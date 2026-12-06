@@ -58,6 +58,39 @@ internal sealed class DesktopPromptJournal
         JsonSerializer.Deserialize<DesktopPromptCheckpoint>(DesktopSecretFile.Read(path))
         ?? throw new IOException("Unreadable command checkpoint. No action is safe.");
 
+    // Called only after the server reconciles an expired owner and confirms the existing
+    // submission. The observed turn must be the exact, idle registered conversation.
+    // This transition never grants permission to create a chat or send a prompt.
+    internal DesktopPromptCheckpoint RecoverInstruction(DesktopPromptCheckpoint current, JsonElement leaseReceipt,
+        JsonElement submissionReceipt, ProductionChatObservation observed, ProductionChatObservation stable)
+    {
+        lock (gate)
+        {
+            var command = current.Command;
+            if (command.Role != "PLANNING" || command.Stage != DesktopPromptStage.B_INSTRUCTIONS ||
+                current.Phase != DesktopPromptPhase.SendIntended || command.ExpectedAcknowledgment is null ||
+                !leaseReceipt.TryGetProperty("conversationId", out var conversation) || conversation.GetString() != command.ConversationId ||
+                !leaseReceipt.TryGetProperty("ownershipEpoch", out var epoch) || !epoch.TryGetInt64(out var newEpoch) || newEpoch != command.OwnershipEpoch + 1 ||
+                !leaseReceipt.TryGetProperty("retryAllowed", out var leaseRetry) || leaseRetry.ValueKind != JsonValueKind.False ||
+                !submissionReceipt.TryGetProperty("promptState", out var state) || state.GetString() != "SUBMITTED" ||
+                !submissionReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False ||
+                !observed.Readable || !observed.ExactUniqueTitle || !observed.Idle || observed.Generating || observed.Draft != "" ||
+                !stable.Readable || !stable.ExactUniqueTitle || !stable.Idle || stable.Generating || stable.Draft != "" ||
+                !DesktopPromptRecovery.Same(observed.LastPrompt, command.Body) || !DesktopPromptRecovery.Same(stable.LastPrompt, command.Body) ||
+                !DesktopPromptRecovery.Same(observed.LastResponse, command.ExpectedAcknowledgment) ||
+                !DesktopPromptRecovery.Same(stable.LastResponse, command.ExpectedAcknowledgment))
+                throw new InvalidOperationException("Matching server receipts and two verified idle observations are required for instruction recovery.");
+            var path = FileFor(command.CommandId, command.PromptId);
+            var stored = Read(path);
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            var recovered = current with { Command = command with { OwnershipEpoch = newEpoch },
+                Phase = DesktopPromptPhase.ResponseCaptured, Response = stable.LastResponse,
+                ResponseFingerprint = Fingerprint(stable.LastResponse!), CapturedAt = DateTimeOffset.UtcNow };
+            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(recovered));
+            return recovered;
+        }
+    }
+
     // Rebind only a durably submitted initialization after the server fenced its old owner.
     // This transition never authorizes chat creation or another send.
     internal DesktopPromptCheckpoint RebindSubmittedInitialization(DesktopPromptCheckpoint current, JsonElement leaseReceipt)

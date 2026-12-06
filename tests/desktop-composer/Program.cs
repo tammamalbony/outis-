@@ -49,6 +49,7 @@ internal static class Program
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
         CheckCoordinatorJournalRebind();
+        CheckInstructionRecoveryJournal();
         CheckA0PlanValidation();
         CheckA0ExecutionContinuation();
         CheckA0RoundReviewPackets();
@@ -264,6 +265,36 @@ internal static class Program
         Require(interrupted is { Ready: false, Result: "Waiting for reply" },
             "Stopping during a wait lost the last observation.");
         Console.WriteLine("PASS Auto-run: pauses, resumes, retries observations, stops after failures, and preserves evidence on cancel.");
+    }
+
+    private static void CheckInstructionRecoveryJournal()
+    {
+        var oldRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
+        try
+        {
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", Path.Combine(Path.GetTempPath(), "agentsync-instruction-" + Guid.NewGuid().ToString("N")));
+            var journal = new DesktopPromptJournal("http://127.0.0.1:8765", "fixture-client");
+            const string text = "fixture instructions";
+            var command = new DesktopPromptCommand("cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
+                1, 1, "prompt", DesktopPromptStage.B_INSTRUCTIONS, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
+                "previous", "previous reply", "ready", null, null, null);
+            var checkpoint = journal.Open(command);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+            using var lease = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false}");
+            var observed = new ProductionChatObservation(true, true, false, false, true, "", text, "ready");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,
+                observed with { Generating = true, Idle = false }), "Generating chats must not recover a submission.");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,
+                observed with { LastPrompt = "other" }), "A different submitted message must not recover a submission.");
+            var recovered = journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed, observed);
+            Require(recovered.Phase == DesktopPromptPhase.ResponseCaptured && recovered.Command.OwnershipEpoch == 2 && recovered.Response == "ready",
+                "Recovery must capture the existing response under the fenced epoch without returning to a send phase.");
+            RequireThrows(() => journal.Transition(recovered, DesktopPromptPhase.SendIntended), "A recovered response must never authorize another send.");
+            Console.WriteLine("PASS Uncertain instruction journal recovery requires matching idle turns and server receipts.");
+        }
+        finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", oldRoot); }
     }
 
     private static void CheckCoordinatorJournalRebind()
