@@ -1368,7 +1368,13 @@ internal sealed class ProductionConversationRunner
                 nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
             }
             var current = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
-            if (!current.Readable || current.Draft is null) throw new IOException("ChatGPT observation is ambiguous; reconcile without resending.");
+            if (!current.Readable || current.Draft is null)
+            {
+                previous = null;
+                await report("Waiting for a readable ChatGPT conversation and composer; no prompt will be resent.");
+                await Task.Delay(1500, cancellationToken);
+                continue;
+            }
             if (!current.ExactUniqueTitle)
             {
                 if (initial)
@@ -1380,6 +1386,16 @@ internal sealed class ProductionConversationRunner
                 throw new IOException("Owned title changed or is ambiguous; reconcile without resending.");
             }
             current = await ObserveExactAsync(checkpoint, initial);
+            // Search and accessibility may briefly be unavailable while a chat is rendering
+            // or another window has focus. Keep the submitted prompt intact and renew the
+            // lease while waiting; an unreadable observation is never proof of delivery.
+            if (!current.Readable)
+            {
+                previous = null;
+                await report("Waiting to verify the exact coordinator chat and response; no prompt will be resent.");
+                await Task.Delay(1500, cancellationToken);
+                continue;
+            }
             if (current.Generating)
             {
                 previous = null;
