@@ -1352,6 +1352,7 @@ internal sealed class ProductionConversationRunner
         OwnedDesktopConversation owned, bool initial)
     {
         ProductionChatObservation? previous = null;
+        var verifiedSearch = false;
         var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
         {
@@ -1371,12 +1372,14 @@ internal sealed class ProductionConversationRunner
             if (!current.Readable || current.Draft is null)
             {
                 previous = null;
+                verifiedSearch = false;
                 await report("Waiting for a readable ChatGPT conversation and composer; no prompt will be resent.");
                 await Task.Delay(1500, cancellationToken);
                 continue;
             }
             if (!current.ExactUniqueTitle)
             {
+                verifiedSearch = false;
                 if (initial)
                 {
                     await report($"The response is preserved. Rename the active conversation exactly to: {checkpoint.Command.ExactTitle}; the runner is waiting without resending.");
@@ -1385,17 +1388,19 @@ internal sealed class ProductionConversationRunner
                 }
                 throw new IOException("Owned title changed or is ambiguous; reconcile without resending.");
             }
-            current = await ObserveExactAsync(checkpoint, initial);
+            current = await ObserveExactAsync(checkpoint, initial, reopen: !verifiedSearch);
             // Search and accessibility may briefly be unavailable while a chat is rendering
             // or another window has focus. Keep the submitted prompt intact and renew the
             // lease while waiting; an unreadable observation is never proof of delivery.
             if (!current.Readable)
             {
                 previous = null;
+                verifiedSearch = false;
                 await report("Waiting to verify the exact coordinator chat and response; no prompt will be resent.");
                 await Task.Delay(1500, cancellationToken);
                 continue;
             }
+            verifiedSearch = true;
             if (current.Generating)
             {
                 previous = null;
@@ -1424,7 +1429,7 @@ internal sealed class ProductionConversationRunner
             throw new IOException("Acknowledgment did not exactly match the expected identity token; workflow paused.");
     }
 
-    private async Task<ProductionChatObservation> ObserveExactAsync(DesktopPromptCheckpoint checkpoint, bool initial)
+    private async Task<ProductionChatObservation> ObserveExactAsync(DesktopPromptCheckpoint checkpoint, bool initial, bool reopen = true)
     {
         var exact = await Task.Run(DesktopChatAdapter.ReadCurrentConversation, cancellationToken);
         if (exact?.Title != checkpoint.Command.ExactTitle)
@@ -1432,13 +1437,7 @@ internal sealed class ProductionConversationRunner
             await report($"Pause: rename the active ChatGPT conversation to exactly: {checkpoint.Command.ExactTitle}");
             throw new IOException("Provider does not expose a verified rename action. Rename the active chat manually, then rerun after reconciliation.");
         }
-        if (!initial)
-        {
-            var opened = await Task.Run(() => DesktopChatAdapter.Search(checkpoint.Command.ExactTitle, verifyAbsence: false, requireUnique: true), cancellationToken);
-            if (!opened.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
-                throw new IOException("Exact unique-title search failed; conversation identity is ambiguous.");
-        }
-        return await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command), cancellationToken);
+        return await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
     }
 
     private static ProductionChatObservation ObserveOwned(OwnedDesktopConversation owned, DesktopPromptCheckpoint checkpoint)

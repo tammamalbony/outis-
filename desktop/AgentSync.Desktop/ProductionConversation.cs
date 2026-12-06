@@ -25,16 +25,19 @@ internal static class ProductionConversation
             DesktopChatAdapter.CanArchiveObservedChat(active.Conversation!, requireKnownWorkspace) ? active.Conversation : null;
     }
 
-    internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
+    internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command, bool reopen = true)
     {
         // Navigating away from a draft could lose it. Require a readable, empty composer
         // before automatic search; any existing draft needs deliberate operator reconciliation.
         var initialComposer = DesktopChatAdapter.ReadCurrentComposer();
         if (!initialComposer.Supported || initialComposer.Detail != "")
             return new(false, false, false, false, false, null, null, null);
-        var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
-        if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
-            return new(false, false, false, false, false, null, null, null);
+        if (reopen)
+        {
+            var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
+            if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+                return new(false, false, false, false, false, null, null, null);
+        }
         var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
