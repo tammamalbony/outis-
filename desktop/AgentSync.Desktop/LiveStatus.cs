@@ -26,7 +26,8 @@ public partial class MainWindow
             ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
-        AddStatusGroup("ChatGPT detectors", ("Workspace", "\uE8AB"), ("Composer", "\uE8A5"),
+        AddStatusGroup("ChatGPT detectors", ("Workspace", "\uE8AB"), ("Chat", "\uE8BD"),
+            ("Last message", "\uE724"), ("Last response", "\uE8F2"), ("Composer", "\uE8A5"),
             ("Voice", "\uE720"), ("Send arrow", "\uE724"), ("Stop", "\uE73B"), ("Attachments", "\uE723"));
 
         StatusToggle.Click += (_, _) =>
@@ -161,6 +162,14 @@ public partial class MainWindow
             var found = snapshot.Window == "Detected";
             SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
             SetSignal("Workspace", snapshot.Workspace, snapshot.Workspace == "Unknown" ? SignalTone.Warning : SignalTone.Positive);
+            var conversation = snapshot.Conversation;
+            var chatState = conversation is null ? "Unavailable" : conversation.IsNew ? "New chat" :
+                conversation.HasTurnMarkers || conversation.NewChatEvidence == "Saved chat actions are visible" ? "Existing chat" : "Unknown";
+            SetSignal("Chat", chatState, chatState is "New chat" or "Existing chat" ? SignalTone.Positive : SignalTone.Warning);
+            SetSignal("Last message", TurnPreview(conversation?.LastMessage, conversation?.IsNew == true),
+                !string.IsNullOrWhiteSpace(conversation?.LastMessage) ? SignalTone.Positive : SignalTone.Neutral);
+            SetSignal("Last response", TurnPreview(conversation?.LastResponse, conversation?.IsNew == true),
+                !string.IsNullOrWhiteSpace(conversation?.LastResponse) ? SignalTone.Positive : SignalTone.Neutral);
             foreach (var name in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
             {
                 var detail = snapshot.Controls.GetValueOrDefault(name) ?? "Unavailable";
@@ -171,6 +180,13 @@ public partial class MainWindow
             updateTestStatus?.Invoke(snapshot);
         }
         finally { refreshingControls = false; }
+    }
+
+    private static string TurnPreview(string? value, bool newChat)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return newChat ? "None yet" : "Not detected";
+        var text = string.Join(" ", value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return text.Length <= 100 ? text : text[..100] + "…";
     }
 
     private async Task RefreshConnectionSignals()
