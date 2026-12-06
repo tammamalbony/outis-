@@ -18,7 +18,7 @@ public partial class MainWindow
     private readonly HashSet<string> automaticPlanningAttempts = [];
     private readonly HashSet<string> chatGptLaunchAttempts = [];
     private bool workflowTestVisible;
-    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible;
+    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible || current == "Server" && serverTab == "Workflow test";
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;

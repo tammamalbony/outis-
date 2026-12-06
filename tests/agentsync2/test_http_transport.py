@@ -1,8 +1,10 @@
 """Exercise the actual dashboard HTTP transport with a disposable local store."""
 import json
+from contextlib import closing
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -87,6 +89,29 @@ class HttpTransportTests(unittest.TestCase):
         self.start_server()
         self.assertEqual(self.call("upload", payload, first), (status, created))
         self.assertEqual(self.call("status", {"workflowId": created["workflowId"]}, desktop)[0], 200)
+
+    def test_desktop_starts_server_test_once_for_a_paired_profile(self):
+        desktop = self.register("DESKTOP", "desktop-server-test")
+        token, extension_id, installation = "fixture-pairing", "a" * 32, "profile-server-test"
+        timestamp = orchestrator.now()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO extension_sessions(installation_id,token_hash,paired_at,last_seen) VALUES (?,?,?,?)",
+                       (installation, orchestrator.digest(token), timestamp, timestamp))
+            db.execute("INSERT INTO extension_registrations(installation_id,extension_id,version,paired_at,last_seen) VALUES (?,?,?,?,?)",
+                       (installation, extension_id, "fixture", timestamp, timestamp))
+            db.commit()
+        paired = orchestrator.register_paired_extension(self.db, {"installationId": "v2-fixture"}, token, extension_id)
+        body = {"idempotencyKey": "server-test-http", "installationId": installation,
+                "todo": {"name": "test.md", "content": "fixture task"}, "repository": "example/disposable",
+                "baseBranch": "main", "chromeProfile": "Fixture"}
+        self.assertEqual(self.call("start_server_test", body, paired["token"])[0], 403)
+        status, created = self.call("start_server_test", body, desktop)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("start_server_test", body, desktop), (status, created))
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.call("start_server_test", body, desktop), (status, created))
+        self.assertEqual(self.call("status", {"workflowId": created["workflowId"]}, paired["token"])[0], 200)
 
 
 if __name__ == "__main__":

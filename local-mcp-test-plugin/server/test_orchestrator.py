@@ -1,4 +1,5 @@
 """Focused v2 checks; every case uses a disposable SQLite database."""
+import json
 import os
 import sqlite3
 import tempfile
@@ -161,6 +162,52 @@ class FoundationTests(unittest.TestCase):
             self.call(paired, "heartbeat", {})
         self.assertEqual(revoked.exception.status, 401)
         self.assertEqual(self.status(workflow_id)["extensionInstallation"], "profile-installation")
+
+    def test_server_test_starts_once_for_the_selected_paired_installation(self):
+        token, extension_id = "test-pairing-token", "a" * 32
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE extension_sessions (installation_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, last_seen TEXT)")
+            db.execute("CREATE TABLE extension_registrations (installation_id TEXT PRIMARY KEY, extension_id TEXT NOT NULL)")
+            db.execute("INSERT INTO extension_sessions VALUES (?,?,?)", ("profile", v2.digest(token), v2.now()))
+            db.execute("INSERT INTO extension_registrations VALUES (?,?)", ("profile", extension_id))
+            db.commit()
+        paired = v2.register_paired_extension(self.path, {"installationId": "v2-profile"}, token, extension_id)
+        other_desktop = self.enroll("DESKTOP", "other-desktop")
+        self.assertEqual(self.call(self.desktop, "server_test_installations", {})["installations"][0]["installationId"], "profile")
+        with self.assertRaises(v2.Rejected):
+            self.call(paired, "server_test_installations", {})
+        body = {"idempotencyKey": self.key(), "installationId": "profile", "todo": {"name": "test.md", "content": "Test workflow"},
+                "repository": "owner/repo", "baseBranch": "main", "chromeProfile": "Test"}
+        with self.assertRaises(v2.Rejected):
+            self.call(paired, "start_server_test", body)
+        result = self.call(self.desktop, "start_server_test", body)
+        self.assertEqual(result, self.call(self.desktop, "start_server_test", body))
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "start_server_test", {**body, "todo": {"name": "changed", "content": "changed"}})
+        workflow = self.status(result["workflowId"])
+        self.assertEqual(workflow["extensionInstallation"], "profile")
+        self.assertEqual(workflow["cleanupPolicy"], "RETAIN")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_workflows").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_events WHERE kind='SERVER_TEST_STARTED'").fetchone()[0], 1)
+            context = json.loads(db.execute("SELECT context FROM v2_workflows WHERE id=?", (result["workflowId"],)).fetchone()[0])
+            self.assertEqual((context["policy"]["mergePolicy"], context["policy"]["cleanupPolicy"]), ("NEVER", "RETAIN"))
+        queued = self.call(self.desktop, "start_server_test", {**body, "idempotencyKey": self.key()})
+        with closing(sqlite3.connect(self.path)) as db:
+            owner, state = db.execute("SELECT desktop,state FROM v2_workflows WHERE id=?", (queued["workflowId"],)).fetchone()
+            self.assertEqual((owner, state), (self.desktop["clientId"], "QUEUED"))
+        with self.assertRaises(v2.Rejected):
+            self.mutate(queued["workflowId"], "control", actor=other_desktop, action="STOP")
+        self.mutate(result["workflowId"], "control", action="STOP")
+        self.call(other_desktop, "heartbeat", {})
+        with closing(sqlite3.connect(self.path)) as db:
+            owner, state = db.execute("SELECT desktop,state FROM v2_workflows WHERE id=?", (queued["workflowId"],)).fetchone()
+            self.assertEqual((owner, state), (self.desktop["clientId"], "PREPARING_TASK_LIST"))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DELETE FROM extension_sessions")
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "start_server_test", {**body, "idempotencyKey": self.key()})
 
     def test_paired_first_task_waits_for_verified_coordinator_repository_setup(self):
         self.exercise_coordinator_policy("DELETE_AFTER_CLOSEOUT")

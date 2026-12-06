@@ -817,7 +817,7 @@ def store_record(db, client, w, body):
 ACTIVE_WORKFLOWS = "state NOT IN ('QUEUED','COMPLETED','CANCELLED','FAILED')"
 
 
-def available_desktop(db, uploader, repository):
+def available_desktop(db, uploader, repository, preferred=None):
     if db.execute("SELECT count(*) FROM v2_workflows WHERE " + ACTIVE_WORKFLOWS).fetchone()[0] >= limit("MAX_WORKFLOWS", 4):
         return None
     if db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND " + ACTIVE_WORKFLOWS,
@@ -828,7 +828,7 @@ def available_desktop(db, uploader, repository):
         return None
     candidates = db.execute("SELECT id FROM v2_clients WHERE kind='DESKTOP' AND revoked=0 AND seen>=? ORDER BY id",
                             (time.time() - limit("STALE_SECONDS", 60),))
-    return next((c["id"] for c in candidates if db.execute(
+    return next((c["id"] for c in candidates if (preferred is None or c["id"] == preferred) and db.execute(
         "SELECT count(*) FROM v2_workflows WHERE desktop=? AND " + ACTIVE_WORKFLOWS, (c["id"],)
     ).fetchone()[0] < limit("MAX_PER_CLIENT", 2)), None)
 
@@ -856,14 +856,14 @@ def promote_queued_workflows(db):
         JOIN v2_clients c ON c.id=w.uploader AND c.revoked=0
         WHERE w.state='QUEUED' ORDER BY w.rowid""").fetchall()
     for pending in rows:
-        desktop = available_desktop(db, pending["uploader"], pending["repository"])
+        desktop = available_desktop(db, pending["uploader"], pending["repository"], pending["desktop"] or None)
         if desktop:
             db.execute("UPDATE v2_workflows SET desktop=? WHERE id=?", (desktop, pending["id"]))
             w = update(db, pending, desktop, "PREPARING_TASK_LIST", "DESKTOP_COORDINATOR_ASSIGNED", {})
             enqueue_coordinator(db, w, json.loads(pending["todo"]), json.loads(pending["context"]))
 
 
-def upload(db, client, body):
+def upload(db, client, body, preferred_desktop=None):
     fields(body, ("idempotencyKey", "todo", "repository", "baseBranch", "instructions", "policy"))
     need(client["kind"] == "EXTENSION", "actor", "Extension required", "FORBIDDEN", 403)
     fields(body["todo"], ("name", "content"))
@@ -885,12 +885,12 @@ def upload(db, client, body):
         promote_queued_workflows(db)
         need(db.execute("SELECT count(*) FROM v2_workflows WHERE uploader=? AND state='QUEUED'",
                         (client["id"],)).fetchone()[0] < 100, "workflow", "Workflow queue is full", "CAPACITY", 429)
-    desktop = None if dispatch_paused(db) else available_desktop(db, client["id"], repository)
+    desktop = None if dispatch_paused(db) else available_desktop(db, client["id"], repository, preferred_desktop)
     need(desktop or paired, "desktop", "No available Desktop or repository capacity", "CAPACITY", 429)
     wid, ref = uid(), uid()
     context = {k: body[k] for k in ("instructions", "policy")}
     db.execute("INSERT INTO v2_workflows VALUES(?,?,?,?,?,?,?,?,?,1,0)",
-               (wid, client["id"], desktop or "", ref, repository, branch, encoded(context),
+               (wid, client["id"], desktop or preferred_desktop or "", ref, repository, branch, encoded(context),
                 "PREPARING_TASK_LIST" if desktop else "QUEUED", None))
     db.execute("INSERT INTO v2_inputs VALUES(?,?,?)", (ref, wid, encoded(body["todo"])))
     w = member(db, client, wid)
@@ -898,6 +898,25 @@ def upload(db, client, body):
     if desktop:
         enqueue_coordinator(db, w, body["todo"], context)
     return {"workflowId": wid, "originalInputRef": ref, "version": 1}
+
+
+def start_server_test(db, client, body):
+    fields(body, ("idempotencyKey", "installationId", "todo", "repository", "baseBranch", "chromeProfile"))
+    need(client["kind"] == "DESKTOP", "actor", "Desktop required", "FORBIDDEN", 403)
+    installation = string(body["installationId"], "installationId", 200)
+    profile = string(body["chromeProfile"], "chromeProfile", 120)
+    extension = db.execute("""SELECT c.* FROM v2_clients c
+        JOIN v2_paired_extensions p ON p.client_id=c.id
+        JOIN extension_sessions s ON s.installation_id=p.pairing_installation AND s.token_hash=p.pairing_hash
+        WHERE p.pairing_installation=? AND c.kind='EXTENSION' AND c.revoked=0""", (installation,)).fetchone()
+    need(extension, "installationId", "An active paired Chrome workflow installation is required", "CONFLICT", 409)
+    result = upload(db, extension, {"idempotencyKey": body["idempotencyKey"], "todo": body["todo"],
+        "repository": body["repository"], "baseBranch": body["baseBranch"], "instructions": "",
+        "policy": {"chromeProfile": profile, "cleanupPolicy": "RETAIN", "mergePolicy": "NEVER",
+                   "requirements": [], "preferences": [], "permissions": []}}, preferred_desktop=client["id"])
+    w = member(db, extension, result["workflowId"])
+    event(db, w, client["id"], "SERVER_TEST_STARTED", {"installationId": installation})
+    return result
 
 
 def validate_message(message):
@@ -2047,6 +2066,16 @@ def run(db, client, operation, body):
                             for p in chosen if p]}
     if operation == "upload":
         return upload(db, client, body)
+    if operation == "start_server_test":
+        return start_server_test(db, client, body)
+    if operation == "server_test_installations":
+        fields(body, ())
+        need(client["kind"] == "DESKTOP", "actor", "Desktop required", "FORBIDDEN", 403)
+        rows = db.execute("""SELECT p.pairing_installation,s.last_seen FROM v2_paired_extensions p
+            JOIN v2_clients c ON c.id=p.client_id AND c.kind='EXTENSION' AND c.revoked=0
+            JOIN extension_sessions s ON s.installation_id=p.pairing_installation AND s.token_hash=p.pairing_hash
+            ORDER BY p.pairing_installation""").fetchall()
+        return {"installations": [{"installationId": row["pairing_installation"], "lastSeen": row["last_seen"]} for row in rows]}
     if operation == "heartbeat":
         fields(body, ())
         db.execute("UPDATE v2_clients SET seen=? WHERE id=?", (time.time(), client["id"]))
@@ -2315,7 +2344,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):
