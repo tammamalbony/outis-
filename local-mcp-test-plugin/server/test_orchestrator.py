@@ -458,6 +458,40 @@ class FoundationTests(unittest.TestCase):
         with self.assertRaises(v2.Rejected):
             self.mutate(wid, "claim_initialization", commandId=command_id)
 
+    def test_unregistered_coordinator_recovery_fences_stale_owner_and_preserves_submission(self):
+        wid = self.upload()["workflowId"]
+        command = self.call(self.desktop, "commands", {})["commands"][0]
+        corr = {k: command["payload"][k] for k in ("agentId", "conversationId", "ownershipEpoch")}
+        pc, payload = self.prepare(wid, corr, "A_INITIALIZE")
+        self.message(wid, "PROMPT_SUBMISSION", payload, pc)
+        self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+            db.commit()
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture: exact title and submitted prompt observed")
+        lease = self.mutate(wid, "lease", **corr, action="RECONCILE", evidenceRef=evidence["ref"])
+        self.assertEqual(lease["ownershipEpoch"], corr["ownershipEpoch"] + 1)
+        self.assertFalse(lease["retryAllowed"])
+        fresh = {**corr, "ownershipEpoch": lease["ownershipEpoch"]}
+        recovered_prompt = {**pc, "ownershipEpoch": lease["ownershipEpoch"]}
+        recovery = {"scope": "PROMPT", "action": "SUBMISSION_CONFIRMED", "outcome": "RECONCILED",
+                    "evidenceRefs": [evidence["ref"]], "retryAllowed": False}
+        with self.assertRaises(v2.Rejected):
+            self.message(wid, "RECOVERY_REPORT", recovery, recovered_prompt)
+        with self.assertRaises(v2.Rejected):
+            self.mutate(wid, "conversation", **corr, verifiedProviderReference="fixture:stale", evidenceRef=evidence["ref"])
+        self.mutate(wid, "conversation", **fresh, verifiedProviderReference="fixture:" + wid, evidenceRef=evidence["ref"])
+        result = self.message(wid, "RECOVERY_REPORT", recovery, recovered_prompt)
+        self.assertEqual(result["promptState"], "SUBMITTED")
+        self.assertFalse(result["retryAllowed"])
+        response = self.mutate(wid, "record", kind="RESPONSE", content="Expected fixture acknowledgment", correlation=recovered_prompt)
+        self.message(wid, "AGENT_RESPONSE", {"promptId": pc["promptId"], "agentId": corr["agentId"],
+            "conversationId": corr["conversationId"], "responseRef": response["ref"],
+            "responseFingerprint": response["fingerprint"], "complete": True, "capturedAt": v2.now()}, recovered_prompt)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_prompts WHERE conversation_id=?", (corr["conversationId"],)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT state FROM v2_prompts WHERE id=?", (pc["promptId"],)).fetchone()[0], "RESPONSE_CAPTURED")
+
     def test_fencing_and_uncertain_prompt_recovery(self):
         wid = self.upload()["workflowId"]
         corr = self.planning(wid)
