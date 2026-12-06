@@ -33,6 +33,8 @@ public partial class MainWindow
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
     private TextBlock? workflowTracking;
+    private TextBlock? workflowStepDetails;
+    private TextBlock? workflowRunnerStatus;
     private Panel? workflowOverview;
     private TextBlock? workflowOverviewCount;
     private bool workflowOverviewBusy;
@@ -137,13 +139,16 @@ public partial class MainWindow
         workflowTracking = Text("", 13, Ink);
         workflowTracking.LineHeight = 23;
         workflowTracking.Margin = new Thickness(0, 10, 0, 0);
+        workflowStepDetails = Text("Waiting for a workflow snapshot…", 13, Ink);
+        workflowStepDetails.LineHeight = 22;
+        workflowRunnerStatus = Text("Runner update: none yet.", 13, Muted);
         var recovery = new WrapPanel();
         recovery.Children.Add(DashboardAction("Inspect existing coordinator", "\uE8B6", async () => await InspectExistingCoordinatorAsync()));
         recovery.Children.Add(DashboardAction("Copy recovery", "\uE8C8", async () => await RecoverCoordinatorAsync(false)));
         recovery.Children.Add(DashboardAction("Open recovery draft", "\uE8A7", async () => await RecoverCoordinatorAsync(true)));
         recovery.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         DashboardSection(target, "\uE8A9", "Selected workflow",
-            Stack(workflowSelector, buttons, workflowTracking, DashboardExpander("Advanced controls", advancedActions),
+            Stack(workflowSelector, buttons, workflowTracking, DashboardExpander("Current step details", Stack(workflowRunnerStatus, workflowStepDetails)), DashboardExpander("Advanced controls", advancedActions),
                 DashboardExpander("Recovery and server details", Stack(recovery, workflowDetail))));
 
         workflowCommands = Input("", "Pending command metadata", true);
@@ -253,6 +258,7 @@ public partial class MainWindow
             selectedWorkflowVersion = null;
             workflowDetail!.Text = "No workflow selected.";
             workflowTracking!.Text = "";
+            if (workflowStepDetails is not null) workflowStepDetails.Text = "No workflow selected.";
             if (selectedWorkflowId is { } idSelected)
             {
                 var status = await client.StatusAsync(idSelected, workflowShutdown.Token);
@@ -266,6 +272,10 @@ public partial class MainWindow
                 selectedWorkflowState = WorkflowV2Client.RequiredString(snapshot, "state");
                 pendingWorkflowControl = client.ReadPendingControl(idSelected) is not null;
                 workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
+                var signals = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
+                if (!WorkflowDashboardVisible || selectedWorkflowId != idSelected) return;
+                if (workflowStepDetails is not null) workflowStepDetails.Text = $"Snapshot: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\n" +
+                    WorkflowStepDetails.Describe(snapshot, commands, signals, openingChat);
                 if (monitoredWorkflow != idSelected || monitoredVersion != selectedWorkflowVersion)
                 {
                     monitoredWorkflow = idSelected;
@@ -316,6 +326,7 @@ public partial class MainWindow
                 selectedWorkflowVersion = null;
                 selectedWorkflowState = null;
                 if (workflowState is not null) workflowState.Text = "Unavailable · snapshots may be stale";
+                if (workflowStepDetails is not null) workflowStepDetails.Text = "Status unavailable. Refresh before relying on step details.";
             }
             SetWorkflowActions(refreshed && selectedWorkflowVersion.HasValue);
         }
@@ -601,6 +612,9 @@ public partial class MainWindow
             var runner = new ProductionConversationRunner(client, status =>
             {
                 if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
+                if (!workflowShutdown.IsCancellationRequested && workflowRunnerStatus is not null &&
+                    ReadText(command, "workflowId") == selectedWorkflowId)
+                    workflowRunnerStatus.Text = "Runner update: " + status;
                 return Task.CompletedTask;
             }, workflowShutdown.Token);
             await runner.RunCommandAsync(command);

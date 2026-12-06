@@ -61,6 +61,14 @@ internal static class Program
         Require(!DesktopChatService.CheckBlankComposer(blank, (false, "Draft text present")).Ready,
             "The shared check must reject a nonempty composer.");
         var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        using (var stateDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"SUBMITTED\",\"chat\":null,\"leaseExpired\":true}]}"))
+        using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false}]"))
+        {
+            var detail = WorkflowStepDetails.Describe(stateDoc.RootElement, commandsDoc.RootElement, hiddenSwitcher, false);
+            Require(detail.Contains("expired lease", StringComparison.OrdinalIgnoreCase) && detail.Contains("do not resend", StringComparison.OrdinalIgnoreCase) &&
+                detail.Contains("dispatch: Not allowed", StringComparison.Ordinal) && detail.Contains("chat registered: No", StringComparison.Ordinal),
+                "A submitted prompt with expired ownership must be reported as requiring reconciliation, not completion.");
+        }
         Require(DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "Codex" }),
             "Coordinator creation requires an explicitly detected Codex workspace.");
         Require(!DesktopChatService.IsCodexWorkspace(hiddenSwitcher) &&

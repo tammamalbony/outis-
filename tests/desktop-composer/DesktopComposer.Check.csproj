@@ -13,6 +13,7 @@
     <Compile Include="../../desktop/AgentSync.Desktop/WorkflowV2Client.cs" Link="Production/WorkflowV2Client.cs" />
     <Compile Include="../../desktop/AgentSync.Desktop/WorkflowV2Protocol.cs" Link="Production/WorkflowV2Protocol.cs" />
     <Compile Include="../../desktop/AgentSync.Desktop/WorkflowPlanning.cs" Link="Production/WorkflowPlanning.cs" />
+    <Compile Include="../../desktop/AgentSync.Desktop/WorkflowStepDetails.cs" Link="Production/WorkflowStepDetails.cs" />
     <Compile Include="../../desktop/AgentSync.Desktop/ProductionConversation.cs" Link="Production/ProductionConversation.cs" />
     <Compile Include="../../desktop/AgentSync.Desktop/ProductionConversationRunner.cs" Link="Production/ProductionConversationRunner.cs" />
   </ItemGroup>
