@@ -2049,6 +2049,35 @@ def pending_execution_decision(db, workflow_id, task_id):
     return False
 
 
+def dashboard_a0_prompt_recoverable(db, w, owner, kind, task_id=None, round_id=None, stage=None):
+    active = db.execute("""SELECT p.*,l.round_id FROM v2_prompts p LEFT JOIN v2_prompt_links l ON l.prompt_id=p.id
+        WHERE p.workflow_id=? AND p.state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING')""", (w["id"],)).fetchall()
+    if not active:
+        return True
+    if len(active) != 1:
+        return False
+    prompt = active[0]
+    if (prompt["state"] == "RECONCILING" or prompt["conversation_id"] != owner["conversation_id"] or
+        db.execute("SELECT 1 FROM v2_prompt_blocker WHERE prompt_id=?", (prompt["id"],)).fetchone()):
+        return False
+    if kind == "DESKTOP_A0_PLAN":
+        matches = prompt["stage"] == "C_WORK" and prompt["task_id"] == task_id and prompt["round_id"] is None
+    elif kind == "DESKTOP_A0_REVIEW":
+        matches = prompt["stage"] == stage and prompt["task_id"] == task_id and prompt["round_id"] == round_id
+    else:
+        matches = (kind == "DESKTOP_A0_CLOSEOUT" and prompt["stage"] == "C_WORK" and prompt["task_id"] is None and
+                   prompt["body"].startswith("AgentSync 2 repository closeout review\n"))
+    if not matches:
+        return False
+    for command in db.execute("SELECT body FROM v2_commands WHERE workflow_id=? AND client_id=? AND kind=? AND acked=0",
+                              (w["id"], w["desktop"], kind)):
+        payload = json.loads(command["body"])
+        if (payload.get("conversationId") == owner["conversation_id"] and payload.get("ownershipEpoch") == owner["epoch"] and
+            (task_id is None or payload.get("taskId") == task_id) and (round_id is None or payload.get("roundId") == round_id)):
+            return True
+    return False
+
+
 def dashboard_a0_review_scope(db, w):
     task = active_task_row(db, w)
     owner = db.execute("""SELECT a.id AS agent_id,c.id AS conversation_id,c.epoch,c.expires,c.provider_ref
@@ -2057,11 +2086,15 @@ def dashboard_a0_review_scope(db, w):
     round_row = latest_round(db, task["id"]) if task else None
     desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
     if not (w["state"] == "EXECUTING_TASKS" and task and round_row and round_row["state"] == "REVIEW" and owner and desktop and
-            owner["expires"] >= time.time() and owner["provider_ref"] and no_active_prompts(db, w["id"]) and
+            owner["expires"] >= time.time() and owner["provider_ref"] and
             not pending_execution_decision(db, w["id"], task["id"])):
         return None
     try:
-        run(db, desktop, "desktop_a0_review_workers", {"workflowId": w["id"], "taskId": task["id"], "roundId": round_row["id"]})
+        scope = {"workflowId": w["id"], "taskId": task["id"], "roundId": round_row["id"]}
+        stage = run(db, desktop, "desktop_a0_review_stage", scope)["stage"]
+        if not dashboard_a0_prompt_recoverable(db, w, owner, "DESKTOP_A0_REVIEW", task["id"], round_row["id"], stage):
+            return None
+        run(db, desktop, "desktop_a0_review_workers", scope)
     except Rejected:
         return None
     return task, round_row, owner, desktop
@@ -2073,7 +2106,7 @@ def dashboard_a0_closeout_scope(db, w):
         WHERE a.workflow_id=? AND a.slot='A0' AND a.state='READY' AND c.client_id=?""", (w["id"], w["desktop"])).fetchone()
     desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
     if not (w["state"] == "REPOSITORY_CLOSEOUT" and owner and desktop and owner["expires"] >= time.time() and
-            owner["provider_ref"] and no_active_prompts(db, w["id"]) and
+            owner["provider_ref"] and dashboard_a0_prompt_recoverable(db, w, owner, "DESKTOP_A0_CLOSEOUT") and
             not db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND state<>'COMPLETED'", (w["id"],)).fetchone() and
             db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state='RESPONSE_CAPTURED' AND response_ref IS NOT NULL",
                        (owner["conversation_id"],)).fetchone()):
@@ -2086,12 +2119,13 @@ def dashboard_workflows(path):
         result = []
         for w in db.execute("SELECT * FROM v2_workflows ORDER BY rowid DESC LIMIT 100"):
             item = tracking_view(db, w)
-            owner = db.execute("""SELECT c.expires,c.provider_ref FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id
+            owner = db.execute("""SELECT c.id AS conversation_id,c.epoch,c.expires,c.provider_ref FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id
                 WHERE a.workflow_id=? AND a.slot='A0' AND a.state='READY' AND c.client_id=?""", (w["id"], w["desktop"])).fetchone()
             task = active_task_row(db, w)
             pending_decision = pending_execution_decision(db, w["id"], task["id"]) if task else False
             item["canQueueDesktopA0Plan"] = bool(w["state"] == "EXECUTING_TASKS" and task and not latest_round(db, task["id"]) and
-                owner and owner["expires"] >= time.time() and owner["provider_ref"] and no_active_prompts(db, w["id"]) and not pending_decision)
+                owner and owner["expires"] >= time.time() and owner["provider_ref"] and
+                dashboard_a0_prompt_recoverable(db, w, owner, "DESKTOP_A0_PLAN", task["id"]) and not pending_decision)
             item["canQueueDesktopA0Review"] = dashboard_a0_review_scope(db, w) is not None
             item["canQueueDesktopA0Closeout"] = dashboard_a0_closeout_scope(db, w) is not None
             blocker = db.execute("SELECT * FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1", (w["id"],)).fetchone()
@@ -2180,7 +2214,8 @@ def dashboard_queue_a0_plan(path, body):
         need(w["state"] == "EXECUTING_TASKS" and task and not latest_round(db, task["id"]) and owner and
              owner["expires"] >= time.time() and owner["provider_ref"], "workflowId",
              "A ready Desktop A0 and active task before the first round are required", "CONFLICT", 409)
-        need(no_active_prompts(db, w["id"]) and not db.execute("SELECT 1 FROM v2_blockers WHERE workflow_id=? AND decision IS NULL", (w["id"],)).fetchone() and
+        need(dashboard_a0_prompt_recoverable(db, w, owner, "DESKTOP_A0_PLAN", task["id"]) and
+             not db.execute("SELECT 1 FROM v2_blockers WHERE workflow_id=? AND decision IS NULL", (w["id"],)).fetchone() and
              not pending_execution_decision(db, w["id"], task["id"]),
              "workflowId", "Resolve the existing prompt or decision first", "CONFLICT", 409)
         existing = db.execute("SELECT * FROM v2_commands WHERE workflow_id=? AND client_id=? AND kind='DESKTOP_A0_PLAN' AND acked=0 ORDER BY rowid DESC",
@@ -3418,6 +3453,10 @@ def run(db, client, operation, body):
                 decision = pending_execution_decision(db, c["workflow_id"], task["id"]) if task else False
                 eligible = bool(task and task["id"] == payload.get("taskId") and round_row and round_row["id"] == payload.get("roundId") and
                                 round_row["state"] == "REVIEW" and not decision)
+            if kind in ("DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") and eligible:
+                uncertain = db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND conversation_id=? AND state='RECONCILING'",
+                                       (c["workflow_id"], payload.get("conversationId"))).fetchone()
+                eligible = not uncertain
             if kind == "WORKER_ASSIGNMENT" and state == "EXECUTING_TASKS":
                 x = db.execute("""SELECT x.* FROM v2_executions x JOIN v2_command_execution l ON l.execution_id=x.id
                                   JOIN v2_rounds r ON r.id=x.round_id WHERE l.command_id=? AND r.state='RUNNING'""",

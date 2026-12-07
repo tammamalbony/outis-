@@ -1141,7 +1141,7 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(self.status(wid)["roundId"], result["roundId"])
 
     def test_dashboard_queues_desktop_a0_plan_and_rearms_safe_retry(self):
-        wid, _, _, task = self.prepare_two_tasks()
+        wid, _, a0, task = self.prepare_two_tasks()
         view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
         self.assertTrue(view["canQueueDesktopA0Plan"])
         request = {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
@@ -1159,10 +1159,34 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(command["payload"]["dispatchAttempt"], 2)
         with self.assertRaises(v2.Rejected):
             v2.dashboard_queue_a0_plan(self.path, {**request, "expectedVersion": request["expectedVersion"] - 1, "idempotencyKey": self.key()})
+        pc, submission = self.prepare(wid, a0, "C_WORK")
+        for state in ("PREPARED", "SUBMISSION_PENDING", "SUBMITTED"):
+            if state == "SUBMISSION_PENDING":
+                self.message(wid, "PROMPT_SUBMISSION", submission, pc)
+            elif state == "SUBMITTED":
+                self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "CONFIRMED"}, pc)
+            view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+            self.assertTrue(view["canQueueDesktopA0Plan"])
+            replay = v2.dashboard_queue_a0_plan(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+            self.assertEqual(replay["commandId"], result["commandId"])
+        self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, pc)
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertFalse(view["canQueueDesktopA0Plan"])
+        self.assertFalse(any(item["commandId"] == result["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_plan(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
         self.mutate(wid, "control", action="PAUSE")
         with self.assertRaises(v2.Rejected):
             v2.dashboard_queue_a0_plan(self.path, {**request, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
         self.assertFalse(any(item["commandId"] == result["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
+
+    def test_unlinked_prepared_a0_prompt_is_not_rearmed(self):
+        wid, _, a0, _ = self.prepare_two_tasks()
+        self.prepare(wid, a0, "C_WORK")
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertFalse(view["canQueueDesktopA0Plan"])
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_plan(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
 
     def test_server_rejects_invalid_a0_plan_without_allocating_round(self):
         wid, _, a0, task = self.prepare_two_tasks()
@@ -1434,6 +1458,28 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(self.status(wid)["pendingVerification"], {"kind": "CLOSEOUT", "messageId": result["messageId"]})
         self.assertEqual(v2.authorize_cleanup(self.path, wid, result["messageId"], result["version"])["state"], "COMPLETED")
 
+    def test_server_rearms_prepared_closeout_and_preserves_uncertainty(self):
+        wid, _, a0, _ = self.prepare_two_tasks()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
+            db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.commit()
+        a0.pop("taskId")
+        queued = v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        prompt = self.call(self.desktop, "desktop_a0_closeout_prompt", {"workflowId": wid})["prompt"]
+        pc, submission = self.prepare(wid, a0, "C_WORK", prompt_content=prompt)
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertTrue(view["canQueueDesktopA0Closeout"])
+        retry = v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.assertEqual(retry["commandId"], queued["commandId"])
+        self.message(wid, "PROMPT_SUBMISSION", submission, pc)
+        self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, pc)
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertFalse(view["canQueueDesktopA0Closeout"])
+        self.assertFalse(any(item["commandId"] == queued["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+
     def test_server_closeout_packet_rejects_unverified_claims(self):
         payload = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
                    "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
@@ -1474,6 +1520,29 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT state FROM v2_tasks WHERE workflow_id=? ORDER BY position",
                                         (wid,)).fetchall(), [("FAILED",), ("PENDING",)])
             self.assertEqual(db.execute("SELECT state FROM v2_rounds WHERE id=?", (rid,)).fetchone(), ("FAILED",))
+
+    def test_server_rearms_prepared_review_and_preserves_uncertainty(self):
+        wid, _, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        plan = self.message(wid, "EXECUTION_PLAN", {"taskId": task["taskId"], "roundId": rid,
+                            "strategy": "Fixture", "assignments": assignments}, pc)
+        a0.update(roundId=rid, executionId=plan["supervisorExecutionId"])
+        request = {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        queued = v2.dashboard_queue_a0_review(self.path, request)
+        review, submission = self.prepare(wid, a0, "E_FINISH")
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertTrue(view["canQueueDesktopA0Review"])
+        retry = v2.dashboard_queue_a0_review(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.assertEqual(retry["commandId"], queued["commandId"])
+        self.message(wid, "PROMPT_SUBMISSION", submission, review)
+        self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, review)
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertFalse(view["canQueueDesktopA0Review"])
+        self.assertFalse(any(item["commandId"] == queued["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_review(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
 
     def test_server_accepts_a0_finish_review_failure(self):
         wid, _, a0, task = self.prepare_two_tasks()

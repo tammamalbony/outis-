@@ -898,8 +898,11 @@ internal sealed class ProductionConversationRunner
         else if (checkpoint.Phase == DesktopPromptPhase.SendIntended)
         {
             var observed = await ObserveExactAsync(checkpoint, createChat);
-            if (!observed.Idle || observed.Generating || observed.Draft != "" ||
-                !DesktopPromptRecovery.Same(observed.LastPrompt, body))
+            var confirmed = observed.Idle && !observed.Generating && observed.Draft == "" &&
+                DesktopPromptRecovery.Same(observed.LastPrompt, body);
+            if (!confirmed && !createChat)
+                confirmed = await WaitForExistingTurnAsync(checkpoint, owned);
+            if (!confirmed)
                 throw new IOException("Send intent is unresolved. Inspect the exact chat; no automatic retry is allowed.");
             var state = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
