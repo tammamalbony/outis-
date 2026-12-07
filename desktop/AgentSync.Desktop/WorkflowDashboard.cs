@@ -618,7 +618,7 @@ public partial class MainWindow
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION" or "DESKTOP_A0_PLAN"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION" or "DESKTOP_A0_PLAN" or "DESKTOP_A0_REVIEW"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;

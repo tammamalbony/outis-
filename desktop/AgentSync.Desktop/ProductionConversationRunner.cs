@@ -89,6 +89,19 @@ internal sealed class ProductionConversationRunner
             await Acknowledge(command);
             return;
         }
+        if (kind == "DESKTOP_A0_REVIEW")
+        {
+            var reviewWorkflowId = WorkflowV2Client.RequiredString(command, "workflowId");
+            var payload = command.GetProperty("payload");
+            var reviewTaskId = WorkflowV2Client.RequiredString(payload, "taskId");
+            var summary = await client.SummaryAsync(reviewWorkflowId, cancellationToken);
+            var round = RequireReviewRound(summary, reviewTaskId);
+            if (WorkflowV2Client.RequiredString(round, "roundId") != WorkflowV2Client.RequiredString(payload, "roundId"))
+                throw new IOException("Server review command no longer matches the current round.");
+            await RunA0RoundReviewAsync(reviewWorkflowId);
+            await Acknowledge(command);
+            return;
+        }
         if (kind == "CLEANUP_CONVERSATION")
         {
             await RunArchiveAsync(command);
@@ -117,7 +130,7 @@ internal sealed class ProductionConversationRunner
         if (kind == "EXECUTION_DECISION")
         {
             if (!SupportsExecutionContinuation(command))
-                throw new IOException("Execution decision is not an exact, dispatchable first-round A0 continuation.");
+                throw new IOException("Execution decision is not an exact, dispatchable A0 continuation.");
             await RunExecutionDecisionAsync(command);
             return;
         }

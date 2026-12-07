@@ -1487,6 +1487,23 @@ class FoundationTests(unittest.TestCase):
                    "options": [{"optionId": "one", "label": "One", "consequence": "First"},
                                {"optionId": "two", "label": "Two", "consequence": "Second"}],
                    "recommendedOptionId": "one", "blockedScope": ["review"], "partialWork": "MUST_PAUSE"}
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertTrue(view["canQueueDesktopA0Review"])
+        queue_request = {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        queued = v2.dashboard_queue_a0_review(self.path, queue_request)
+        self.assertEqual(v2.dashboard_queue_a0_review(self.path, queue_request), queued)
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["kind"], "DESKTOP_A0_REVIEW")
+        self.assertEqual(command["payload"]["roundId"], rid)
+        self.assertTrue(command["automaticDispatch"] and command["dispatchAllowed"])
+        retry = v2.dashboard_queue_a0_review(self.path, {**queue_request, "idempotencyKey": self.key()})
+        self.assertEqual(retry["commandId"], queued["commandId"])
+        self.assertTrue(retry["alreadyQueued"])
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_review(self.path, {**queue_request, "expectedVersion": queue_request["expectedVersion"] - 1,
+                                         "idempotencyKey": self.key()})
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["payload"]["dispatchAttempt"], 2)
         review = self.capture(wid, a0, "D_FOLLOW_UP", content=v2.encoded({"type": "BLOCKER", "payload": blocker}))
         with v2.transaction(self.path) as db:
             ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
@@ -1546,6 +1563,11 @@ class FoundationTests(unittest.TestCase):
                 "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture"],
                 "remaining": [], "artifacts": [], "checks": [{"name": "fixture", "result": "PASS", "evidenceRef": worker_evidence["ref"]}], "blockers": []}, pc, self.extension)
             self.assertTrue(result["finishCommandQueued"])
+            if slot == "A2":
+                view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+                self.assertFalse(view["canQueueDesktopA0Review"])
+                with self.assertRaises(v2.Rejected):
+                    v2.dashboard_queue_a0_review(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
             finish_command = next(c for c in self.call(self.extension, "commands", {})["commands"]
                                   if c["kind"] == "WORKER_FINISH")
             self.assertEqual(finish_command["payload"]["stage"], "E_FINISH")

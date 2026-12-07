@@ -453,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
-            if path in ("/api/workflows/blocker-decision", "/api/workflows/control", "/api/workflows/a0-plan"):
+            if path in ("/api/workflows/blocker-decision", "/api/workflows/control", "/api/workflows/a0-plan", "/api/workflows/a0-review"):
                 origin = self.headers.get("Origin", "")
                 if origin != f"http://{self.headers.get('Host')}" or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin" or self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                     self.send_json(403, {"error": "Decide from this local dashboard"})
@@ -461,6 +461,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     result = (orchestrator.dashboard_blocker_decision(DB, payload) if path.endswith("blocker-decision") else
                               orchestrator.dashboard_queue_a0_plan(DB, payload) if path.endswith("a0-plan") else
+                              orchestrator.dashboard_queue_a0_review(DB, payload) if path.endswith("a0-review") else
                               orchestrator.dashboard_workflow_control(DB, payload))
                     self.send_json(200, result)
                 except orchestrator.Rejected as error:
