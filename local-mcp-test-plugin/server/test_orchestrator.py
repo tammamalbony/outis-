@@ -139,6 +139,24 @@ class FoundationTests(unittest.TestCase):
         self.assertIn("A0 chat", ready["body"])
         self.assertIn("repository is not yet verified", ready["body"])
 
+    def test_planning_prompt_is_owned_by_server_and_scoped_to_desktop(self):
+        workflow = self.upload(content="Task with unicode: café")["workflowId"]
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["workflowId"] == workflow and c["kind"] == "PREPARE_TASK_LIST")
+        request = {"workflowId": workflow, "commandId": command["commandId"]}
+        prompt = self.call(self.desktop, "planning_prompt", request)["prompt"]
+        self.assertIn('"originalInputRef"', prompt)
+        self.assertIn("caf\\u00e9", prompt)
+        self.assertIn("TASK_LIST_SUBMITTED", prompt)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "planning_prompt", request)
+        with v2.transaction(self.path) as db:
+            decision_id = v2.enqueue(db, self.desktop["clientId"], workflow, "PLANNING_DECISION",
+                                     {"blockerMessageId": "blocker", "selectedOptionId": "option"})
+        continuation = self.call(self.desktop, "planning_prompt", {"workflowId": workflow, "commandId": decision_id})["prompt"]
+        self.assertTrue(continuation.startswith(prompt))
+        self.assertIn('"selectedOptionId":"option"', continuation)
+
     def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
         legacy_token = "fixture-pairing-token"
         extension_id = "a" * 32

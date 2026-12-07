@@ -96,6 +96,23 @@ internal sealed class WorkflowMutationJournal
         }
         finally { gate.Release(); }
     }
+
+    internal async Task<string?> SavedPromptAsync(string scope, CancellationToken ct)
+    {
+        var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope + ":prompt");
+        var path = Path.Combine(directory, key + ".dpapi");
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var receipt = JsonSerializer.Deserialize<Receipt>(DesktopSecretFile.Read(path))
+                ?? throw new IOException("Unreadable protocol request journal.");
+            if (receipt.Operation != "record" || WorkflowV2Client.RequiredString(receipt.Request, "kind") != "PROMPT")
+                throw new IOException("Unexpected saved prompt request.");
+            return WorkflowV2Client.RequiredString(receipt.Request, "content");
+        }
+        finally { gate.Release(); }
+    }
 }
 
 internal sealed class WorkflowV2Protocol
@@ -108,6 +125,9 @@ internal sealed class WorkflowV2Protocol
         this.client = client;
         journal = new(client);
     }
+
+    internal Task<string?> SavedPromptAsync(string commandId, DesktopPromptStage stage, CancellationToken ct) =>
+        journal.SavedPromptAsync(commandId + ":" + stage, ct);
 
     internal static long Version(JsonElement reply)
     {

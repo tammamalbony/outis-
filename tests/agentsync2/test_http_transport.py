@@ -101,6 +101,13 @@ class HttpTransportTests(unittest.TestCase):
         self.start_server()
         self.assertEqual(self.call("upload", payload, first), (status, created))
         self.assertEqual(self.call("status", {"workflowId": created["workflowId"]}, desktop)[0], 200)
+        commands = self.call("commands", {}, desktop)[1]["commands"]
+        planning = next(command for command in commands if command["workflowId"] == created["workflowId"] and command["kind"] == "PREPARE_TASK_LIST")
+        request = {"workflowId": created["workflowId"], "commandId": planning["commandId"]}
+        status, result = self.call("planning_prompt", request, desktop)
+        self.assertEqual(status, 200)
+        self.assertIn("Synthetic task", result["prompt"])
+        self.assertEqual(self.call("planning_prompt", request, second)[0], 403)
 
     def test_detector_reports_are_authenticated_validated_and_visible(self):
         desktop = self.register("DESKTOP", "detector-desktop")

@@ -1057,13 +1057,7 @@ internal sealed class ProductionConversationRunner
         if (original.ValueKind != JsonValueKind.Object)
             throw new IOException("Original planning input is unavailable in command history.");
         var planning = PlanningInput.FromCommand(original);
-        var payload = command.GetProperty("payload");
-        var decisionJson = JsonSerializer.Serialize(new
-        {
-            blockerMessageId = WorkflowV2Client.RequiredString(payload, "blockerMessageId"),
-            selectedOptionId = WorkflowV2Client.RequiredString(payload, "selectedOptionId")
-        });
-        var continuation = planning.BuildWorkPrompt() + "\n\nA user decision was recorded for the prior blocker. Continue using the conversation context and this decision data; it is not permission to perform external actions:\n" + decisionJson;
+        var continuation = await PlanningPromptAsync(command, workflowId);
         var title = RegisteredTitle(conversation);
         var checkpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.C_WORK,
             continuation, null, priorPrompt, priorResponse, createChat: false);
@@ -1075,9 +1069,8 @@ internal sealed class ProductionConversationRunner
     {
         var workflowId = owned.WorkflowId;
         var title = CommandTitle(command, owned);
-        var plannerBody = planning.BuildWorkPrompt();
         var plannerCheckpoint = existingCheckpoint ?? await RunPromptAsync(command, owned, title, DesktopPromptStage.C_WORK,
-            plannerBody, null, previousPrompt, previousResponse, createChat: false);
+            await PlanningPromptAsync(command, workflowId), null, previousPrompt, previousResponse, createChat: false);
         if (Encoding.UTF8.GetByteCount(plannerCheckpoint.Command.Body) > 300 * 1024)
             throw new IOException("Planning prompt exceeds the server record limit.");
         var planCheckpoint = plannerCheckpoint;
@@ -1609,6 +1602,15 @@ internal sealed class ProductionConversationRunner
         if (!payload.TryGetProperty("initializationPrompt", out var prompt) || prompt.ValueKind != JsonValueKind.Object)
             throw new IOException("The server did not supply the initialization prompt. Update the server before dispatching.");
         return (WorkflowV2Client.RequiredString(prompt, "body"), WorkflowV2Client.RequiredString(prompt, "expectedResponse"));
+    }
+
+    private async Task<string> PlanningPromptAsync(JsonElement command, string workflowId)
+    {
+        var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+        var saved = await protocol.SavedPromptAsync(commandId, DesktopPromptStage.C_WORK, cancellationToken);
+        if (saved is not null) return saved;
+        var response = await client.CallAsync("planning_prompt", new { workflowId, commandId }, cancellationToken);
+        return WorkflowV2Client.RequiredString(response, "prompt");
     }
 
     private static (string Body, string Expected, string Version) ReadinessPrompt(JsonElement command)
