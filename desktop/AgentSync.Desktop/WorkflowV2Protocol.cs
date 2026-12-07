@@ -48,66 +48,70 @@ internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentI
 
 internal sealed record DesktopRecordReceipt(string Reference, string Fingerprint, long Version);
 
-// Immutable, encrypted mutation requests/results. A replay is an HTTP idempotency replay,
-// never permission to repeat an external send, create, repository operation or cleanup.
-internal sealed class WorkflowMutationJournal
+// The server owns durable request receipts. This adapter keeps no workflow request, prompt or
+// result journal on Desktop; after interruption it reconciles by the same scoped server key.
+internal sealed class WorkflowServerReceipts
 {
     private readonly WorkflowV2Client client;
-    private readonly string directory;
     private readonly SemaphoreSlim gate = new(1, 1);
-    private sealed record Receipt(string Operation, string IntentFingerprint, JsonElement Request, JsonElement? Result);
 
-    internal WorkflowMutationJournal(WorkflowV2Client client)
-    {
-        if (!client.Registered) throw new InvalidOperationException("Register Desktop before opening its protocol journal.");
-        this.client = client;
-        directory = Path.Combine(client.JournalDirectory, "protocol-" + DesktopPromptJournal.Fingerprint(client.ClientId!));
-        Directory.CreateDirectory(directory);
-    }
+    internal WorkflowServerReceipts(WorkflowV2Client client) => this.client = client;
 
     internal async Task<JsonElement> InvokeAsync(string scope, string operation, object intent,
         Func<string, object> requestFactory, CancellationToken ct)
     {
         var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope);
-        var fingerprint = DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(intent));
-        var path = Path.Combine(directory, key + ".dpapi");
+        var intentFingerprint = DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(intent));
         await gate.WaitAsync(ct);
         try
         {
-            Receipt receipt;
-            if (File.Exists(path))
+            var prior = await client.CallAsync("mutation_receipt", new { operation, idempotencyKey = key }, ct);
+            if (prior.TryGetProperty("found", out var found) && found.ValueKind == JsonValueKind.True)
             {
-                receipt = JsonSerializer.Deserialize<Receipt>(DesktopSecretFile.Read(path))
-                    ?? throw new IOException("Unreadable protocol request journal.");
-                if (receipt.Operation != operation || receipt.IntentFingerprint != fingerprint)
-                    throw new IOException("Protocol mutation intent changed; reconcile before proceeding.");
-                if (receipt.Result is { } known) return known;
+                if (prior.TryGetProperty("intentFingerprint", out var priorFingerprint) &&
+                    priorFingerprint.ValueKind == JsonValueKind.String && priorFingerprint.GetString() != intentFingerprint)
+                    throw new IOException("Server recorded a different mutation intent; reconcile before proceeding.");
+                if (!prior.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                    throw new IOException("Server mutation receipt has no result; reconcile before proceeding.");
+                return result.Clone();
             }
-            else
-            {
-                receipt = new(operation, fingerprint, JsonSerializer.SerializeToElement(requestFactory(key)), null);
-                DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt), replace: false);
-            }
-            // The exact stored JSON, including expectedVersion, IDs, time and request key,
-            // is reused if the network or process lost the earlier acknowledgment.
-            var result = await client.CallAsync(operation, receipt.Request, ct);
-            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt with { Result = result }));
-            return result;
+
+            var generated = JsonSerializer.SerializeToElement(requestFactory(key));
+            if (generated.ValueKind != JsonValueKind.Object)
+                throw new IOException("Mutation request factory did not return an object.");
+            var request = generated.EnumerateObject().ToDictionary(item => item.Name, item => item.Value.Clone());
+            request["_clientIntentFingerprint"] = JsonSerializer.SerializeToElement(intentFingerprint);
+            return await client.CallAsync(operation, request, ct);
         }
         finally { gate.Release(); }
+    }
+
+    internal async Task<string?> SavedPromptAsync(string scope, CancellationToken ct)
+    {
+        var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope + ":prompt");
+        var receipt = await client.CallAsync("mutation_receipt", new { operation = "record", idempotencyKey = key }, ct);
+        if (!receipt.TryGetProperty("found", out var found) || found.ValueKind != JsonValueKind.True ||
+            !receipt.TryGetProperty("request", out var request) || request.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!request.TryGetProperty("kind", out var kind) || kind.GetString() != "PROMPT")
+            throw new IOException("Server receipt is not a saved prompt.");
+        return WorkflowV2Client.RequiredString(request, "content");
     }
 }
 
 internal sealed class WorkflowV2Protocol
 {
     private readonly WorkflowV2Client client;
-    private readonly WorkflowMutationJournal journal;
+    private readonly WorkflowServerReceipts journal;
 
     internal WorkflowV2Protocol(WorkflowV2Client client)
     {
         this.client = client;
-        journal = new(client);
+        journal = new WorkflowServerReceipts(client);
     }
+
+    internal Task<string?> SavedPromptAsync(string commandId, DesktopPromptStage stage, CancellationToken ct) =>
+        journal.SavedPromptAsync(commandId + ":" + stage, ct);
 
     internal static long Version(JsonElement reply)
     {
@@ -213,6 +217,26 @@ internal sealed class WorkflowV2Protocol
                 expectedVersion = evidence.Version, idempotencyKey = key }, ct);
     }
 
+    internal async Task<string> AuthorizeChatActionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        object observation, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
+        if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
+            throw new IOException("Server workflow version is unavailable for chat action authorization.");
+        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + expectedVersion + ":" +
+            DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(observation));
+        var result = await client.CallAsync("chat_action", new
+        {
+            workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+            ownershipEpoch = owned.OwnershipEpoch, promptId = checkpoint.Command.PromptId, observation,
+            expectedVersion, idempotencyKey = requestKey
+        }, ct);
+        if (WorkflowV2Client.RequiredString(result, "promptFingerprint") != checkpoint.Command.Fingerprint)
+            throw new IOException("Server chat action did not match the exact prompt.");
+        return WorkflowV2Client.RequiredString(result, "nextAction");
+    }
+
     internal async Task<JsonElement> PersistCapturedResponseAsync(DesktopPromptCheckpoint checkpoint,
         OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
     {
@@ -256,7 +280,7 @@ internal sealed class WorkflowV2Protocol
             owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
     }
 
-    internal Task<JsonElement>? SubmitPlanningPacketAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+    internal Task<JsonElement> SubmitPlanningPacketAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
         PlanningInput input, long expectedVersion, CancellationToken ct)
     {
         Match(checkpoint, owned);
@@ -264,9 +288,62 @@ internal sealed class WorkflowV2Protocol
             checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
             input.WorkflowId != owned.WorkflowId || checkpoint.Response is null)
             throw new IOException("Verified captured planning response and durable reference required.");
-        var packet = WorkflowPlanning.Parse(checkpoint.Response, input);
-        return packet is null ? null : MessageAsync(checkpoint.Command.PromptId + ":planning-packet", owned.WorkflowId,
-            packet.Type, packet.Payload, owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-planning-packet", "accept_planning_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
+    internal Task<JsonElement> SubmitA0PlanResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (owned.Slot != "A0" || checkpoint.Command.Stage != DesktopPromptStage.C_WORK ||
+            checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
+            string.IsNullOrWhiteSpace(checkpoint.Command.TaskId))
+            throw new IOException("Verified captured A0 task planning response required.");
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-a0-plan", "accept_desktop_a0_plan_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
+    internal Task<JsonElement> SubmitA0FollowUpResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (owned.Slot != "A0" || checkpoint.Command.Stage != DesktopPromptStage.D_FOLLOW_UP ||
+            checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
+            string.IsNullOrWhiteSpace(checkpoint.Command.TaskId))
+            throw new IOException("Verified captured A0 follow-up response required.");
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-a0-followup", "accept_desktop_a0_followup_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
+    internal Task<JsonElement> SubmitA0ReviewResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (owned.Slot != "A0" || checkpoint.Command.Stage != DesktopPromptStage.E_FINISH ||
+            checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
+            string.IsNullOrWhiteSpace(checkpoint.Command.TaskId))
+            throw new IOException("Verified captured A0 finish review required.");
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-a0-review", "accept_desktop_a0_review_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
+    internal Task<JsonElement> SubmitA0CloseoutResponseAsync(OwnedDesktopConversation owned, string promptId,
+        string responseRef, long expectedVersion, CancellationToken ct)
+    {
+        if (owned.Slot != "A0" || string.IsNullOrWhiteSpace(promptId) || string.IsNullOrWhiteSpace(responseRef))
+            throw new IOException("Captured A0 closeout response required.");
+        return journal.InvokeAsync(promptId + ":server-a0-closeout", "accept_desktop_a0_closeout_response",
+            new { owned.WorkflowId, promptId, responseRef },
+            key => new { workflowId = owned.WorkflowId, promptId, responseRef, expectedVersion, idempotencyKey = key }, ct);
     }
 
     internal Task<JsonElement> AcknowledgeCommandAsync(string commandId, string workflowId, CancellationToken ct)

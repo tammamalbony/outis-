@@ -48,10 +48,9 @@ internal static class Program
         Require(DesktopChatAdapter.NewChatEvidence("New task", true, false, false, true, true) is null,
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
-        CheckA0PlanValidation();
+        CheckCoordinatorJournalRebind();
+        CheckInstructionRecoveryJournal();
         CheckA0ExecutionContinuation();
-        CheckA0RoundReviewPackets();
-        CheckA0RepositoryCloseoutPacket();
         CheckDesktopArchiveGuards();
         var blank = new DesktopChatAdapter.ConversationSnapshot(null, true, null, null, false, "Blank toolbar");
         var detailed = DesktopChatService.CheckBlankComposer(blank, (true, "Empty: no draft text."));
@@ -60,6 +59,45 @@ internal static class Program
         Require(!DesktopChatService.CheckBlankComposer(blank, (false, "Draft text present")).Ready,
             "The shared check must reject a nonempty composer.");
         var hiddenSwitcher = new DesktopChatAdapter.DesktopSignals("Detected", new() { ["Stop"] = "Not detected" }, "Chat", "Unknown", blank);
+        var common = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible", ["Send arrow"] = "Visible", ["Voice"] = "Not detected" } }, (true, "draft"));
+        Require(common.activity == "UNKNOWN" && common.prompt == "READY" && common.composer == "NOT_EMPTY" && common.detectors.stop == true,
+            "Common chat observation must keep generation, prompt, composer and detectors independent.");
+        var unknownCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Window = "Unavailable" }, (false, ""));
+        Require(unknownCommon.activity == "UNKNOWN" && unknownCommon.composer == "UNKNOWN" && unknownCommon.detectors.stop is null,
+            "Unreadable Desktop controls must not be interpreted as idle or empty.");
+        var idleCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" } }, (true, ""));
+        Require(idleCommon.activity == "IDLE", "An empty composer with enabled voice and no stop should be idle.");
+        var generatingCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Visible" } }, (true, ""));
+        Require(generatingCommon.activity == "WORKING", "Stop with an empty composer should be working.");
+        var sentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "sent text" } }, (true, ""), "sent text");
+        Require(sentCommon.prompt == "SUBMITTED", "An empty composer and exact attempted message should be submitted.");
+        var knownExisting = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat", LastMessage = "sent text" } }, (true, ""));
+        var missingTurn = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat" } }, (true, ""));
+        Require(knownExisting.activity == "IDLE" && missingTurn.activity == "UNKNOWN", "A saved idle chat must have its name and a readable last user turn.");
+        var differentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "different" } }, (true, ""), "sent text");
+        Require(differentCommon.prompt == "UNKNOWN", "A different last message must not confirm submission.");
+        using (var stateDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"SUBMITTED\",\"chat\":null,\"leaseExpired\":true}]}"))
+        using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false}]"))
+        {
+            var detail = WorkflowStepDetails.Describe(stateDoc.RootElement, commandsDoc.RootElement, hiddenSwitcher, false);
+            Require(detail.Contains("expired lease", StringComparison.OrdinalIgnoreCase) && detail.Contains("do not resend", StringComparison.OrdinalIgnoreCase) &&
+                detail.Contains("dispatch: Not allowed", StringComparison.Ordinal) && detail.Contains("chat registered: No", StringComparison.Ordinal),
+                "A submitted prompt with expired ownership must be reported as requiring reconciliation, not completion.");
+        }
+        using (var preparedDoc = JsonDocument.Parse("{\"workflowId\":\"w\",\"state\":\"PREPARING_TASK_LIST\",\"agentTracking\":[{\"slot\":\"PLANNING\",\"promptState\":\"PREPARED\",\"chat\":null,\"leaseExpired\":true}]}"))
+        using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false,\"reclaimable\":true}]"))
+        {
+            var detail = WorkflowStepDetails.Describe(preparedDoc.RootElement, commandsDoc.RootElement, hiddenSwitcher, false);
+            Require(detail.Contains("fresh empty Codex chat", StringComparison.Ordinal) && detail.Contains("Run queued action", StringComparison.Ordinal) &&
+                detail.Contains("Do not send the prompt manually", StringComparison.Ordinal),
+                "A prepared coordinator should show safe recovery steps without suggesting a duplicate send.");
+        }
+        Require(DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "Codex" }),
+            "Coordinator creation requires an explicitly detected Codex workspace.");
+        Require(!DesktopChatService.IsCodexWorkspace(hiddenSwitcher) &&
+            !DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "ChatGPT" }) &&
+            !DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Window = "Multiple windows", Workspace = "Codex" }),
+            "Unknown, ChatGPT, and ambiguous windows must not pass the coordinator workspace guard.");
         Require(DesktopChatService.EvaluateNewView(hiddenSwitcher, detailed).Ready,
             "An explicitly selected Chat mode should identify ChatGPT when its workspace switcher is hidden.");
         Require(!DesktopChatService.EvaluateNewView(hiddenSwitcher with { Mode = "Unknown" }, detailed).Ready,
@@ -243,6 +281,71 @@ internal static class Program
         Console.WriteLine("PASS Auto-run: pauses, resumes, retries observations, stops after failures, and preserves evidence on cancel.");
     }
 
+    private static void CheckInstructionRecoveryJournal()
+    {
+        var oldRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
+        try
+        {
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", Path.Combine(Path.GetTempPath(), "agentsync-instruction-" + Guid.NewGuid().ToString("N")));
+            var journal = new DesktopPromptJournal("http://127.0.0.1:8765", "fixture-client");
+            const string text = "fixture instructions";
+            var command = new DesktopPromptCommand("cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
+                1, 1, "prompt", DesktopPromptStage.B_INSTRUCTIONS, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
+                "previous", "previous reply", "ready", null, null, null);
+            var checkpoint = journal.Open(command);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+            using var lease = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"prompt\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
+            using var foreignReceipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"other\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
+            var observed = new ProductionChatObservation(true, true, false, false, true, "", text, "ready");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, foreignReceipt.RootElement, observed, observed),
+                "A receipt for another prompt must not recover this submission.");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,
+                observed with { Generating = true, Idle = false }), "Generating chats must not recover a submission.");
+            RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed,
+                observed with { LastPrompt = "other" }), "A different submitted message must not recover a submission.");
+            var recovered = journal.RecoverInstruction(checkpoint, lease.RootElement, receipt.RootElement, observed, observed);
+            Require(recovered.Phase == DesktopPromptPhase.ResponseCaptured && recovered.Command.OwnershipEpoch == 2 && recovered.Response == "ready",
+                "Recovery must capture the existing response under the fenced epoch without returning to a send phase.");
+            RequireThrows(() => journal.Transition(recovered, DesktopPromptPhase.SendIntended), "A recovered response must never authorize another send.");
+            Console.WriteLine("PASS Uncertain instruction journal recovery requires matching idle turns and server receipts.");
+        }
+        finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", oldRoot); }
+    }
+
+    private static void CheckCoordinatorJournalRebind()
+    {
+        var oldRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
+        try
+        {
+            Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", Path.Combine(Path.GetTempPath(), "agentsync-journal-" + Guid.NewGuid().ToString("N")));
+            var journal = new DesktopPromptJournal("http://127.0.0.1:8765", "fixture-client");
+            const string text = "fixture initialization";
+            var command = new DesktopPromptCommand("cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
+                1, 1, "prompt", DesktopPromptStage.A_INITIALIZE, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
+                null, null, "ack", null, null, null);
+            var checkpoint = journal.Open(command);
+            using var invalid = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            RequireThrows(() => journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement), "An unsent checkpoint must not migrate.");
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
+            using var wrong = JsonDocument.Parse("{\"conversationId\":\"other\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
+            RequireThrows(() => journal.RebindSubmittedInitialization(checkpoint, wrong.RootElement), "An unrelated lease must not migrate the checkpoint.");
+            var migrated = journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement);
+            Require(migrated.Phase == DesktopPromptPhase.Submitted && migrated.Command.OwnershipEpoch == 2,
+                "Recovery must preserve the submitted phase and fence the old epoch.");
+            Require(journal.Open(migrated.Command) == migrated, "The migrated checkpoint must survive reopening.");
+            Require(journal.RebindSubmittedInitialization(checkpoint, invalid.RootElement) == migrated,
+                "Replaying the same lease receipt must recover the committed migration without another transition.");
+            RequireThrows(() => journal.Open(command), "The old ownership epoch must be rejected after migration.");
+            Console.WriteLine("PASS Coordinator journal migration preserves submission and fences the old epoch.");
+        }
+        finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", oldRoot); }
+    }
+
     private static void CheckProductionRunnerDecisions()
     {
         const string prompt = "current prompt";
@@ -254,6 +357,13 @@ internal static class Program
             DesktopPromptJournal.Fingerprint(prompt), previousPrompt, previousResponse, null, null, null, null);
         var checkpoint = new DesktopPromptCheckpoint(command, DesktopPromptPhase.DraftIntended, null, null, null, null);
         var ownedReady = new ProductionChatObservation(true, true, false, false, true, "", previousPrompt, previousResponse);
+        var observedReply = ownedReady with { LastPrompt = prompt, LastResponse = stableResponse };
+        Require(ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply),
+            "Two matching idle observations should confirm the existing turn.");
+        Require(!ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { Generating = true, Idle = false }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { LastPrompt = "other" }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(command, observedReply, observedReply with { LastResponse = "changed" }),
+            "Generating, wrong-prompt and unstable-response samples must not confirm recovery.");
         Require(ProductionConversationRunner.Decide(checkpoint, ownedReady) == ProductionRunnerDecision.PrepareDraft,
             "A verified idle chat with the previous turn should permit preparing a new draft.");
         var ownedDraft = ownedReady with { Draft = prompt };
@@ -279,29 +389,6 @@ internal static class Program
         Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
     }
 
-    private static void CheckA0PlanValidation()
-    {
-        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\"}");
-        var assignments = new object[]
-        {
-            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Do assigned work",
-                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
-            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
-            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
-        };
-        var raw = JsonSerializer.Serialize(new { type = "EXECUTION_PLAN", payload = new
-        { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "One bounded worker", assignments } });
-        Require(A0ExecutionPlan.Parse(raw, taskDocument.RootElement, "main") is not null,
-            "A valid first-round plan should pass local schema and scope validation.");
-        var wrongTask = raw.Replace("task-1", "task-other", StringComparison.Ordinal);
-        RequireThrows(() => A0ExecutionPlan.Parse(wrongTask, taskDocument.RootElement, "main"),
-            "A plan for another task must be rejected before reservation.");
-        var badBranch = raw.Replace("agents/a1", "main", StringComparison.Ordinal);
-        RequireThrows(() => A0ExecutionPlan.Parse(badBranch, taskDocument.RootElement, "main"),
-            "A file-writing worker cannot target the base branch.");
-        Console.WriteLine("PASS A0 plan validation: active task correlation and isolated branch requirement.");
-    }
-
     private static void CheckA0ExecutionContinuation()
     {
         const string command = """
@@ -317,99 +404,18 @@ internal static class Program
             "A dispatchable exact A0 C_WORK decision continuation should be accepted.");
         using var wrongStage = JsonDocument.Parse(command.Replace("C_WORK", "D_FOLLOW_UP", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongStage.RootElement),
-            "Worker-round continuation stages must remain gated.");
+            "Round-review continuations must include a round and execution.");
+        using var roundDecision = JsonDocument.Parse(command.Replace("C_WORK", "D_FOLLOW_UP", StringComparison.Ordinal)
+            .Replace("\"taskId\":\"task-1\"", "\"taskId\":\"task-1\",\"roundId\":\"round-1\",\"executionId\":\"execution-1\"", StringComparison.Ordinal));
+        Require(ProductionConversationRunner.SupportsExecutionContinuation(roundDecision.RootElement),
+            "An authorized A0 round-review decision with exact correlation must be accepted.");
         using var wrongOption = JsonDocument.Parse(command.Replace("\"selectedOptionId\":\"option-a\"", "\"selectedOptionId\":\"not-listed\"", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongOption.RootElement),
             "A decision option absent from the exact blocker must be rejected.");
         using var noDispatch = JsonDocument.Parse(command.Replace("\"dispatchAllowed\":true", "\"dispatchAllowed\":false", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(noDispatch.RootElement),
             "A server command without dispatch authorization must be rejected.");
-        Console.WriteLine("PASS A0 continuation: exact blocker option, live dispatch, task correlation, and C_WORK-only gate.");
-    }
-
-    private static void CheckA0RoundReviewPackets()
-    {
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", "finish-1", true), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.E_FINISH,
-            "A fully finished worker set should select the A0 E_FINISH path.");
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("BLOCKED", null, false), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.D_FOLLOW_UP,
-            "An incomplete worker outcome should select bounded D_FOLLOW_UP.");
-        RequireThrows(() => ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", null, false)]), "A successful worker without its finish ID must stop review.");
-        Require(!ProductionConversationRunner.HasExactTaskFinishSet(1, false) &&
-            !ProductionConversationRunner.HasExactTaskFinishSet(2, false) &&
-            ProductionConversationRunner.HasExactTaskFinishSet(1, true) &&
-            ProductionConversationRunner.HasExactTaskFinishSet(2, true),
-            "Task completion in every round requires an exact task-wide latest-worker finish summary.");
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", "finish-round-1", true), ("WORK_COMPLETE", "finish-round-2", true)]) == DesktopPromptStage.E_FINISH,
-            "Workers completed across different rounds should permit E_FINISH when the task-wide summary supplies their latest finishes.");
-
-        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\",\"acceptanceCriteria\":[\"Build passes\"]}");
-        var assignment = new object[]
-        {
-            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Continue assigned work",
-                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1-next", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
-            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
-            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
-        };
-        var followUp = JsonSerializer.Serialize(new { type = "FOLLOW_UP_PLAN", payload = new
-        { taskId = "task-1", previousRoundId = "round-1", nextRoundId = "SERVER_ALLOCATED_ROUND_ID",
-            plan = new { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "Bounded follow-up", assignments = assignment } } });
-        Require(A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-1", "main") is not null,
-            "A valid follow-up plan should preserve current task and prior round identity.");
-        RequireThrows(() => A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-other", "main"),
-            "A follow-up plan for another prior round must be rejected.");
-
-        var completion = JsonSerializer.Serialize(new { type = "A0_TASK_REVIEW", payload = new
-        {
-            taskId = "task-1",
-            finishAck = new { scopeComplete = true, completed = new[] { "Build passes" }, remaining = Array.Empty<string>(),
-                limitations = Array.Empty<string>(), blockers = Array.Empty<string>(),
-                checks = new[] { new { name = "Build evidence", result = "PASS", evidenceRef = "evidence-1" } } },
-            acceptanceResults = new[] { new { criterion = "Build passes", passed = true, evidenceRef = "evidence-1" } },
-            evidenceRefs = new[] { "evidence-1" }
-        } });
-        var parsed = A0TaskCompletionPacket.Parse(completion, taskDocument.RootElement,
-            new HashSet<string>(["evidence-1"], StringComparer.Ordinal));
-        Require(parsed.AcceptanceResults.GetArrayLength() == 1, "Valid A0 task acceptance should parse.");
-        RequireThrows(() => A0TaskCompletionPacket.Parse(completion.Replace("evidence-1", "unknown", StringComparison.Ordinal),
-            taskDocument.RootElement, new HashSet<string>(["evidence-1"], StringComparer.Ordinal)),
-            "A0 must not cite evidence references absent from the durable worker evidence.");
-        var failure = """
-            {"type":"TASK_FAILED","payload":{"taskId":"task-1","reason":"Required check failed","remaining":["Build"],"blockers":[],"evidenceRefs":["evidence-1"]}}
-            """;
-        var knownEvidence = new HashSet<string>(["evidence-1"], StringComparer.Ordinal);
-        Require(A0TaskFailurePacket.Parse(failure, "task-1", knownEvidence) is not null,
-            "A correlated A0 failure packet with known evidence should parse.");
-        Require(A0TaskFailurePacket.Parse(followUp, "task-1", knownEvidence) is null,
-            "A follow-up plan should continue through its own handler.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-2", knownEvidence),
-            "A failure for a different task must be rejected.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-1", new HashSet<string>()),
-            "A failure cannot reference evidence outside the round review.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure.Replace("Required check failed", "", StringComparison.Ordinal),
-            "task-1", knownEvidence), "A failure must include a reason.");
-        Console.WriteLine("PASS A0 round review: follow-up, completion, and task failure packet gates.");
-    }
-
-    private static void CheckA0RepositoryCloseoutPacket()
-    {
-        var raw = """
-            {"type":"REPOSITORY_CLOSEOUT","payload":{"repository":"owner/repo","baseBranch":"main","headBranch":"integration","headCommit":"0123456789012345678901234567890123456789","pullRequest":null,"merge":"NOT_AUTHORIZED","checks":[{"name":"Build","result":"PASS","observation":"Build command exited zero."}],"blockers":[]}}
-            """;
-        Require(A0RepositoryCloseoutPacket.Parse(raw, "owner/repo", "main").GetProperty("checks").GetArrayLength() == 1,
-            "A passing, scoped closeout report should parse.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw, "owner/other", "main"),
-            "Reject a closeout report for another repository.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("\"PASS\"", "\"NOT_RUN\"", StringComparison.Ordinal), "owner/repo", "main"),
-            "A check without passing observations cannot enter the gate.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("NOT_AUTHORIZED", "MERGED", StringComparison.Ordinal), "owner/repo", "main"),
-            "Reject a claimed merge.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("0123456789012345678901234567890123456789", "abc", StringComparison.Ordinal), "owner/repo", "main"),
-            "Closeout requires a full commit ID.");
-        Console.WriteLine("PASS A0 repository closeout: scoped report, observed checks, commit ID, and merge gate.");
+        Console.WriteLine("PASS A0 continuation: initial and round-review decisions require exact correlation and authorization.");
     }
 
     private static void CheckDesktopArchiveGuards()
@@ -455,7 +461,7 @@ internal static class Program
         var draft = new TextBox { Text = FixturePlaceholder, AcceptsReturn = true };
         var send = new Button { Content = "Send", Visibility = Visibility.Collapsed };
         // Keep Voice visible after typing to verify that the coexisting Send wins.
-        var voice = new Button { Content = "Start voice mode" };
+        var voice = new Button { Content = "Start voice chat" };
         draft.TextChanged += (_, _) => send.Visibility =
             draft.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         send.Click += (_, _) =>

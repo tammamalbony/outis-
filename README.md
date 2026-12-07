@@ -1,18 +1,20 @@
-# AgentSync 0.2.0 — Phase 1 starter
+# AgentSync 2
 
-Local WXT / React / TypeScript Manifest V3 side-panel extension. No OpenAI API or remote backend. Prompt handoffs are manual by default; an explicit opt-in A0 bridge can read only registered ChatGPT chats and submit validated continuations within that feature team.
+AgentSync 2 coordinates TODO workflows across a paired Chrome profile, the Windows Desktop app and a local Python server. Chrome submits a TODO, Desktop handles coordinator planning, and the paired profile runs the task chats. The extension also has a separate Workspace for local batches. AgentSyncTest is the integration-test repository.
 
-## Install on Windows (CMD)
+Follow [START-HERE.md](START-HERE.md) for current build and launch paths. Checked-in `releases` folders are historical snapshots. In Chrome, use **Reload** on the existing unpacked extension after rebuilding; for a first install, load `.output/chrome-mv3`. See the [Windows guide](desktop/README.md) and [recorded checks and pending live tests](docs/PENDING-TESTS.md).
 
-Install Node.js 22.13+ and pnpm. Clone the repository and use its `main` branch, then:
+## Build the extension on Windows (CMD)
+
+Install Node.js 22.13+ and pnpm. From the existing checkout, run the following commands.
 
 ```cmd
 npm install -g pnpm@10
-pnpm install
+pnpm install --frozen-lockfile
 pnpm verify
 ```
 
-Open chrome://extensions, enable Developer mode, choose **Load unpacked**, and select .output/chrome-mv3. Click the extension toolbar icon to open the side panel. Use pnpm dev for development. Commit the generated pnpm lockfile after installation.
+Open chrome://extensions, enable Developer mode, choose **Load unpacked**, and select .output/chrome-mv3. Click the extension toolbar icon to open the side panel. Use pnpm dev for development.
 
 For a ready-to-load build, select [`releases/AgentSync-v2-Chrome-Extension`](releases/AgentSync-v2-Chrome-Extension) in Chrome's **Load unpacked** dialog. This build is generated from the AgentSync source in this repository.
 
@@ -39,7 +41,7 @@ The standalone local MCP package is in [`local-mcp-test-plugin/`](local-mcp-test
 
 ## Known limitations
 
-- Latest locally run checks: 83 standalone tests, 11 IndexedDB integration tests, full TypeScript check and WXT production build passed. This does not verify live ChatGPT page selectors or runtime handoffs.
+- The November 29 extension record at `4fcd1e2` lists 84 standalone tests, 6 parser tests, 11 database integration tests, typecheck and a production build as passing. This does not verify live ChatGPT page selectors or runtime handoffs.
 - Existing GitHub resources can be verified and bound, or provisioned with explicit write authorization. Comment synchronization is manually triggered.
 - Importing a task file automatically creates/registers A0 planning chats and sends each task, within the batch concurrency limit. A user discusses blockers in A0's chat, then selects **Continue from A0 plan** after a clear plan. Every submitted order carries a cycle number. AgentSync waits for all assigned worker chats in that cycle to become idle, saves their complete final replies, and sends one combined handoff to A0. A0 blocker or malformed replies pause automation until the user discusses them and selects Continue. The bridge observes rendered page state and assistant text only in registered chats; ChatGPT DOM changes can break it. It does not set reasoning effort or detect usage limits.
 - Per-batch concurrency is reserved by pending orders and working agents. This is a local queue guard, not control of external ChatGPT tabs. Plan acceptance is explicit through the user action; afterward, exact report IDs, approved prerequisites, and same-team targets are checked before local acceptance or prompt delivery. An unclear send remains uncertain and is never retried automatically. A registered conversation can be replaced only after its work is stopped and pending prompts are resolved; the old link remains in history. Cancel only unsent orders.

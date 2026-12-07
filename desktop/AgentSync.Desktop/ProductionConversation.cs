@@ -25,16 +25,19 @@ internal static class ProductionConversation
             DesktopChatAdapter.CanArchiveObservedChat(active.Conversation!, requireKnownWorkspace) ? active.Conversation : null;
     }
 
-    internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command)
+    internal static ProductionChatObservation ObserveVerified(DesktopPromptCommand command, bool reopen = true)
     {
         // Navigating away from a draft could lose it. Require a readable, empty composer
         // before automatic search; any existing draft needs deliberate operator reconciliation.
         var initialComposer = DesktopChatAdapter.ReadCurrentComposer();
         if (!initialComposer.Supported || initialComposer.Detail != "")
             return new(false, false, false, false, false, null, null, null);
-        var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
-        if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
-            return new(false, false, false, false, false, null, null, null);
+        if (reopen)
+        {
+            var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
+            if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+                return new(false, false, false, false, false, null, null, null);
+        }
         var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
@@ -42,9 +45,9 @@ internal static class ProductionConversation
         if (chat != recheck || !DesktopChatService.IsUsableWindow(snapshot, command.Role != "PLANNING") || chat is null ||
             chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
-        var stop = snapshot.Controls.GetValueOrDefault("Stop");
-        var idle = stop == "Not detected";
-        var generating = stop == "Visible";
+        var common = DesktopChatObservation.FromSignals(snapshot, composer, command.Body);
+        var idle = common.activity == "IDLE";
+        var generating = common.activity == "WORKING";
         // The title is necessary, but we also correlate with either the previous accepted turn
         // or the exact current prompt. Ambiguous readback is not interpreted as absence.
         var verified = DesktopPromptRecovery.Same(chat.LastMessage, command.Body) ||
@@ -59,7 +62,7 @@ internal static class ProductionConversation
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
         var newView = DesktopChatService.IsUsableWindow(snapshot, requireKnownWorkspace) && DesktopChatService.IsFreshConversation(chat);
-        var idle = snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
+        var idle = DesktopChatObservation.FromSignals(snapshot, composer).activity == "IDLE";
         return new(newView && composer.Supported, false, newView, false, idle, composer.Supported ? composer.Detail : null,
                    chat?.LastMessage, chat?.LastResponse);
     }

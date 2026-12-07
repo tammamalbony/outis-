@@ -27,6 +27,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const id=(e:HTMLElement|undefined)=>e?.getAttribute('data-message-id')||e?.getAttribute('data-dil-message-id')||'';
   const text=(e:HTMLElement|undefined)=>e?.innerText??'';
   const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
+  const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send (?:prompt|message)$/i.test(b.getAttribute('aria-label')||''));
   const stop=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
   const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||''));
   const blocked=()=>Array.from(document.querySelectorAll<HTMLElement>('[role="alert"],[data-testid*="error" i],[data-testid*="toast" i]')).filter(visible)
@@ -39,7 +40,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     const reply=nodes.at(-1)?.dataset.messageAuthorRole==='assistant'?nodes.at(-1):undefined;
     const draft=!!value(composer()).trim();
     const state=blocked()?'BLOCKED':stop()?'GENERATING':
-      document.readyState==='complete'&&visible(composer())&&!draft&&voice()?
+      document.readyState==='complete'&&visible(composer())&&(voice()||sendReady())?
       (url==='https://chatgpt.com/'&&!nodes.length?'NEW':/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+$/.test(url)?'IDLE':'UNKNOWN'):'UNKNOWN';
     // Do not truncate. If too large, capture is blocked instead of persisting a partial reply.
     const latestUser=text(user),body=text(reply);
@@ -51,25 +52,30 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   };
   if(prompt===null)return snapshot();
   const before=snapshot();
+  const currentDraft=()=>value(composer()).replace(/\r\n/g,'\n');
   if(canonical()!==expected||!(Date.parse(expiresAt)>Date.now())||
-    before.state!==(expected==='https://chatgpt.com/'?'NEW':'IDLE')||before.draft||blocked())
+    before.state!==(expected==='https://chatgpt.com/'?'NEW':'IDLE')||blocked()||
+    before.draft&&currentDraft()!==prompt)
     throw new Error('Conversation is not eligible for submission.');
   const input=composer();
-  if(!input||!visible(input)||value(input).trim()||input.getAttribute('aria-disabled')==='true')
+  if(!input||!visible(input)||input.getAttribute('aria-disabled')==='true'||(before.draft&&currentDraft()!==prompt)||(!before.draft&&value(input).trim()))
     throw new Error('Composer unavailable or has an existing draft.');
-  input.focus();
-  if(input instanceof HTMLTextAreaElement||input instanceof HTMLInputElement){
-    const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto,'value')?.set?.call(input,prompt);
-    input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:prompt}));
-    input.dispatchEvent(new Event('change',{bubbles:true}));
-  }else if(input.isContentEditable){
-    if(!document.execCommand('insertText',false,prompt))throw new Error('Could not insert prompt safely.');
-  }else throw new Error('Unsupported composer.');
+  if(!before.draft){
+    input.focus();
+    if(input instanceof HTMLTextAreaElement||input instanceof HTMLInputElement){
+      const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto,'value')?.set?.call(input,prompt);
+      input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:prompt}));
+      input.dispatchEvent(new Event('change',{bubbles:true}));
+    }else if(input.isContentEditable){
+      if(!document.execCommand('insertText',false,prompt))throw new Error('Could not insert prompt safely.');
+    }else throw new Error('Unsupported composer.');
+  }
   if(draftOnly){
-    if(canonical()!==expected||value(composer()).replace(/\r\n/g,'\n')!==prompt.replace(/\r\n/g,'\n'))
+    if(canonical()!==expected||currentDraft()!==prompt.replace(/\r\n/g,'\n'))
       throw new Error('Could not verify the recovery draft.');
-    return snapshot();
+    const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(currentDraft()))),v=>v.toString(16).padStart(2,'0')).join('');
+    return {...snapshot(),draftFingerprint:hash};
   }
   const deadline=Math.min(Date.now()+4000,Date.parse(expiresAt));
   while(Date.now()<deadline){
@@ -85,8 +91,8 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   }
   throw new Error('Send button was not verified; draft preserved.');
 }
-async function inspect(tabId:number,expected:string,prompt:string|null,expiresAt:string):Promise<WorkerPage>{
-  const result=await browser.scripting.executeScript({target:{tabId},func:pageOperation,args:[expected,prompt,expiresAt]});
+async function inspect(tabId:number,expected:string,prompt:string|null,expiresAt:string,draftOnly=false):Promise<WorkerPage>{
+  const result=await browser.scripting.executeScript({target:{tabId},func:pageOperation,args:[expected,prompt,expiresAt,draftOnly]});
   const page=result[0]?.result as PageEvidence|undefined;
   if(!page)throw new Error('No page evidence returned.');
   return {...page,tabId};
@@ -261,6 +267,12 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
       if(saved[sessionKey(command.promptId)]!==tabId)throw new Error('Provisional tab identity lost.');
     }else await checkLegacy(exactConversation(expectedUrl));
     await inspect(tabId,expectedUrl,command.prompt,command.leaseExpiresAt);
+  },
+  async prepareDraft(command,tabId,expectedUrl){
+    await requireAccess();
+    const tab=await browser.tabs.get(tabId);
+    if(tab.incognito||tab.pendingUrl||tab.url!==expectedUrl)throw new Error('Draft tab changed.');
+    return inspect(tabId,expectedUrl,command.prompt,command.leaseExpiresAt,true);
   },
   async observe(command,tabId,verifiedUrl){
     await requireAccess();

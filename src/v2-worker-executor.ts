@@ -2,7 +2,7 @@ import type {ClientIdentity, PromptCommand, WorkerServerPort, RawCapture, Respon
 export type WorkerPage = {
   tabId: number; url: string; state: 'NEW'|'IDLE'|'GENERATING'|'UNKNOWN'|'BLOCKED';
   draft: boolean; latestUser: string; latestUserId: string;
-  reply: string; replyId: string; replyAfterUser: boolean; complete: boolean;
+  draftFingerprint?: string; reply: string; replyId: string; replyAfterUser: boolean; complete: boolean;
   observedAt: string;
 };
 export interface WorkerBrowserPort {
@@ -10,6 +10,7 @@ export interface WorkerBrowserPort {
   prepare(command: PromptCommand): Promise<{tabId: number; url: string}>;
   // Exactly one attempt; no automatic retry, navigation, reload or draft overwrite.
   submit(command: PromptCommand, tabId: number, expectedUrl: string): Promise<void>;
+  prepareDraft(command: PromptCommand, tabId: number, expectedUrl: string): Promise<WorkerPage>;
   // Reopen only a verified saved URL. A missing provisional tab is never replaced.
   observe(command: PromptCommand, tabId: number, verifiedUrl?: string): Promise<WorkerPage>;
 }
@@ -70,7 +71,8 @@ const sameText = (a:string,b:string)=>a.replace(/\r\n/g,'\n')===b.replace(/\r\n/
 /**
  * One bounded pass per command. The caller owns a single background runner.
  * Server controls dispatch, dependency success and cursor advancement.
- * A persisted ATTEMPTED phase is irreversible: only observation follows it.
+ * The server persists a one-use CREATE_CHAT/SUBMIT_PROMPT decision before the
+ * external action. The in-memory worker journal is only a runtime cache.
  */
 export class WorkerExecutor {
   private busy = new Set<string>();
@@ -90,11 +92,11 @@ export class WorkerExecutor {
       if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
       // A following server command proves that the prior structured transition
       // committed, even if the browser journal was interrupted before its ACK write.
-      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||(c.agentSlot==='A0'&&c.stage==='C_WORK')){
+      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||c.stage==='C_WORK'||c.stage==='D_FOLLOW_UP'){
         for(const prior of await this.journal.list()){
           const followsInit=prior.command.conversationId===c.conversationId&&
             (c.stage==='B_INSTRUCTIONS'&&prior.command.stage==='A_INITIALIZE'||
-             c.agentSlot==='A0'&&c.stage==='C_WORK'&&prior.command.stage==='B_INSTRUCTIONS');
+             (c.stage==='C_WORK'||c.stage==='D_FOLLOW_UP')&&prior.command.stage==='B_INSTRUCTIONS'&&prior.command.commandId===c.commandId);
           const followsWork=c.stage==='E_FINISH'&&prior.command.conversationId===c.conversationId&&prior.command.executionId===c.executionId&&
             (prior.command.stage==='C_WORK'||prior.command.stage==='D_FOLLOW_UP');
           if(!followsInit&&!followsWork||prior.phase==='ACKED')continue;
@@ -119,9 +121,11 @@ export class WorkerExecutor {
       };
       if(j.phase==='PREPARED'){
         await authorize('submit');
-        // Persist the server intent before opening a tab or touching the composer.
+        const action=await this.server.chatAction(client,c,{chatPresent:c.stage!=='A_INITIALIZE'},c.promptId+':chat-open');
+        if(action!==(c.stage==='A_INITIALIZE'?'CREATE_CHAT':'FIND_CHAT'))
+          throw new Error('Server did not authorize the expected chat acquisition action.');
+        // Persist local opening intent before creating or reopening the tab.
         if(!j.intendedAt){j.intendedAt=new Date().toISOString();await save();}
-        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt},c.promptId+':intent');
         j.phase='OPENING';await save();
         const target=await this.browser.prepare(c);
         j.tabId=target.tabId;j.url=target.url;
@@ -139,24 +143,55 @@ export class WorkerExecutor {
           await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
         }
         if(sameText(page.latestUser,c.prompt)) {await report('Prompt is already present without recorded attempt; manual reconciliation required.');return;}
+        const next=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,
+          composerEmpty:!page.draft,...(page.draftFingerprint?{draftFingerprint:page.draftFingerprint}:{})},c.promptId+':draft-decision');
+        if(next==='PREPARE_DRAFT'){
+          const draft=await this.browser.prepareDraft(c,j.tabId!,j.url!);
+          if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
+        }else if(next!=='SUBMIT_PROMPT'){
+          if(next==='RECONCILE_SUBMISSION') {await report('Server requested submission reconciliation; no send was attempted.');return;}
+          throw new Error('Server did not authorize prompt preparation.');
+        }
+        const draft=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
+        if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
+        const send=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send-decision');
+        if(send!=='SUBMIT_PROMPT')throw new Error('Server did not authorize prompt submission.');
+        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt??new Date().toISOString()},c.promptId+':intent');
         j.baselineUserId=page.latestUserId;
-        // Save before any click; after a crash we never automatically resend.
+        // The server's INTENDED submission state is committed before any click;
+        // a restart cannot obtain another SUBMIT_PROMPT authorization.
         j.phase='ATTEMPTED';await save();
         const grant=await authorize('submit');
         try {await this.browser.submit({...c,leaseExpiresAt:grant.leaseExpiresAt},j.tabId!,j.url!);}
-        catch {await report('External submission result is uncertain; inspect exact last user message.');}
+        catch { /* The server barrier permits reconciliation only; never resend here. */ }
         return;
       }
       if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){
         await authorize('observe');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         j.tabId=page.tabId;await save();
+        const identityMatched=j.url===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(j.url);
+        if(!identityMatched){await report('Observed chat identity changed while waiting for the response.');return;}
+        const next=await this.server.chatAction(client,c,{identityMatched,
+          ...(sameText(page.latestUser,c.prompt)?{lastPromptFingerprint:c.promptFingerprint}:{}),
+          responseStable:page.complete&&page.state==='IDLE'},c.promptId+':wait-decision');
+        if(next==='RECONCILE_SUBMISSION'){await report('Server requested submission reconciliation; no prompt was resent.');return;}
+        if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response monitoring.');
+        if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
+        if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
+          if(j.candidate){delete j.candidate;await save();}
+          return;
+        }
         if(!sameText(page.latestUser,c.prompt)||!page.latestUserId||page.latestUserId===j.baselineUserId){
-          if(page.state==='GENERATING') return; // provisional stop-control evidence, not a confirmed send
           await report('Latest user message does not prove the recorded prompt was submitted.');return;
         }
         const url=exactConversation(page.url);
         if(j.url!==home&&j.url!==url) throw new Error('Unexpected conversation navigation.');
+        const hash=await fingerprint(page.reply);
+        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
+          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
+        }
+        if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
         if(j.phase==='ATTEMPTED'){
           if(c.stage==='A_INITIALIZE') await this.server.bindConversation(client,c,url,c.promptId+':bind');
           j.url=url;
@@ -164,17 +199,10 @@ export class WorkerExecutor {
           await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
           j.phase='CONFIRMED';await save();
         }
-        if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
-        if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
-          if(j.candidate){delete j.candidate;await save();}
-          return;
-        }
-        const hash=await fingerprint(page.reply);
-        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
-          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
-        }
-        if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
+        const captureAction=await this.server.chatAction(client,c,{identityMatched,idle:true,responseStable:true,
+          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture-decision');
+        if(captureAction!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response capture.');
         j.phase='CAPTURED';await save();
       }
       if(j.phase==='CAPTURED'){
@@ -186,9 +214,9 @@ export class WorkerExecutor {
         j.phase='ACCEPTED';await save();
       }
       if(j.phase==='ACCEPTED'){
-        // A/B share one server delivery command. Keep it outstanding after A so
-        // the server-authorized B_INSTRUCTIONS stage can be delivered next.
-        if(c.stage!=='A_INITIALIZE'&&!(c.agentSlot==='A0'&&c.stage==='B_INSTRUCTIONS')){
+        // Initialization, instructions, and work share the delivery command.
+        // Acknowledge it only after the work response has been accepted.
+        if(c.stage!=='A_INITIALIZE'&&c.stage!=='B_INSTRUCTIONS'){
           await this.server.ackCommand(client,c,c.commandId+':ack');
           j.phase='ACKED';await save();
         }

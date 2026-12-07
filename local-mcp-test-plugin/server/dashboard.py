@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -168,6 +169,39 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
+    def detector_snapshot(self) -> list[dict[str, object]]:
+        with orchestrator.transaction(DB) as db:
+            rows = db.execute("""SELECT c.id,c.kind,d.observed,d.body FROM v2_clients c
+                JOIN v2_detector_status d ON d.client_id=c.id WHERE c.revoked=0 ORDER BY c.kind,c.id""").fetchall()
+            return [{"clientId": row["id"], "kind": row["kind"], "observedAt": row["observed"],
+                     "state": json.loads(row["body"])} for row in rows]
+
+    def stream_detectors(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        previous: str | None = None
+        last_keepalive = time.monotonic()
+        try:
+            self.wfile.write(b"retry: 1000\n\n")
+            self.wfile.flush()
+            while True:
+                payload = json.dumps({"detectors": self.detector_snapshot()}, ensure_ascii=False, separators=(",", ":"))
+                if payload != previous:
+                    self.wfile.write(("event: detectors\ndata: " + payload + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                    previous = payload
+                    last_keepalive = time.monotonic()
+                elif time.monotonic() - last_keepalive >= 10:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                threading.Event().wait(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def send_json(self, code: int, data: dict, download_filename: str | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
@@ -231,6 +265,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.local_host():
             self.send_json(403, {"error": "local requests only"})
+            return
+        if path == "/api/workflow-test/detectors":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "local dashboard only"})
+                return
+            self.send_json(200, {"detectors": self.detector_snapshot()})
+            return
+        if path == "/api/workflow-test/detectors/events":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "local dashboard only"})
+                return
+            self.stream_detectors()
             return
         if path == "/agentsync-logo.png":
             body = Path(__file__).with_name("agentsync-logo.png").read_bytes()
@@ -306,6 +354,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"workflows": orchestrator.dashboard_workflows(DB)})
             except sqlite3.Error:
                 self.send_json(503, {"error": "Workflow state unavailable"})
+            return
+        if path == "/api/workflow-test/options":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "Local dashboard only"})
+                return
+            try:
+                self.send_json(200, orchestrator.dashboard_test_options(DB))
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Test options unavailable"})
             return
         if path == "/api/extension-registrations":
             origin = self.headers.get("Origin", "")
@@ -434,6 +492,31 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
+            if path in ("/api/workflows/blocker-decision", "/api/workflows/control", "/api/workflows/a0-plan", "/api/workflows/a0-review", "/api/workflows/a0-closeout"):
+                origin = self.headers.get("Origin", "")
+                if origin != f"http://{self.headers.get('Host')}" or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin" or self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                    self.send_json(403, {"error": "Decide from this local dashboard"})
+                    return
+                try:
+                    result = (orchestrator.dashboard_blocker_decision(DB, payload) if path.endswith("blocker-decision") else
+                              orchestrator.dashboard_queue_a0_plan(DB, payload) if path.endswith("a0-plan") else
+                              orchestrator.dashboard_queue_a0_review(DB, payload) if path.endswith("a0-review") else
+                              orchestrator.dashboard_queue_a0_closeout(DB, payload) if path.endswith("a0-closeout") else
+                              orchestrator.dashboard_workflow_control(DB, payload))
+                    self.send_json(200, result)
+                except orchestrator.Rejected as error:
+                    self.send_json(error.status, {"error": error.error.get("message", "Decision rejected")})
+                return
+            if path == "/api/workflow-test/start":
+                origin = self.headers.get("Origin", "")
+                if origin != f"http://{self.headers.get('Host')}" or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin" or self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                    self.send_json(403, {"error": "Start tests from this local dashboard"})
+                    return
+                try:
+                    self.send_json(200, orchestrator.start_dashboard_test(DB, payload))
+                except orchestrator.Rejected as error:
+                    self.send_json(error.status, {"error": error.error.get("message", "Test start rejected")})
+                return
             if path == "/api/extension-registrations/remove":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                     self.send_json(403, {"error": "pairing removal requires a local application"})

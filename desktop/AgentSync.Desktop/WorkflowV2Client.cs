@@ -21,10 +21,8 @@ internal sealed class WorkflowV2Client : IDisposable
         Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024
     };
     private sealed record Identity(string InstallationId, string? ClientId, string? Token);
-    internal sealed record PendingControl(string WorkflowId, string Action, long ExpectedVersion, string IdempotencyKey);
     private Identity identity;
     internal string? ClientId => identity.ClientId;
-    internal string JournalDirectory => Path.GetDirectoryName(identityPath)!;
     internal string ServerOrigin => endpoint.GetLeftPart(UriPartial.Authority);
     internal bool Registered => !string.IsNullOrEmpty(identity.ClientId) && !string.IsNullOrEmpty(identity.Token);
 
@@ -95,9 +93,13 @@ internal sealed class WorkflowV2Client : IDisposable
     }
 
     internal Task<JsonElement> HeartbeatAsync(CancellationToken ct) => CallAsync("heartbeat", new { }, ct);
+    internal Task<JsonElement> ReportDetectorsAsync(CommonChatObservation observation, CancellationToken ct) =>
+        CallAsync("detector_status", observation, ct);
     internal Task<JsonElement> WorkflowsAsync(CancellationToken ct) => CallAsync("workflows", new { }, ct);
     internal Task<JsonElement> StatusAsync(string workflowId, CancellationToken ct) =>
         CallAsync("status", new { workflowId }, ct);
+    internal Task<JsonElement> ChatStateAsync(string workflowId, string conversationId, CancellationToken ct) =>
+        CallAsync("chat_state", new { workflowId, conversationId }, ct);
     internal Task<JsonElement> CommandsAsync(CancellationToken ct, bool includeAcknowledged = false) =>
         CallAsync("commands", new { limit = 10, includeAcknowledged }, ct);
     internal Task<JsonElement> ActiveTaskAsync(string workflowId, CancellationToken ct) =>
@@ -106,41 +108,6 @@ internal sealed class WorkflowV2Client : IDisposable
         CallAsync("summary", new { workflowId }, ct);
     internal Task<JsonElement> ReadRecordAsync(string workflowId, string kind, string reference, int offset, CancellationToken ct) =>
         CallAsync("read_record", new { workflowId, kind, @ref = reference, offset, limit = 4096 }, ct);
-
-    private string ControlPath(string workflowId) => Path.Combine(Path.GetDirectoryName(identityPath)!,
-        "control-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(workflowId))) + ".dpapi");
-
-    internal PendingControl? ReadPendingControl(string workflowId)
-    {
-        var path = ControlPath(workflowId);
-        if (!File.Exists(path)) return null;
-        var pending = JsonSerializer.Deserialize<PendingControl>(DesktopSecretFile.Read(path))
-            ?? throw new IOException("Invalid pending control journal.");
-        if (pending.WorkflowId != workflowId) throw new IOException("Pending control correlation mismatch.");
-        return pending;
-    }
-
-    // Save the immutable request before network I/O. Only explicit reconciliation retries it,
-    // using the original key and version, even after a process restart.
-    internal async Task<JsonElement> ControlAsync(string workflowId, string action, long expectedVersion, CancellationToken ct)
-    {
-        if (action is not ("PAUSE" or "RESUME" or "STOP" or "RECOVER") || expectedVersion < 0)
-            throw new ArgumentException("Invalid v2 control.");
-        if (ReadPendingControl(workflowId) is not null)
-            throw new InvalidOperationException("Reconcile the prior control before issuing another.");
-        var pending = new PendingControl(workflowId, action, expectedVersion, Guid.NewGuid().ToString("N"));
-        DesktopSecretFile.Write(ControlPath(workflowId), JsonSerializer.SerializeToUtf8Bytes(pending), replace: false);
-        return await RetryControlAsync(workflowId, ct);
-    }
-
-    internal async Task<JsonElement> RetryControlAsync(string workflowId, CancellationToken ct)
-    {
-        var pending = ReadPendingControl(workflowId) ?? throw new InvalidOperationException("No pending control.");
-        var result = await CallAsync("control", new { workflowId = pending.WorkflowId, action = pending.Action,
-            expectedVersion = pending.ExpectedVersion, idempotencyKey = pending.IdempotencyKey }, ct);
-        File.Delete(ControlPath(workflowId));
-        return result;
-    }
 
     internal async Task<JsonElement> CallAsync(string operation, object arguments, CancellationToken ct, bool authenticated = true)
     {

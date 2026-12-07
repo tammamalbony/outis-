@@ -12,34 +12,6 @@ export interface ClientIdentity {
   clientId: string;
   installationId: string;
 }
-export interface TodoInput {
-  requestId: string;
-  name: string;
-  content: string;
-  repository: string;
-  chromeProfile?: string;
-  baseBranch: string;
-  instructions: string;
-  requirements: string[];
-  preferences: string[];
-  permissions: string[];
-  mergePolicy: 'EXPLICIT_APPROVAL'|'NEVER';
-  cleanupPolicy: 'RETAIN'|'ARCHIVE_AFTER_CLOSEOUT'|'DELETE_AFTER_CLOSEOUT';
-}
-export interface WorkflowView {
-  workflowId: string;
-  name: string;
-  state: string;
-  stateVersion: number;
-  activeTaskId?: string;
-  taskCount?: number;
-  completedTaskCount?: number;
-  progressPercent?: number;
-  coordinatorReplies?: {reportId:string;summary:string}[];
-  a0Handoff?: Record<string, unknown>;
-  chats?: {conversationId:string;slot:string;url:string}[];
-  blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];
-}
 export interface Correlation {
   workflowId: string;
   taskId: string;
@@ -104,6 +76,7 @@ export interface RecoveryObservation {
   retryAllowed: false;
 }
 export type CleanupOutcome='DELETED'|'ARCHIVED'|'PRESENT'|'FAILED'|'UNCERTAIN';
+export type ChatAction='CREATE_CHAT'|'FIND_CHAT'|'PREPARE_DRAFT'|'SUBMIT_PROMPT'|'RECONCILE_SUBMISSION'|'WAIT_RESPONSE'|'CAPTURE_RESPONSE'|'READ_LAST_MESSAGE';
 export interface CleanupCommand {
   commandId:string;workflowId:string;cleanupOperationId:string;ownerClientId:string;
   agentId:string;conversationId:string;ownershipEpoch:number;conversationUrl:string;operation:'ARCHIVE'|'DELETE';
@@ -144,10 +117,10 @@ export interface CleanupJournalPort {
 export interface WorkerServerPort {
   register(installationId: string): Promise<ClientIdentity>;
   heartbeat(client: ClientIdentity): Promise<void>;
-  uploadTodo(client: ClientIdentity, input: TodoInput): Promise<{workflowId: string; duplicate: boolean}>;
-  listWorkflows(client: ClientIdentity): Promise<WorkflowView[]>;
-  poll(client: ClientIdentity): Promise<PromptCommand[]>;
+  poll(client: ClientIdentity, activeConversationIds: readonly string[]): Promise<PromptCommand[]>;
+  chatState(client:ClientIdentity,workflowId:string,conversationId:string):Promise<Record<string,unknown>>;
   authorize(client: ClientIdentity, command: PromptCommand, action: 'submit'|'observe'): Promise<DispatchGrant>;
+  chatAction(client:ClientIdentity,command:PromptCommand,observation:Record<string,unknown>,key:string):Promise<ChatAction>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;
   storeResponse(client: ClientIdentity, command: PromptCommand, capture: RawCapture, key: string): Promise<ResponseReceipt>;

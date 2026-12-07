@@ -19,16 +19,12 @@ public partial class MainWindow
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var detailedTest = BuildChatTestWizard(true);
         var (liveStatus, manualControls, diagnostics) = BuildChatTestTools();
-        var repository = new StackPanel();
-        var workflow = new StackPanel();
         (string Title, UIElement View)[] tabs =
         [
             ("Detailed test", detailedTest),
             ("Live status", liveStatus),
             ("Manual controls", manualControls),
-            ("Control detector", Stack(diagnostics, BuildChatTestWizard(false))),
-            ("Repository test", repository),
-            ("AgentSync 2 workflow", workflow)
+            ("Control detector", Stack(diagnostics, BuildChatTestWizard(false)))
         ];
         foreach (var (title, view) in tabs)
         {
@@ -40,24 +36,7 @@ public partial class MainWindow
         {
             if (ReferenceEquals(content.Content, view)) return;
             chatAutoRun?.Cancel();
-            repositoryTestVisible = view == repository;
-            workflowTestVisible = view == workflow;
             content.Content = view;
-
-            if (repositoryTestVisible)
-            {
-                if (repository.Children.Count == 0) ShowDesktopRepositoryTest(repository);
-                else
-                {
-                    RenderDesktopRepositoryStatus();
-                    RenderRepositorySetupReport();
-                }
-            }
-            if (workflowTestVisible)
-            {
-                if (workflow.Children.Count == 0) ShowWorkflowDashboard(workflow);
-                else _ = RefreshWorkflowsAsync(true);
-            }
             PageScroll.ScrollToTop();
             for (var i = 0; i < tabs.Length; i++)
                 ((Button)navigation.Children[i]).Background = ColorBrush(tabs[i].View == view ? "#193754" : "#242424");
@@ -78,6 +57,7 @@ public partial class MainWindow
             ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Window", "\uE770", snapshot => snapshot.Window),
+            ("Workspace switcher", "\uE8AB", snapshot => snapshot.Controls.GetValueOrDefault("Workspace switcher", "Unavailable")),
             ("Workspace", "\uE8AB", snapshot => snapshot.Workspace),
             ("Mode", "\uE713", snapshot => snapshot.Mode),
             ("Composer", "\uE8A5", snapshot => snapshot.Controls.GetValueOrDefault("Composer", "Unavailable")),
@@ -291,6 +271,7 @@ public partial class MainWindow
         var index = 0;
         var steps = detailed ? new ChatTestStep[]
         {
+            new("Select and verify Codex workspace", () => run.SelectCodexWorkspace()),
             new("Create a new chat", () => run.Create()),
             new("Detect an empty new composer", () => run.CheckNewChat()),
             new("Post the unique test prompt", () => run.Post()),
@@ -301,6 +282,8 @@ public partial class MainWindow
             new("Verify the test chat title", () => run.CheckTitle()),
             new("Search and reopen the exact chat", () => run.Search()),
             new("Confirm title and both messages after reopening", () => run.CheckReopened()),
+            new("Send a second test message", () => run.SendSecond()),
+            new("Verify the second message and reply", () => run.CheckSecondReply()),
             new("Delete or archive the test chat in ChatGPT", null),
         } : DesktopChatAdapter.TestControls.Select(item =>
             new ChatTestStep(item.Label, () => DesktopChatAdapter.InspectTestControl(item.Label))).ToArray();
@@ -499,8 +482,8 @@ public partial class MainWindow
             var started = Stopwatch.StartNew();
             var budget = !waitForResult ? TimeSpan.Zero : stepIndex switch
             {
-                1 or 5 => TimeSpan.FromSeconds(10),
-                6 => TimeSpan.FromSeconds(45),
+                2 or 6 => TimeSpan.FromSeconds(10),
+                7 or 12 => TimeSpan.FromSeconds(45),
                 _ => TimeSpan.Zero
             };
             var observed = await DesktopChatService.Check(step.Run ?? run.CheckAutomaticCleanup, budget, TimeSpan.FromMilliseconds(500),

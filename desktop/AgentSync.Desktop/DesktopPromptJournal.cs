@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,20 +20,19 @@ internal sealed record DesktopPromptCommand(
 internal sealed record DesktopPromptCheckpoint(DesktopPromptCommand Command, DesktopPromptPhase Phase,
     string? Response, string? ResponseFingerprint, DateTimeOffset? CapturedAt, string? ResponseRef);
 
-// No authoritative workflow state here. The command is immutable; changing an epoch or payload
-// requires explicit server reconciliation. The encrypted journal is scoped to server + client.
+// This in-memory checkpoint helps one running process resume its observations. The server owns
+// the durable submission barrier; a process restart loses this cache and requires reconciliation.
 internal sealed class DesktopPromptJournal
 {
-    private readonly string directory;
+    private static readonly ConcurrentDictionary<string, DesktopPromptCheckpoint> checkpoints = new();
+    private readonly string scope;
     private readonly object gate = new();
     internal DesktopPromptJournal(string serverOrigin, string clientId)
     {
-        directory = Path.Combine(WorkflowV2Client.DataRoot,
-            "AgentSync", "v2", "journals", Fingerprint(serverOrigin + "\n" + clientId));
-        Directory.CreateDirectory(directory);
+        scope = Fingerprint(serverOrigin + "\n" + clientId);
     }
 
-    private string FileFor(string commandId, string promptId) => Path.Combine(directory, Fingerprint(commandId + "\n" + promptId) + ".dpapi");
+    private string KeyFor(string commandId, string promptId) => scope + ":" + Fingerprint(commandId + "\n" + promptId);
     internal static string Fingerprint(string body) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
 
     internal DesktopPromptCheckpoint Open(DesktopPromptCommand command)
@@ -40,31 +40,88 @@ internal sealed class DesktopPromptJournal
         Validate(command);
         lock (gate)
         {
-            var path = FileFor(command.CommandId, command.PromptId);
-            if (File.Exists(path))
+            var key = KeyFor(command.CommandId, command.PromptId);
+            if (checkpoints.TryGetValue(key, out var previous))
             {
-                var previous = Read(path);
                 if (previous.Command != command)
                     throw new InvalidOperationException("Command changed after journaling; reconcile ownership and payload.");
                 return previous;
             }
             var checkpoint = new DesktopPromptCheckpoint(command, DesktopPromptPhase.Prepared, null, null, null, null);
-            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(checkpoint), replace: false);
+            checkpoints[key] = checkpoint;
             return checkpoint;
         }
     }
 
-    private static DesktopPromptCheckpoint Read(string path) =>
-        JsonSerializer.Deserialize<DesktopPromptCheckpoint>(DesktopSecretFile.Read(path))
-        ?? throw new IOException("Unreadable command checkpoint. No action is safe.");
+    private static DesktopPromptCheckpoint Read(string key) => checkpoints.TryGetValue(key, out var checkpoint)
+        ? checkpoint : throw new IOException("Server command checkpoint is unavailable. Reconcile before proceeding.");
+
+    // Called only after the server reconciles an expired owner and confirms the existing
+    // submission. The observed turn must be the exact, idle registered conversation.
+    // This transition never grants permission to create a chat or send a prompt.
+    internal DesktopPromptCheckpoint RecoverInstruction(DesktopPromptCheckpoint current, JsonElement leaseReceipt,
+        JsonElement submissionReceipt, ProductionChatObservation observed, ProductionChatObservation stable)
+    {
+        lock (gate)
+        {
+            var command = current.Command;
+            if (command.Role != "PLANNING" || command.Stage != DesktopPromptStage.B_INSTRUCTIONS ||
+                current.Phase != DesktopPromptPhase.SendIntended || command.ExpectedAcknowledgment is null ||
+                !leaseReceipt.TryGetProperty("conversationId", out var conversation) || conversation.GetString() != command.ConversationId ||
+                !leaseReceipt.TryGetProperty("ownershipEpoch", out var epoch) || !epoch.TryGetInt64(out var newEpoch) || newEpoch != command.OwnershipEpoch + 1 ||
+                !leaseReceipt.TryGetProperty("retryAllowed", out var leaseRetry) || leaseRetry.ValueKind != JsonValueKind.False ||
+                !submissionReceipt.TryGetProperty("promptState", out var state) || state.GetString() != "SUBMITTED" ||
+                !submissionReceipt.TryGetProperty("promptId", out var promptId) || promptId.GetString() != command.PromptId ||
+                !submissionReceipt.TryGetProperty("conversationId", out var receiptConversation) || receiptConversation.GetString() != command.ConversationId ||
+                !submissionReceipt.TryGetProperty("ownershipEpoch", out var receiptEpoch) || !receiptEpoch.TryGetInt64(out var reconciledEpoch) || reconciledEpoch != newEpoch ||
+                !submissionReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False ||
+                !observed.Readable || !observed.ExactUniqueTitle || !observed.Idle || observed.Generating || observed.Draft != "" ||
+                !stable.Readable || !stable.ExactUniqueTitle || !stable.Idle || stable.Generating || stable.Draft != "" ||
+                !DesktopPromptRecovery.Same(observed.LastPrompt, command.Body) || !DesktopPromptRecovery.Same(stable.LastPrompt, command.Body) ||
+                !DesktopPromptRecovery.Same(observed.LastResponse, command.ExpectedAcknowledgment) ||
+                !DesktopPromptRecovery.Same(stable.LastResponse, command.ExpectedAcknowledgment))
+                throw new InvalidOperationException("Matching server receipts and two verified idle observations are required for instruction recovery.");
+            var key = KeyFor(command.CommandId, command.PromptId);
+            var stored = Read(key);
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            var recovered = current with { Command = command with { OwnershipEpoch = newEpoch },
+                Phase = DesktopPromptPhase.ResponseCaptured, Response = stable.LastResponse,
+                ResponseFingerprint = Fingerprint(stable.LastResponse!), CapturedAt = DateTimeOffset.UtcNow };
+            checkpoints[key] = recovered;
+            return recovered;
+        }
+    }
+
+    // Rebind only a durably submitted initialization after the server fenced its old owner.
+    // This transition never authorizes chat creation or another send.
+    internal DesktopPromptCheckpoint RebindSubmittedInitialization(DesktopPromptCheckpoint current, JsonElement leaseReceipt)
+    {
+        lock (gate)
+        {
+            var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
+            if (current.Phase != DesktopPromptPhase.Submitted || current.Command.Role != "PLANNING" ||
+                current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+                !leaseReceipt.TryGetProperty("conversationId", out var conversation) || conversation.GetString() != current.Command.ConversationId ||
+                !leaseReceipt.TryGetProperty("ownershipEpoch", out var epoch) || !epoch.TryGetInt64(out var newEpoch) ||
+                newEpoch != current.Command.OwnershipEpoch + 1 ||
+                !leaseReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False)
+                throw new InvalidOperationException("A matching fenced lease and submitted coordinator checkpoint are required.");
+            var rebound = current with { Command = current.Command with { OwnershipEpoch = newEpoch } };
+            var stored = Read(key);
+            if (stored == rebound) return stored;
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            checkpoints[key] = rebound;
+            return rebound;
+        }
+    }
 
     internal DesktopPromptCheckpoint Transition(DesktopPromptCheckpoint current, DesktopPromptPhase next,
         string? response = null, string? responseRef = null)
     {
         lock (gate)
         {
-            var path = FileFor(current.Command.CommandId, current.Command.PromptId);
-            if (Read(path) != current)
+            var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
+            if (Read(key) != current)
                 throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
             var legal = (current.Phase, next) switch
             {
@@ -84,7 +141,7 @@ internal sealed class DesktopPromptJournal
             if (next == DesktopPromptPhase.ResponseCaptured)
                 updated = updated with { Response = response, ResponseFingerprint = Fingerprint(response!), CapturedAt = DateTimeOffset.UtcNow };
             if (next == DesktopPromptPhase.Reported) updated = updated with { ResponseRef = responseRef };
-            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(updated));
+            checkpoints[key] = updated;
             return updated;
         }
     }

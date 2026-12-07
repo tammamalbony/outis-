@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {browser} from 'wxt/browser';
 import type {Agent} from '../../src/core';
 import {chatAdapter,type ChatStatusSnapshot} from '../../src/chat-adapter';
+import {commonChromeObservation} from '../../src/chat-observation';
 import {chatTestConversationStorageKey} from '../../src/extension-settings';
 
 type Probe=ChatStatusSnapshot;
@@ -10,15 +11,15 @@ type TestRunPhase='IDLE'|'RUNNING'|'PAUSED'|'PASSED'|'FAILED'|'STOPPED';
 type TestRunResult={status:'waiting'|'running'|'passed'|'stopped'|'failed';detail:string};
 type TestStepMetric={attempts:number;startedAt?:number;durationMs:number};
 type TestRetryEvent={step:string;at:string;detail:string};
-type TestRunContext={tabId:number;promptKey?:string;prompt?:string;userMessageCount?:number;arrowClickAttempted?:boolean;conversationUrl?:string};
+type TestRunContext={tabId:number;promptKey?:string;prompt?:string;userMessageCount?:number;arrowClickAttempted?:boolean;conversationUrl?:string;secondKey?:string;secondPrompt?:string;secondSendAttempted?:boolean};
 type DetectorResult={name:string;status:'observed'|'error';detail:string;at:string;attempts:number};
 type SavedTestChatLink={url:string;deliveryId:string;savedAt:string};
 const stages:Milestone[]=['voice','arrow','submitted','stop','voice-again'];
 const names:Record<Milestone,string>={voice:'Voice ready',arrow:'Arrow ready',submitted:'Prompt submitted',stop:'Generating', 'voice-again':'Voice returned'};
-const testRunSteps=['Open a fresh test chat','Clear any old draft','Confirm Chat mode','Set High effort','Wait for voice ready','Prepare demo prompt','Submit the prompt','Receive the expected reply','Delete the test chat'];
-const testStepValidations=['Tab ID returned and URL validates as a supported ChatGPT new-chat page','Page reports loaded and composer is visible; any draft is confirmed cleared','Composer mode buttons report Chat pressed and Work not pressed','Effort control reports High (slider value 2)','New-chat URL, empty composer, enabled voice button, Chat mode, and High effort','Composer readback contains the unique delivery ID and enabled send arrow is visible','Arrow clicked once; composer cleared, user count increased, exact last message verified, and generated chat URL saved','Idle state, empty composer, enabled voice button, and expected reply text detected','Expected reply and idle state rechecked; delete confirmed and conversation changed'];
-const testStepRetryLimits=[0,2,1,1,2,2,1,2,1];
-const testStepWaitWindowsMs:(number|undefined)[]=[undefined,45_000,undefined,undefined,30_000,15_000,20_000,120_000,undefined];
+const testRunSteps=['Open a fresh test chat','Clear any old draft','Confirm Chat mode','Set High effort','Wait for voice ready','Prepare demo prompt','Submit the prompt','Receive the expected reply','Submit a second message','Receive the second reply','Delete the test chat'];
+const testStepValidations=['Tab ID returned and URL validates as a supported ChatGPT new-chat page','Page reports loaded and composer is visible; any draft is confirmed cleared','Composer mode buttons report Chat pressed and Work not pressed','Effort control reports High (slider value 2)','New-chat URL, empty composer, enabled voice button, Chat mode, and High effort','Composer readback contains the unique delivery ID and enabled send arrow is visible','Arrow clicked once; composer cleared, user count increased, exact last message verified, and generated chat URL saved','Idle state, empty composer, enabled voice button, and expected reply text detected','Same conversation, second unique prompt sent once and exact message verified','Same conversation is idle and second reply is detected','Second reply and conversation rechecked; delete confirmed and conversation changed'];
+const testStepRetryLimits=[0,2,1,1,2,2,1,2,1,2,1];
+const testStepWaitWindowsMs:(number|undefined)[]=[undefined,45_000,undefined,undefined,30_000,15_000,20_000,120_000,45_000,120_000,undefined];
 const detectorSteps=['Validate ChatGPT URL','Check page loaded','Detect composer','Read composer text','Check composer empty','Detect voice button','Detect send arrow','Detect stop button','Detect Chat or Work mode','Detect effort level','Check primary action'];
 function validateChatGPTTabUrl(rawUrl?:string){
   if(!rawUrl)throw new Error('The active tab has no URL yet. Wait for it to finish loading, then try again.');
@@ -356,15 +357,51 @@ export default function ChatGPTTestWizard({savedAgents=[]}:{savedAgents?:Agent[]
         passTestStep(7,`Reply verified; ChatGPT returned to idle with voice enabled. First line: “${reply.latestReplyFirstLine}”`);
       }
       if(testCheckpoint.current<=8&&stepLimit>=8){
-        beginTestStep(8,'Verifying the expected reply again before deleting the temporary test chat…');
+        beginTestStep(8,'Sending a second unique message in the same test chat…');
+        if(!ctx.conversationUrl)throw new Error('The saved test conversation is missing.');
+        ctx.secondKey ??= `test_second_${crypto.randomUUID()}`;
+        ctx.secondPrompt ??= `AgentSync second test: please reply with exactly “AgentSync second test received.”\n\nAgentSync delivery ID: ${ctx.secondKey}`;
+        const key=ctx.secondKey,prompt=ctx.secondPrompt;
+        let current=await chatAdapter.readStatusSnapshot(id);
+        if(!current||validateChatGPTTabUrl(current.conversationUrl).url!==ctx.conversationUrl)throw new Error('The original test conversation is not active.');
+        if(ctx.secondSendAttempted){
+          const proof=await chatAdapter.reconcileSubmission(id,ctx.conversationUrl,key,prompt,false);
+          if(!proof.confirmed)throw new Error(`Second send is uncertain: ${proof.reason}. Inspect the chat; it was not resent.`);
+        }else{
+          current=await waitForTestSnapshot(id,value=>value.composerVisible&&value.conversationUrl===ctx!.conversationUrl,30_000,true);
+          if(!current.latestReplyFirstLine.toLowerCase().includes('agentsync test received'))throw new Error('The first reply must be verified before the second message.');
+          if(current.composerEmpty){
+            if(current.state!=='IDLE')throw new Error('Wait for the first reply to finish.');
+            const draft=await chatAdapter.setComposerText(id,prompt);
+            if(draft?.error||draft?.confirmed!==true)throw new Error(draft?.error||'Second prompt could not be verified in the composer.');
+          }else if(current.composerText!==prompt)throw new Error('An unexpected draft is present; it was not replaced.');
+          current=await waitForTestSnapshot(id,value=>value.arrowVisible&&value.arrowEnabled&&value.composerText.includes(key),15_000,true);
+          if(validateChatGPTTabUrl(current.conversationUrl).url!==ctx.conversationUrl)throw new Error('The conversation changed before the second send.');
+          ctx.secondSendAttempted=true;
+          const clicked=await chatAdapter.clickSendArrow(id);
+          if(clicked?.clicked!==true){if(clicked?.clicked===false)ctx.secondSendAttempted=false;throw new Error(clicked?.error||'Second send could not be confirmed.');}
+          const accepted=await waitForTestSnapshot(id,value=>value.composerEmpty&&value.userMessageCount>current!.userMessageCount,20_000,true);
+          const proof=await browser.tabs.sendMessage(id,{type:'AGENTSYNC_VERIFY_LAST_USER_MESSAGE',conversationUrl:ctx.conversationUrl,dedupeKey:key,text:prompt,allowNewConversation:false}) as {confirmed?:boolean;reason?:string}|undefined;
+          if(validateChatGPTTabUrl(accepted.conversationUrl).url!==ctx.conversationUrl||proof?.confirmed!==true)throw new Error(`Second message was not confirmed: ${proof?.reason??'conversation mismatch'}. Do not resend.`);
+        }
+        passTestStep(8,'Second message confirmed in the original conversation.');
+      }
+      if(testCheckpoint.current<=9&&stepLimit>=9){
+        beginTestStep(9,'Waiting for the second reply…');
+        const reply=await waitForTestSnapshot(id,value=>value.state==='IDLE'&&value.composerEmpty&&value.voiceEnabled&&value.latestReplyFirstLine.toLowerCase().includes('agentsync second test received'),120_000,true);
+        if(!ctx.conversationUrl||validateChatGPTTabUrl(reply.conversationUrl).url!==ctx.conversationUrl)throw new Error('The conversation changed while waiting for the second reply.');
+        passTestStep(9,'Second reply verified in the original conversation.');
+      }
+      if(testCheckpoint.current<=10&&stepLimit>=10){
+        beginTestStep(10,'Verifying the second reply before deleting the temporary test chat…');
         const final=await chatAdapter.readStatusSnapshot(id);
-        if(!final||final.state!=='IDLE'||!final.latestReplyFirstLine.toLowerCase().includes('agentsync test received'))throw new Error('Deletion was withheld: the expected reply is not currently visible in an idle test chat.');
+        if(!final||!ctx.conversationUrl||validateChatGPTTabUrl(final.conversationUrl).url!==ctx.conversationUrl||final.state!=='IDLE'||!final.latestReplyFirstLine.toLowerCase().includes('agentsync second test received'))throw new Error('Deletion was withheld: the second reply or test conversation is not verified.');
         if(testStopRequested.current)throw new Error('Stop requested before deletion; the test chat was kept for inspection.');
         const deleted=await browser.tabs.sendMessage(id,{type:'AGENTSYNC_TEST_DELETE_CHAT',confirmDelete:true}) as {performed?:boolean;conversationChanged?:boolean;notice?:string;error?:string}|undefined;
         if(deleted?.error||deleted?.performed!==true||deleted.conversationChanged!==true)throw new Error(deleted?.error||'Reply passed, but ChatGPT did not confirm deletion. The test chat was kept for inspection.');
-        passTestStep(8,'Expected reply rechecked; ChatGPT confirmed the temporary test chat was deleted.');
+        passTestStep(10,'Second reply rechecked; ChatGPT confirmed the temporary test chat was deleted.');
       }
-      if(testCheckpoint.current>8){
+      if(testCheckpoint.current>=testRunSteps.length){
         setTestRunPhase('PASSED');setTestRunStep(testRunSteps.length);setTestRunMessage('All checks passed. The expected reply was confirmed and the temporary test chat was deleted.');
         setChatActionStatus('Test passed. Expected reply received; temporary chat deleted.');testContext.current=undefined;
       }else{
@@ -570,7 +607,9 @@ export default function ChatGPTTestWizard({savedAgents=[]}:{savedAgents?:Agent[]
     void poll();return()=>{stopped=true;if(timer!==undefined)clearTimeout(timer);};
   },[tabId]);
   function resetSequence(){nextStage.current=0;setSequence([]);setBaseline(probe?.userMessageCount);}
-  const submitted=Boolean(probe&&baseline!==undefined&&probe.userMessageCount>baseline&&probe.composerEmpty);
+  const expectedPrompt=testContext.current?.secondSendAttempted?testContext.current.secondPrompt:testContext.current?.prompt;
+  const common=probe?commonChromeObservation(probe,expectedPrompt):null;
+  const submitted=common?.prompt==='SUBMITTED';
   const complete=sequence.length===5&&sequence[4]?.stage==='voice-again';
   const savedAgent=probe?savedAgents.find(agent=>{try{return agent.chatUrl&&new URL(agent.chatUrl).pathname.replace(/\/$/,'')===new URL(probe.href).pathname.replace(/\/$/,'');}catch{return false;}}):undefined;
   const statusUrl=probe?.href||observedTabUrl;
@@ -655,7 +694,7 @@ export default function ChatGPTTestWizard({savedAgents=[]}:{savedAgents?:Agent[]
       </div>
       {testRunMessage&&<p className={`chat-test-run-message ${testRunPhase==='FAILED'||testRunPhase==='STOPPED'?'error':testRunPhase==='PASSED'?'notice':''}`} role="status">{testRunMessage}</p>}
       {savedTestChatLink&&<section className="chat-test-detail-block chat-test-saved-link" aria-label="Saved generated test chat URL"><h4>Generated test-chat URL</h4><a className="chat-test-url" href={savedTestChatLink.url} target="_blank" rel="noreferrer">{savedTestChatLink.url}</a><small>Saved after delivery ID {savedTestChatLink.deliveryId} · {new Date(savedTestChatLink.savedAt).toLocaleString()}</small><div className="chat-test-composer-buttons"><button type="button" className="secondary-button" onClick={()=>void copySavedTestChatLink()}>Copy saved link</button></div><small>{testRunPhase==='PASSED'?'The test chat was deleted after success; this URL remains saved as the run record.':'The link is retained locally and reused when the test resumes.'}</small></section>}
-      <ol className="chat-test-sequence">{testRunSteps.map((step,index)=>{const result=testRunResults[index]??{status:'waiting' as const,detail:'Not started'};const metric=testStepMetrics.current[index];const elapsed=metric.durationMs+(metric.startedAt?testClock-metric.startedAt:0);const attemptElapsed=metric.startedAt?testClock-metric.startedAt:elapsed;const retriesLeft=Math.max(0,testStepRetryLimits[index]-Math.max(0,metric.attempts-1));const waitWindow=testStepWaitWindowsMs[index];const waitLeft=waitWindow===undefined?undefined:Math.max(0,waitWindow-attemptElapsed);const nextStep=testRunPhase==='PAUSED'&&index===testCheckpoint.current;const safety=index===6?' Delivery recovery only; a retry will never click Send again.':index===8?' If deletion is uncertain, inspect the test chat before retrying.':'';return <li key={step} data-reached={result.status==='passed'} data-active={result.status==='running'||nextStep} data-failed={result.status==='failed'||result.status==='stopped'}><span>{result.status==='passed'?'✓':result.status==='failed'?'!':result.status==='stopped'?'Ⅱ':result.status==='running'?'…':index+1}</span><div><strong>{step}</strong><small><b>Confirm:</b> {testStepValidations[index]}</small><small>{nextStep?'Up next · ':''}{result.detail}</small><small><b>Time:</b> {formatTestTime(elapsed)} elapsed{waitWindow!==undefined?` · wait window up to ${Math.ceil(waitWindow/1000)}s`:''}{result.status==='running'&&waitLeft!==undefined?` · ${waitLeft>0?`${Math.ceil(waitLeft/1000)}s remaining`:'wait window elapsed; checking result'}`:''} · <b>Retries left:</b> {retriesLeft}{metric.attempts?` · attempts: ${metric.attempts}`:''}{safety}</small></div></li>;})}</ol>
+      <ol className="chat-test-sequence">{testRunSteps.map((step,index)=>{const result=testRunResults[index]??{status:'waiting' as const,detail:'Not started'};const metric=testStepMetrics.current[index];const elapsed=metric.durationMs+(metric.startedAt?testClock-metric.startedAt:0);const attemptElapsed=metric.startedAt?testClock-metric.startedAt:elapsed;const retriesLeft=Math.max(0,testStepRetryLimits[index]-Math.max(0,metric.attempts-1));const waitWindow=testStepWaitWindowsMs[index];const waitLeft=waitWindow===undefined?undefined:Math.max(0,waitWindow-attemptElapsed);const nextStep=testRunPhase==='PAUSED'&&index===testCheckpoint.current;const safety=index===6||index===8?' Delivery recovery only after a send attempt.':index===10?' If deletion is uncertain, inspect the test chat before retrying.':'';return <li key={step} data-reached={result.status==='passed'} data-active={result.status==='running'||nextStep} data-failed={result.status==='failed'||result.status==='stopped'}><span>{result.status==='passed'?'✓':result.status==='failed'?'!':result.status==='stopped'?'Ⅱ':result.status==='running'?'…':index+1}</span><div><strong>{step}</strong><small><b>Confirm:</b> {testStepValidations[index]}</small><small>{nextStep?'Up next · ':''}{result.detail}</small><small><b>Time:</b> {formatTestTime(elapsed)} elapsed{waitWindow!==undefined?` · wait window up to ${Math.ceil(waitWindow/1000)}s`:''}{result.status==='running'&&waitLeft!==undefined?` · ${waitLeft>0?`${Math.ceil(waitLeft/1000)}s remaining`:'wait window elapsed; checking result'}`:''} · <b>Retries left:</b> {retriesLeft}{metric.attempts?` · attempts: ${metric.attempts}`:''}{safety}</small></div></li>;})}</ol>
       {testCheckpoint.current>0&&testRunPhase!=='RUNNING'&&<button type="button" className="secondary-button" onClick={()=>void copyTestReport()}>Copy test report</button>}
     </section>}
     {error&&<p className="error" role="alert">{error}</p>}
@@ -675,7 +714,7 @@ export default function ChatGPTTestWizard({savedAgents=[]}:{savedAgents?:Agent[]
         <section className="chat-test-detail-block"><h4>Mode and effort</h4><p>Select the ChatGPT composer mode and effort for the watched tab.</p><div className="chat-test-controls" role="group" aria-label="Composer mode controls"><button type="button" aria-pressed={probe.composerMode==='CHAT'} disabled={controlBusy||probe.composerMode==='CHAT'} onClick={()=>void setMode('CHAT')}>Chat</button><button type="button" className="secondary-button" aria-pressed={probe.composerMode==='WORK'} disabled={controlBusy||probe.composerMode==='WORK'} onClick={()=>void setMode('WORK')}>Work</button></div><label className="chat-test-effort">Effort: <strong>{(['Low','Medium','High'] as const)[effortDraft]}</strong><input type="range" min="0" max="2" step="1" value={effortDraft} aria-label="ChatGPT effort" disabled={controlBusy} onChange={e=>{effortTouched.current=true;setEffortDraft(Number(e.currentTarget.value));}}/><span className="chat-test-effort-labels"><span>Low</span><span>Medium</span><span>High</span></span></label><button type="button" className="secondary-button" disabled={controlBusy||probe.effort===(['LOW','MEDIUM','HIGH'] as const)[effortDraft]} onClick={()=>void setEffort(effortDraft)}>{controlBusy?'Applying…':'Apply effort'}</button></section>
         {probe.hasConversationUrl&&<section className="chat-test-detail-block"><h4>Chat actions</h4><p>Open the menu to inspect it, or test Archive and Delete on this conversation.</p><div className="chat-test-composer-buttons"><button type="button" className="secondary-button" disabled={controlBusy} onClick={()=>void testChatAction('OPEN')}>Open menu</button><button type="button" className="secondary-button" disabled={controlBusy} onClick={()=>void testChatAction('ARCHIVE')}>Archive</button><button type="button" className="danger-button" disabled={controlBusy} onClick={()=>void testChatAction('DELETE')}>Delete</button></div></section>}
         {chatActionStatus&&<p className="notice" role="status">{chatActionStatus}</p>}
-        <section className="chat-test-detail-block"><h4>Detected controls</h4><dl className="chat-test-facts"><div><dt>Page loaded</dt><dd>{probe.pageLoaded?'Yes':'No'}</dd></div><div><dt>Voice</dt><dd>{probe.voiceVisible?(probe.voiceEnabled?'Visible · enabled':'Visible · disabled'):'Not visible'}</dd></div><div><dt>Send arrow</dt><dd>{probe.arrowVisible?(probe.arrowEnabled?'Visible · enabled':'Visible · disabled'):'Not visible'}</dd></div><div><dt>Stop / pause</dt><dd>{probe.stopVisible?(probe.stopEnabled?'Stop enabled':'Stop disabled'):probe.pauseVisible?'Pause visible':'Not visible'}</dd></div><div><dt>Prompt submitted</dt><dd>{submitted?'Detected · composer cleared after a new user message':'Not detected'}</dd></div><div><dt>Reply copied</dt><dd>{probe.latestReplyCopyStatus==='COPIED'?'Copied':probe.latestReplyCopyStatus==='COPY_CLICKED'?'Copy clicked · awaiting confirmation':'Not copied'}</dd></div></dl><p className="chat-test-url">Tab: {probe.href}</p></section>
+        <section className="chat-test-detail-block"><h4>Detected controls</h4><dl className="chat-test-facts"><div><dt>Activity</dt><dd>{common?.activity}</dd></div><div><dt>Prompt</dt><dd>{common?.prompt}</dd></div><div><dt>Composer</dt><dd>{common?.composer}</dd></div><div><dt>Page loaded</dt><dd>{probe.pageLoaded?'Yes':'No'}</dd></div><div><dt>Voice</dt><dd>{probe.voiceVisible?(probe.voiceEnabled?'Visible · enabled':'Visible · disabled'):'Not visible'}</dd></div><div><dt>Send arrow</dt><dd>{probe.arrowVisible?(probe.arrowEnabled?'Visible · enabled':'Visible · disabled'):'Not visible'}</dd></div><div><dt>Stop / pause</dt><dd>{probe.stopVisible?(probe.stopEnabled?'Stop enabled':'Stop disabled'):probe.pauseVisible?'Pause visible':'Not visible'}</dd></div><div><dt>Prompt submitted</dt><dd>{submitted?'Detected · composer cleared after a new user message':'Not detected'}</dd></div><div><dt>Reply copied</dt><dd>{probe.latestReplyCopyStatus==='COPIED'?'Copied':probe.latestReplyCopyStatus==='COPY_CLICKED'?'Copy clicked · awaiting confirmation':'Not copied'}</dd></div></dl><p className="chat-test-url">Tab: {probe.href}</p></section>
         <section className="chat-test-detail-block"><h4>Composer text</h4><pre className="chat-test-content">{probe.composerText||'(empty)'}{probe.composerTextTruncated?'\n… text clipped at 5,000 characters':''}</pre></section>
         <section className="chat-test-detail-block"><h4>Observed flow</h4><ol className="chat-test-sequence">{stages.map((stage,index)=>{const reached=sequence[index]?.stage===stage;const help=stage==='voice'||stage==='voice-again'?'Empty composer and enabled voice control':stage==='arrow'?'Typed prompt and enabled arrow':stage==='submitted'?'Composer cleared and user message appeared':'Generation started and stop control appeared';return <li key={`${stage}-${index}`} data-reached={reached}><span>{reached?'✓':index+1}</span><div><strong>{names[stage]}</strong><small>{reached?sequence[index].at:help}</small></div></li>;})}</ol><button type="button" className="secondary-button" disabled={!tabId||controlBusy} onClick={resetSequence}>Reset observed flow</button></section>
       </details>

@@ -9,8 +9,9 @@
     "zip": "wxt zip",
     "postinstall": "wxt prepare",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/core.test.mjs tests/protocol.test.mjs tests/github.test.mjs tests/github-writer.test.mjs tests/conversation-tabs.test.mjs tests/chat-monitor.test.mjs tests/agent-bridge.test.mjs tests/agent-bridge-registration.test.mjs tests/execution.test.mjs tests/team-lifecycle.test.mjs tests/timing-settings.test.mjs tests/github-completion.test.mjs tests/manifest-audit.test.mjs tests/project-preparation.test.mjs tests/injected-bridge-send.test.mjs tests/injected-bridge-poll.test.mjs tests/json-cleanup.test.mjs",
+    "test": "node --experimental-strip-types --test tests/core.test.mjs tests/protocol.test.mjs tests/github.test.mjs tests/github-writer.test.mjs tests/conversation-tabs.test.mjs tests/chat-monitor.test.mjs tests/agent-bridge.test.mjs tests/agent-bridge-registration.test.mjs tests/execution.test.mjs tests/team-lifecycle.test.mjs tests/timing-settings.test.mjs tests/github-completion.test.mjs tests/manifest-audit.test.mjs tests/project-preparation.test.mjs tests/injected-bridge-send.test.mjs tests/injected-bridge-poll.test.mjs tests/json-cleanup.test.mjs tests/v2-prompt-recovery.test.mjs",
     "test:parser": "vitest run tests/parser.test.ts",
+    "test:v2-worker": "node --experimental-transform-types --test tests/agentsync2/worker-recovery.test.mjs",
     "test:integration": "vitest run tests/database.integration.test.ts --environment node",
     "verify": "node scripts/verify-local.mjs"
   },

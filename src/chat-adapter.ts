@@ -3,6 +3,7 @@ import { chooseConversationTab,matchesConversation,openConversation,activeConver
 import {bridgeMatchPatterns} from './agent-bridge-registration';
 import {conversationUrl} from './core';
 import {loadPageStatusRailEnabled,loadTimingSettings,savePageStatusRailEnabled} from './extension-settings';
+import {commonChromeObservation} from './chat-observation';
 const origin='https://chatgpt.com/*';
 const bridgeScriptId='agentsync-registered-chat-bridge-v1';
 const pageStatusScriptId='agentsync-chatgpt-page-status-v1';
@@ -75,10 +76,15 @@ async function syncPageStatusRail(){
 }
 export const chatAdapter = {
   async openNew(){return browser.tabs.create({url:'https://chatgpt.com/'});},
-  async readStatusSnapshot(tabId:number){
+  async readStatusSnapshot(tabId:number):Promise<ChatStatusSnapshot>{
     const snapshot=await sendChatPageMessage<ChatStatusSnapshot>(tabId,'AGENTSYNC_TEST_SNAPSHOT');
     if(!snapshot)throw new Error('ChatGPT did not return a status snapshot.');
     return snapshot;
+  },
+  async readCommonObservation(tabId:number,attemptedPrompt?:string){
+    const snapshot=await sendChatPageMessage<ChatStatusSnapshot>(tabId,'AGENTSYNC_TEST_SNAPSHOT');
+    if(!snapshot)throw new Error('ChatGPT did not return a status snapshot.');
+    return commonChromeObservation(snapshot,attemptedPrompt);
   },
   async setComposerMode(tabId:number,mode:'CHAT'|'WORK'){
     return sendChatPageMessage<BridgeActionResult>(tabId,'AGENTSYNC_SET_COMPOSER_MODE',{mode});
