@@ -1081,7 +1081,7 @@ def chat_action_operation(db, client, body):
         need(not dispatch_paused(db) or action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
              "action", "Server dispatch is paused", "CONFLICT", 409)
         saved = json.loads(existing["body"])
-        return {"actionId": existing["id"], "nextAction": existing["action"], "promptId": p["id"],
+        return {"actionId": existing["id"], "nextAction": action, "promptId": p["id"],
                 "promptFingerprint": prompt_fp, "providerReference": c["provider_ref"],
                 "ownershipEpoch": c["epoch"], "workflowVersion": w["version"],
                 "observation": saved["observation"]}
