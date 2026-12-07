@@ -676,6 +676,11 @@ class FoundationTests(unittest.TestCase):
         recovery = self.call(self.desktop, "chat_recovery", body)
         self.assertEqual([record["stage"] for record in recovery["records"]],
                          ["A_INITIALIZE", "B_INSTRUCTIONS", "C_WORK"])
+        brief = self.call(self.desktop, "chat_recovery_brief", body)["brief"]
+        self.assertIn("Do not re-execute the last command", brief)
+        self.assertIn("## C_WORK\nPrompt C_WORK\n\nSaved response:\nCaptured C_WORK", brief)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "chat_recovery_brief", body)
         self.assertEqual(recovery["records"][-1]["promptId"], work["promptId"])
         self.assertTrue(all(record["responseRef"] for record in recovery["records"]))
         with self.assertRaises(v2.Rejected):

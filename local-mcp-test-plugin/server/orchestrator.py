@@ -2622,6 +2622,25 @@ def run(db, client, operation, body):
                 "activeTaskId": (active_task_row(db, w) or {"id": None})["id"],
                 "records": [{"promptId": p["id"], "stage": p["stage"], "responseRef": p["response_ref"]}
                             for p in chosen if p]}
+    if operation == "chat_recovery_brief":
+        fields(body, ("workflowId", "conversationId"))
+        recovery = run(db, client, "chat_recovery", body)
+        need(recovery["records"], "conversationId", "No submitted chat records are available", "CONFLICT", 409)
+        sections = [f"AgentSync recovery · workflow {recovery['workflowId']} · {recovery['slot']} · agent {recovery['agentId']}",
+                    f"Active task: {recovery['activeTaskId'] or 'none recorded'}. Previous chat: {recovery['providerReference'] or 'none recorded'}.",
+                    "Use the saved records as history. Identify completed work and remaining steps. Do not re-execute the last command until its outcome is verified."]
+        for item in recovery["records"]:
+            prompt = db.execute("SELECT body FROM v2_prompts WHERE id=? AND conversation_id=?", (item["promptId"], recovery["conversationId"])).fetchone()
+            need(prompt, "promptId", "Saved prompt is unavailable", "CONFLICT", 409)
+            section = f"## {item['stage']}\n{prompt['body']}"
+            if item["responseRef"]:
+                response = db.execute("SELECT body FROM v2_responses WHERE id=? AND prompt_id=?", (item["responseRef"], item["promptId"])).fetchone()
+                need(response, "responseRef", "Saved response is unavailable", "CONFLICT", 409)
+                section += "\n\nSaved response:\n" + response["body"]
+            sections.append(section)
+        brief = "\n\n".join(sections)
+        need(len(brief.encode("utf-8")) <= 300000, "conversationId", "Recovery brief exceeds the supported size", "CONFLICT", 409)
+        return {"brief": brief}
     if operation == "upload":
         return upload(db, client, body)
     if operation == "start_server_test":

@@ -123,22 +123,8 @@ export async function submitA0Report(workflowId:string,raw:string):Promise<strin
 
 export async function workflowChatRecovery(workflowId:string,conversationId:string):Promise<string>{
   const c=await credential();
-  const recovery=await request('chat_recovery',{workflowId,conversationId},c.token);
-  const sections:string[]=[];
-  for(const item of array(recovery.records).map(object)){
-    const prompt=await readRecord(c,workflowId,'PROMPT',string(item.promptId));
-    const response=typeof item.responseRef==='string'?await readRecord(c,workflowId,'RESPONSE',item.responseRef):undefined;
-    sections.push(`## ${string(item.stage)}
-${string(prompt.content)}${response?`
-
-Saved response:
-${string(response.content)}`:''}`);
-  }
-  if(!sections.length)throw new Error('No submitted chat records are available.');
-  return [`AgentSync recovery · workflow ${workflowId} · ${string(recovery.slot)} · agent ${string(recovery.agentId)}`,
-    `Active task: ${recovery.activeTaskId??'none recorded'}. Previous chat: ${recovery.providerReference??'none recorded'}.`,
-    'Use the saved records as history. Identify completed work and remaining steps. Do not re-execute the last command until its outcome is verified.',
-    ...sections].join('\n\n');
+  const recovery=await request('chat_recovery_brief',{workflowId,conversationId},c.token);
+  return string(recovery.brief);
 }
 
 export const v2HttpPort:WorkerServerPort={
