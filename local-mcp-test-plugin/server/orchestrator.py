@@ -365,13 +365,22 @@ def chrome_a0_reply_prompt(body):
     return "\n\n".join((identity, "Coordinator reply for your report:", body.get("summary") or "", direction))
 
 
-def chrome_worker_initialization_prompt(body):
+def chrome_worker_identity(body):
     slot = body["assignment"]["agentSlot"]
-    identity = (f"AgentSync worker {slot}; agent ID {body['agentId']}; workflow {body['workflowId']}; "
-                f"task {body['taskId']}; execution {body['executionId']}; conversation {body['conversationId']}.")
-    return "\n\n".join((identity,
+    return (f"AgentSync worker {slot}; agent ID {body['agentId']}; workflow {body['workflowId']}; "
+            f"task {body['taskId']}; execution {body['executionId']}; conversation {body['conversationId']}.")
+
+
+def chrome_worker_initialization_prompt(body):
+    return "\n\n".join((chrome_worker_identity(body),
         "Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.",
         'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'))
+
+
+def chrome_worker_readiness_prompt(body):
+    return "\n\n".join((chrome_worker_identity(body),
+        "A0 owns your assignment and user communication. Remain ready when a pass has no work for you. Start only when A0 dispatches a task whose prerequisites are satisfied.",
+        'Return exactly one JSON object: {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-worker-1","ready":true}}.'))
 
 
 def enqueue(db, client_id, workflow_id, kind, body):
@@ -386,7 +395,8 @@ def enqueue(db, client_id, workflow_id, kind, body):
     elif kind == "A0_COORDINATOR_REPLY":
         body = {**body, "replyPrompt": chrome_a0_reply_prompt(body)}
     elif kind == "WORKER_ASSIGNMENT":
-        body = {**body, "initializationPrompt": chrome_worker_initialization_prompt(body)}
+        body = {**body, "initializationPrompt": chrome_worker_initialization_prompt(body),
+                "readinessPrompt": chrome_worker_readiness_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2417,6 +2427,8 @@ def run(db, client, operation, body):
                 payload["replyPrompt"] = chrome_a0_reply_prompt(payload)
             if kind == "WORKER_ASSIGNMENT" and "initializationPrompt" not in payload:
                 payload["initializationPrompt"] = chrome_worker_initialization_prompt(payload)
+            if kind == "WORKER_ASSIGNMENT" and "readinessPrompt" not in payload:
+                payload["readinessPrompt"] = chrome_worker_readiness_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
