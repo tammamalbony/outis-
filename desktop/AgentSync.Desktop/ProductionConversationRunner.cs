@@ -1018,7 +1018,7 @@ internal sealed class ProductionConversationRunner
         OwnedDesktopConversation owned, bool initial)
     {
         ProductionChatObservation? previous = null;
-        var verifiedSearch = false;
+        var exactTitleSearchAttempted = false;
         var waitAuthorized = false;
         var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
@@ -1039,7 +1039,6 @@ internal sealed class ProductionConversationRunner
             if (!current.Readable || current.Draft is null)
             {
                 previous = null;
-                verifiedSearch = false;
                 await report("Waiting for a readable ChatGPT conversation and composer; no prompt will be resent.");
                 await Task.Delay(1500, cancellationToken);
                 continue;
@@ -1049,41 +1048,49 @@ internal sealed class ProductionConversationRunner
                 if (initial && current.Idle && !current.Generating && current.Draft == "")
                 {
                     // The owned chat may no longer be the foreground Codex conversation.
-                    // Search by its exact server-issued title only while the current
-                    // composer is empty and idle, then re-verify the submitted turn.
-                    current = await ObserveExactAsync(checkpoint, initial, reopen: true);
-                    if (current.Readable && current.ExactUniqueTitle)
-                        verifiedSearch = true;
-                    else
+                    // Search by its exact server-issued title at most once per run. If
+                    // accessibility cannot verify the result, leave the search UI alone
+                    // and wait for the operator to select the chat; repeated searches
+                    // can keep reopening the command menu and obscure the conversation.
+                    if (exactTitleSearchAttempted)
                     {
-                        verifiedSearch = false;
-                        await report($"The response is preserved. Searching for the exact server-named conversation: {checkpoint.Command.ExactTitle}; no prompt will be resent.");
+                        await report($"The response is preserved. Exact-title search was already attempted; waiting for the Planning chat to become readable: {checkpoint.Command.ExactTitle}; no prompt will be resent.");
+                        await Task.Delay(1500, cancellationToken);
+                        continue;
+                    }
+                    exactTitleSearchAttempted = true;
+                    current = await ObserveExactAsync(checkpoint, initial, reopen: true);
+                    if (!current.Readable || !current.ExactUniqueTitle)
+                    {
+                        await report($"The response is preserved. Search did not verify the exact server-named conversation: {checkpoint.Command.ExactTitle}; waiting without reopening Search and without resending the prompt.");
                         await Task.Delay(1500, cancellationToken);
                         continue;
                     }
                 }
                 else if (initial)
                 {
-                    verifiedSearch = false;
                     await report("The response is preserved. The active chat is busy or has a draft, so Desktop will not navigate away; no prompt will be resent.");
                     await Task.Delay(1500, cancellationToken);
                     continue;
                 }
                 else throw new IOException("Owned title changed or is ambiguous; reconcile without resending.");
             }
-            else current = await ObserveExactAsync(checkpoint, initial, reopen: !verifiedSearch);
+            else
+            {
+                // The foreground conversation already has the exact server-issued title.
+                // Verify its current prompt and response without navigating through Search.
+                current = await ObserveExactAsync(checkpoint, initial, reopen: false);
+            }
             // Search and accessibility may briefly be unavailable while a chat is rendering
             // or another window has focus. Keep the submitted prompt intact and renew the
             // lease while waiting; an unreadable observation is never proof of delivery.
             if (!current.Readable)
             {
                 previous = null;
-                verifiedSearch = false;
                 await report("Waiting to verify the exact coordinator chat and response; no prompt will be resent.");
                 await Task.Delay(1500, cancellationToken);
                 continue;
             }
-            verifiedSearch = true;
             if (!waitAuthorized)
             {
                 var waitObservation = new Dictionary<string, object> { ["identityMatched"] = current.ExactUniqueTitle };
