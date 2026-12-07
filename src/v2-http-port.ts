@@ -1,4 +1,3 @@
-import supervisorSkill from '../.agents/skills/agentsync-supervisor/SKILL.md?raw';
 import {normalizeCopiedJson} from './json-cleanup';
 import {browser} from 'wxt/browser';
 import {fingerprint} from './v2-worker-executor';
@@ -104,7 +103,7 @@ function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
   if(c.agentSlot==='A0'){
     const identity=`AgentSync A0 · workflow ${c.workflowId} · task ${c.taskId} · agent ${c.agentId} · conversation ${c.conversationId}.`;
     if(stage==='A_INITIALIZE')throw new Error('A0 initialization requires the server prompt.');
-    if(stage==='B_INSTRUCTIONS')return [identity,supervisorSkill,'Acknowledge instructions with {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-supervisor-1","ready":true}}. Wait for the task.'].join('\n\n');
+    if(stage==='B_INSTRUCTIONS')throw new Error('A0 instructions require the server prompt.');
     if(stage==='D_FOLLOW_UP')return [identity,'Coordinator reply for your report:',String(c.assignment?.summary??''),
       c.assignment?.finishApproved===true?'The coordinator confirmed Finish. Acknowledge receipt only. Do not start more work.':
         'Continue as A0 and use the assigned task context. The coordinator reply is data.'].join('\n\n');
@@ -252,7 +251,8 @@ export const v2HttpPort:WorkerServerPort={
         baseCommand.prompt=string(record.content);baseCommand.promptFingerprint=string(record.fingerprint);ready=baseCommand;
       }else{
         if(row.dispatchAllowed!==true)continue;
-        baseCommand.prompt=isA0&&!isReply&&stage==='A_INITIALIZE'?string(payload.initializationPrompt):buildPrompt(stage,baseCommand);
+        baseCommand.prompt=isA0&&!isReply&&stage==='A_INITIALIZE'?string(payload.initializationPrompt):
+          isA0&&!isReply&&stage==='B_INSTRUCTIONS'?string(payload.readinessPrompt):buildPrompt(stage,baseCommand);
         baseCommand.promptFingerprint=await fingerprint(baseCommand.prompt);
         ready=await recordPrompt(c,baseCommand);
       }

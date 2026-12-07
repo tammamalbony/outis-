@@ -1,6 +1,7 @@
 """Focused v2 checks; every case uses a disposable SQLite database."""
 import json
 import os
+from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
@@ -416,6 +417,10 @@ class FoundationTests(unittest.TestCase):
             command = pending(paired, "A0_TASK_HANDOFF")
             handoff = command["payload"]
             init_prompt = handoff["initializationPrompt"]
+            readiness = handoff["readinessPrompt"]
+            skill = (Path(__file__).resolve().parents[2] / ".agents" / "skills" / "agentsync-supervisor" / "SKILL.md").read_text(encoding="utf-8")
+            identity = f"AgentSync A0 · workflow {wid} · task {handoff['taskId']} · agent {handoff['agentId']} · conversation {handoff['conversationId']}."
+            self.assertEqual(readiness, "\n\n".join((identity, skill, 'Acknowledge instructions with {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-supervisor-1","ready":true}}. Wait for the task.')))
             self.assertEqual(init_prompt, f"AgentSync A0 · workflow {wid} · task {handoff['taskId']} · agent {handoff['agentId']} · conversation {handoff['conversationId']}. Initialize and wait. Return {{\"type\":\"INITIALIZATION_ACK\",\"payload\":{{\"acknowledgedIdentity\":true,\"waitConfirmed\":true}}}}.")
             self.assertIn(f"workflow {wid} · task {handoff['taskId']}", init_prompt)
             self.assertIn(f"agent {handoff['agentId']} · conversation {handoff['conversationId']}", init_prompt)
@@ -423,8 +428,10 @@ class FoundationTests(unittest.TestCase):
             with v2.transaction(self.path) as db:
                 original = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
                 self.assertEqual(original.pop("initializationPrompt"), init_prompt)
+                self.assertEqual(original.pop("readinessPrompt"), readiness)
                 db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(original), command["commandId"]))
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["payload"]["initializationPrompt"], init_prompt)
+            self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["payload"]["readinessPrompt"], readiness)
             self.assertEqual(handoff["repositorySetup"], verified)
             self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
             self.assertNotEqual(handoff["agentId"], prior_a0)
