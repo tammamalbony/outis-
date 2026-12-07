@@ -2279,7 +2279,7 @@ def dashboard_workflows(path):
 
 
 def workflow_diagnostics(db, workflow, item):
-    """Build a compact, content-free explanation of the current server workflow state."""
+    """Build a compact, bounded explanation of current workflow and detected chat state."""
     state = workflow["state"]
     resume_state = workflow["resume_state"]
     task = active_task_row(db, workflow)
@@ -2303,8 +2303,18 @@ def workflow_diagnostics(db, workflow, item):
         current_step = "Waiting for a workflow slot"
         expected = "The server will dispatch this workflow when its repository slot is available."
     elif state == "PREPARING_TASK_LIST":
-        current_step = "Initialize the Planning chat"
-        expected = "Desktop should register a fresh Planning chat, submit the server prompt once, then report the response."
+        if prompt and prompt["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
+            current_step = "Reconcile the Planning submission"
+            expected = "Desktop should inspect the exact Planning chat and reconcile the existing submission; do not submit the prompt again."
+        elif prompt and prompt["state"] == "SUBMITTED":
+            current_step = "Capture the Planning response"
+            expected = "Desktop should verify the exact submitted prompt and capture its stable response; do not submit it again."
+        elif prompt and prompt["state"] == "RESPONSE_CAPTURED":
+            current_step = "Record the Planning response"
+            expected = "Desktop should persist the captured response to the server; no chat submission is needed."
+        else:
+            current_step = "Initialize the Planning chat"
+            expected = "Desktop should register a fresh Planning chat, submit the server prompt once, then report the response."
     elif state == "TASK_LIST_READY":
         current_step = "Prepare A0"
         expected = "Desktop should initialize A0 and confirm the repository preflight before work is assigned."
@@ -2359,6 +2369,11 @@ def workflow_diagnostics(db, workflow, item):
             "prompt": raw.get("prompt", "UNKNOWN"), "chatType": raw.get("chatType", "UNKNOWN"),
             "workspace": raw.get("workspace", "UNKNOWN"), "promptType": raw.get("promptType", "UNKNOWN"),
             "chat": raw.get("chat", "UNKNOWN"),
+            "name": raw.get("name"),
+            "lastMessage": raw.get("lastMessage", "")[:4000] if isinstance(raw.get("lastMessage"), str) else None,
+            "lastMessageTruncated": isinstance(raw.get("lastMessage"), str) and len(raw["lastMessage"]) > 4000,
+            "lastResponse": raw.get("lastResponse", "")[:4000] if isinstance(raw.get("lastResponse"), str) else None,
+            "lastResponseTruncated": isinstance(raw.get("lastResponse"), str) and len(raw["lastResponse"]) > 4000,
             "signals": raw.get("detectors") if isinstance(raw.get("detectors"), dict) else {},
             "lastMessageDetected": bool(raw.get("lastMessage")),
             "lastResponseDetected": bool(raw.get("lastResponse")),
@@ -2423,6 +2438,12 @@ def workflow_diagnostics(db, workflow, item):
         waiting_reason = blocker.get("why") or blocker.get("question")
     elif state == "PREPARING_TASK_LIST" and prompt and prompt["state"] == "PREPARED" and not item.get("coordinatorChat"):
         waiting_reason = "The initialization prompt is prepared, but the Planning conversation is not registered yet."
+    elif state == "PREPARING_TASK_LIST" and prompt and prompt["state"] in ("SUBMISSION_PENDING", "SUBMITTED"):
+        waiting_reason = "The Planning prompt is already submitted; waiting for Desktop to capture its stable response. Do not submit it again."
+    elif state == "PREPARING_TASK_LIST" and prompt and prompt["state"] == "RECONCILING":
+        waiting_reason = "The Planning submission is uncertain. Inspect and reconcile the existing chat; the server will not authorize a resend."
+    elif state == "PREPARING_TASK_LIST" and prompt and prompt["state"] == "RESPONSE_CAPTURED":
+        waiting_reason = "The Planning response is captured; waiting for Desktop to persist it and advance the workflow."
     elif prompt and prompt["state"] == "RECONCILING":
         waiting_reason = "Prompt submission is uncertain. Inspect the existing chat; the server will not authorize a resend until it is reconciled."
     elif state == "PAUSED":
@@ -3644,6 +3665,10 @@ def run(db, client, operation, body):
         if "diagnostics" in body:
             fields(body["diagnostics"], diagnostic_names)
             need(all(value is None or type(value) is bool for value in body["diagnostics"].values()), "diagnostics", "Invalid detailed test result")
+        # Fresh authenticated detector telemetry also proves the client is online.
+        # The command-poll timer pauses while a long workflow command runs, but the
+        # detector timer continues reporting during that time.
+        db.execute("UPDATE v2_clients SET seen=? WHERE id=?", (time.time(), client["id"]))
         db.execute("INSERT INTO v2_detector_status VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET observed=excluded.observed,body=excluded.body", (client["id"], time.time(), encoded(body)))
         return {"recorded": True}
     if operation == "delete_workflow":

@@ -135,6 +135,37 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 401)
         self.assertTrue(self.call(self.extension, "heartbeat", {})["ok"])
 
+    def test_submitted_planning_diagnostic_reports_capture_and_fresh_detector_presence(self):
+        workflow_id = self.upload()["workflowId"]
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["workflowId"] == workflow_id and c["kind"] == "PREPARE_TASK_LIST")
+        payload = command["payload"]
+        correlation = {key: payload[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        self.prepare(workflow_id, correlation, "A_INITIALIZE",
+                     prompt_content=payload["initializationPrompt"]["body"])
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_prompts SET state='SUBMITTED' WHERE workflow_id=? AND stage='A_INITIALIZE'", (workflow_id,))
+            db.execute("UPDATE v2_clients SET seen=0 WHERE id=?", (self.desktop["clientId"],))
+        before = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == workflow_id)
+        self.assertFalse(next(item for item in before["diagnostics"]["detectors"] if item["kind"] == "DESKTOP")["online"])
+
+        self.call(self.desktop, "detector_status", {
+            "activity": "IDLE", "composer": "EMPTY", "prompt": "UNKNOWN",
+            "detectors": {"voice": False, "arrow": False, "stop": False},
+            "chat": "UNKNOWN", "chatType": "CODEX_DESKTOP", "workspace": "CODEX",
+            "name": "AgentSync fixture PLANNING", "lastMessage": "submitted fixture prompt",
+            "lastResponse": "fixture response",
+        })
+        after = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == workflow_id)
+        diagnostic = after["diagnostics"]
+        desktop = next(item for item in diagnostic["detectors"] if item["kind"] == "DESKTOP")
+        self.assertTrue(desktop["online"])
+        self.assertEqual(desktop["name"], "AgentSync fixture PLANNING")
+        self.assertEqual(desktop["lastResponse"], "fixture response")
+        self.assertEqual(diagnostic["currentStep"], "Capture the Planning response")
+        self.assertIn("do not submit it again", diagnostic["expectedNext"])
+        self.assertIn("Do not submit it again", diagnostic["waitingReason"])
+
     def test_normalize_copied_json_preserves_text_inside_strings(self):
         raw = '```json\n{&#x20;"type":"ACK",\\\n"payload":{"text":"&nbsp;\\\\value"}}\n```'
         self.assertEqual(json.loads(v2.normalize_copied_json(raw)), {"type": "ACK", "payload": {"text": "&nbsp;\\value"}})

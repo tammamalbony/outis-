@@ -1104,7 +1104,11 @@ internal sealed class ProductionConversationRunner
             var decision = Decide(checkpoint, current, previous);
             if (decision == ProductionRunnerDecision.CaptureResponse)
             {
-                RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
+                // Planning initialization is identity-checked by the exact registered
+                // title and submitted prompt. Capture its stable answer even if an older
+                // already-submitted prompt requested a token this Codex turn cannot emit.
+                if (DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command))
+                    RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
                 var captureAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
                 {
                     identityMatched = current.ExactUniqueTitle, idle = current.Idle && !current.Generating,
@@ -1170,7 +1174,8 @@ internal sealed class ProductionConversationRunner
             reopened = current.Readable && current.ExactUniqueTitle;
             var responseMatches = current.LastResponse is not null &&
                 !DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.PreviousResponse) &&
-                (checkpoint.Command.ExpectedAcknowledgment is null ||
+                (!DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command) ||
+                 checkpoint.Command.ExpectedAcknowledgment is null ||
                  DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.ExpectedAcknowledgment));
             if (current.Readable && current.ExactUniqueTitle && current.Idle && !current.Generating && current.Draft == "" &&
                 DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
@@ -1190,7 +1195,8 @@ internal sealed class ProductionConversationRunner
         bool Valid(ProductionChatObservation sample) => sample.Readable && sample.ExactUniqueTitle && sample.Idle &&
             !sample.Generating && sample.Draft == "" && DesktopPromptRecovery.Same(sample.LastPrompt, command.Body) &&
             !string.IsNullOrWhiteSpace(sample.LastResponse) && !DesktopPromptRecovery.Same(sample.LastResponse, command.PreviousResponse) &&
-            (command.ExpectedAcknowledgment is null || DesktopPromptRecovery.Same(sample.LastResponse, command.ExpectedAcknowledgment));
+            (!DesktopPromptRecovery.RequiresExpectedAcknowledgment(command) || command.ExpectedAcknowledgment is null ||
+             DesktopPromptRecovery.Same(sample.LastResponse, command.ExpectedAcknowledgment));
         return Valid(first) && Valid(second) && DesktopPromptRecovery.Same(first.LastResponse, second.LastResponse);
     }
 

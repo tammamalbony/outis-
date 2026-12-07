@@ -88,8 +88,8 @@ internal static class Program
         using (var commandsDoc = JsonDocument.Parse("[{\"workflowId\":\"w\",\"kind\":\"PREPARE_TASK_LIST\",\"dispatchAllowed\":false,\"reclaimable\":true}]"))
         {
             var detail = WorkflowStepDetails.Describe(preparedDoc.RootElement, commandsDoc.RootElement, hiddenSwitcher, false);
-            Require(detail.Contains("fresh empty Codex chat", StringComparison.Ordinal) && detail.Contains("Run queued action", StringComparison.Ordinal) &&
-                detail.Contains("Do not send the prompt manually", StringComparison.Ordinal),
+            Require(detail.Contains("waiting for a verified empty chat", StringComparison.OrdinalIgnoreCase) &&
+                detail.Contains("do not send the prompt manually", StringComparison.OrdinalIgnoreCase),
                 "A prepared coordinator should show safe recovery steps without suggesting a duplicate send.");
         }
         Require(DesktopChatService.IsCodexWorkspace(hiddenSwitcher with { Workspace = "Codex" }),
@@ -289,14 +289,14 @@ internal static class Program
             Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", Path.Combine(Path.GetTempPath(), "agentsync-instruction-" + Guid.NewGuid().ToString("N")));
             var journal = new DesktopPromptJournal("http://127.0.0.1:8765", "fixture-client");
             const string text = "fixture instructions";
-            var command = new DesktopPromptCommand("cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
-                1, 1, "prompt", DesktopPromptStage.B_INSTRUCTIONS, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
+            var command = new DesktopPromptCommand("instruction-cmd", "fixture-client", "workflow", "agent", "PLANNING", "conversation",
+                1, 1, "instruction-prompt", DesktopPromptStage.B_INSTRUCTIONS, "fixture title", text, DesktopPromptJournal.Fingerprint(text),
                 "previous", "previous reply", "ready", null, null, null);
             var checkpoint = journal.Open(command);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.DraftIntended);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             using var lease = JsonDocument.Parse("{\"conversationId\":\"conversation\",\"ownershipEpoch\":2,\"retryAllowed\":false}");
-            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"prompt\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
+            using var receipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"instruction-prompt\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
             using var foreignReceipt = JsonDocument.Parse("{\"promptState\":\"SUBMITTED\",\"retryAllowed\":false,\"promptId\":\"other\",\"conversationId\":\"conversation\",\"ownershipEpoch\":2}");
             var observed = new ProductionChatObservation(true, true, false, false, true, "", text, "ready");
             RequireThrows(() => journal.RecoverInstruction(checkpoint, lease.RootElement, foreignReceipt.RootElement, observed, observed),
@@ -379,13 +379,29 @@ internal static class Program
             "Two identical idle samples must allow response capture.");
         Require(ProductionConversationRunner.Decide(submitted, stable with { ExactUniqueTitle = false }, stable) == ProductionRunnerDecision.Reconcile,
             "A title mismatch must require reconciliation and never authorize a resend.");
+        const string initializationPrompt = "Exact title and server-issued Planning initialization";
+        var initializationCommand = new DesktopPromptCommand("init-command", "client", "workflow", "agent", "PLANNING",
+            "conversation", 1, 1, "init-prompt", DesktopPromptStage.A_INITIALIZE, "AgentSync workflow PLANNING",
+            initializationPrompt, DesktopPromptJournal.Fingerprint(initializationPrompt), null, null,
+            "AGENTSYNC2-INITIALIZED/workflow/agent", null, null, null);
+        var initializationCheckpoint = new DesktopPromptCheckpoint(initializationCommand, DesktopPromptPhase.Submitted,
+            null, null, null, null);
+        var titleRenameLimitation = new ProductionChatObservation(true, true, false, false, true, "",
+            initializationPrompt, "I could not rename this Codex conversation.");
+        Require(!DesktopPromptRecovery.RequiresExpectedAcknowledgment(initializationCommand) &&
+            ProductionConversationRunner.Decide(initializationCheckpoint, titleRenameLimitation) == ProductionRunnerDecision.WaitForResponse &&
+            ProductionConversationRunner.Decide(initializationCheckpoint, titleRenameLimitation, titleRenameLimitation) == ProductionRunnerDecision.CaptureResponse &&
+            ProductionConversationRunner.MatchesRecoveredTurn(initializationCommand, titleRenameLimitation, titleRenameLimitation),
+            "An exact-title Planning initialization must capture a stable response even if it cannot emit the legacy title token.");
+        Require(DesktopPromptRecovery.RequiresExpectedAcknowledgment(command),
+            "Later workflow prompts must retain their expected acknowledgment checks.");
         const string confirmation = "AGENTSYNC2-INITIALIZED/workflow/agent";
         ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, confirmation);
         ProductionConversationRunner.RequireExpectedAcknowledgment(null, "ordinary response");
         RequireThrows(() => ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, "I cannot rename this chat."),
             "A rename blocker must not pass the initialization gate, including on recovery.");
         RequireThrows(() => ProductionConversationRunner.RequireExpectedAcknowledgment(confirmation, null),
-            "A missing confirmation must not pass the initialization gate.");
+            "Stages that require an acknowledgment must reject a missing confirmation.");
         Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
     }
 
