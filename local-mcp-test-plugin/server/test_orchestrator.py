@@ -418,6 +418,7 @@ class FoundationTests(unittest.TestCase):
             handoff = command["payload"]
             init_prompt = handoff["initializationPrompt"]
             readiness = handoff["readinessPrompt"]
+            task_prompt = handoff["taskPrompt"]
             skill = (Path(__file__).resolve().parents[2] / ".agents" / "skills" / "agentsync-supervisor" / "SKILL.md").read_text(encoding="utf-8")
             identity = f"AgentSync A0 · workflow {wid} · task {handoff['taskId']} · agent {handoff['agentId']} · conversation {handoff['conversationId']}."
             self.assertEqual(readiness, "\n\n".join((identity, skill, 'Acknowledge instructions with {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-supervisor-1","ready":true}}. Wait for the task.')))
@@ -425,13 +426,23 @@ class FoundationTests(unittest.TestCase):
             self.assertIn(f"workflow {wid} · task {handoff['taskId']}", init_prompt)
             self.assertIn(f"agent {handoff['agentId']} · conversation {handoff['conversationId']}", init_prompt)
             self.assertIn('"type":"INITIALIZATION_ACK"', init_prompt)
+            self.assertIn('"agentSlot":"A0"', task_prompt)
+            self.assertIn('"repositorySetup":', task_prompt)
+            self.assertIn('"type":"A0_TO_COORDINATOR"', task_prompt)
+            if pass_number == 2:
+                self.assertIn('"previousTaskSummary":"Verified summary 1"', task_prompt)
             with v2.transaction(self.path) as db:
                 original = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
                 self.assertEqual(original.pop("initializationPrompt"), init_prompt)
                 self.assertEqual(original.pop("readinessPrompt"), readiness)
+                self.assertEqual(original.pop("taskPrompt"), task_prompt)
                 db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(original), command["commandId"]))
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["payload"]["initializationPrompt"], init_prompt)
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["payload"]["readinessPrompt"], readiness)
+            # Existing queued handoffs rebuild a prompt from their persisted task data.
+            recovered = pending(paired, "A0_TASK_HANDOFF")["payload"]["taskPrompt"]
+            self.assertIn('"agentSlot":"A0"', recovered)
+            self.assertIn(f"workflow {wid} · task {handoff['taskId']}", recovered)
             self.assertEqual(handoff["repositorySetup"], verified)
             self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
             self.assertNotEqual(handoff["agentId"], prior_a0)

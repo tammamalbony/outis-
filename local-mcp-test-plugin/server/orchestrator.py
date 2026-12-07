@@ -345,6 +345,17 @@ def chrome_a0_readiness_prompt(body):
     return "\n\n".join((identity, skill, acknowledgment))
 
 
+def chrome_a0_task_prompt(body):
+    identity = (f"AgentSync A0 · workflow {body['workflowId']} · task {body['taskId']} · "
+                f"agent {body['agentId']} · conversation {body['conversationId']}.")
+    assignment = {"agentSlot": "A0", "task": body["task"], "repositorySetup": body["repositorySetup"],
+                  "previousTaskSummary": body.get("previousTaskSummary")}
+    return "\n\n".join((identity, "Verified task and repository context:",
+        json.dumps(assignment, ensure_ascii=False, separators=(",", ":")),
+        "Inspect the task for blockers. Ask the user any necessary decisions in one batch, or report readiness.",
+        'To notify Desktop, reply with one JSON object {"type":"A0_TO_COORDINATOR","workflowId":"exact ID","taskId":"exact ID","agentId":"exact ID","summary":"report","evidence":[]}. Use A0_FINISH instead only when requesting Finish.'))
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
         body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
@@ -353,7 +364,7 @@ def enqueue(db, client_id, workflow_id, kind, body):
         body = {**body, "setupPrompt": repository_setup_prompt(body)}
     elif kind == "A0_TASK_HANDOFF":
         body = {**body, "initializationPrompt": chrome_a0_initialization_prompt(body),
-                "readinessPrompt": chrome_a0_readiness_prompt(body)}
+                "readinessPrompt": chrome_a0_readiness_prompt(body), "taskPrompt": chrome_a0_task_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2378,6 +2389,8 @@ def run(db, client, operation, body):
                 payload["initializationPrompt"] = chrome_a0_initialization_prompt(payload)
             if kind == "A0_TASK_HANDOFF" and "readinessPrompt" not in payload:
                 payload["readinessPrompt"] = chrome_a0_readiness_prompt(payload)
+            if kind == "A0_TASK_HANDOFF" and "taskPrompt" not in payload:
+                payload["taskPrompt"] = chrome_a0_task_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

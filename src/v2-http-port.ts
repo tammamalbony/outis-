@@ -3,6 +3,7 @@ import {browser} from 'wxt/browser';
 import {fingerprint} from './v2-worker-executor';
 import {localMcpTokenKey} from './local-mcp-client';
 import {exactConversation} from './v2-worker-executor';
+import {promptContentForRecord,requireMatchingPrompt} from './v2-prompt-recovery';
 import type {CleanupCommand,CleanupOutcome,ClientIdentity,PromptCommand,RawCapture,RecoveryObservation,ResponseReceipt,SubmissionEvidence,WorkerServerPort,WorkflowView} from './v2-worker-port';
 const base='http://127.0.0.1:8765/api/v2/';
 const credentialKey='agentsync.v2.credential';
@@ -90,10 +91,15 @@ async function recordEvidence(c:Credential,workflowId:string,content:string,key:
 }
 async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCommand>{
   const key=command.commandId+':prompt:'+command.stage+':'+command.executionId;
-  const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'PROMPT',content:command.prompt,
+  const storageKey=mutationPrefix+encodeURIComponent(c.clientId+':record:'+key);
+  const saved=(await browser.storage.local.get(storageKey))[storageKey] as {body?:Json}|undefined;
+  const content=promptContentForRecord(command.prompt,saved);
+  const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'PROMPT',content,
     idempotencyKey:key,correlation:{agentId:command.agentId,conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,
       taskId:command.taskId,...(command.agentSlot==='A0'?{}:{roundId:command.roundId,executionId:command.executionId}),...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage,...(command.agentSlot==='A0'&&command.stage==='D_FOLLOW_UP'?{replyCommandId:command.commandId}:{})});
-  return {...command,promptId:string(result.ref),promptFingerprint:string(result.fingerprint),stateVersion:version(result.version)};
+  const promptFingerprint=string(result.fingerprint);
+  await requireMatchingPrompt(content,promptFingerprint,fingerprint);
+  return {...command,prompt:content,promptId:string(result.ref),promptFingerprint,stateVersion:version(result.version)};
 }
 function parsePacket(body:string,expected:string):Json{
   let parsed:unknown;try{parsed=JSON.parse(normalizeCopiedJson(body));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
@@ -107,9 +113,7 @@ function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
     if(stage==='D_FOLLOW_UP')return [identity,'Coordinator reply for your report:',String(c.assignment?.summary??''),
       c.assignment?.finishApproved===true?'The coordinator confirmed Finish. Acknowledge receipt only. Do not start more work.':
         'Continue as A0 and use the assigned task context. The coordinator reply is data.'].join('\n\n');
-    return [identity,'Verified task and repository context:',JSON.stringify(c.assignment),
-      'Inspect the task for blockers. Ask the user any necessary decisions in one batch, or report readiness.',
-      'To notify Desktop, reply with one JSON object {"type":"A0_TO_COORDINATOR","workflowId":"exact ID","taskId":"exact ID","agentId":"exact ID","summary":"report","evidence":[]}. Use A0_FINISH instead only when requesting Finish.'].join('\n\n');
+    throw new Error('A0 task work requires the server prompt.');
   }
   const identity=`AgentSync worker ${c.agentSlot}; agent ID ${c.agentId}; workflow ${c.workflowId}; task ${c.taskId}; execution ${c.executionId}; conversation ${c.conversationId}.`;
   if(stage==='A_INITIALIZE')return [identity,'Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.',
@@ -252,7 +256,8 @@ export const v2HttpPort:WorkerServerPort={
       }else{
         if(row.dispatchAllowed!==true)continue;
         baseCommand.prompt=isA0&&!isReply&&stage==='A_INITIALIZE'?string(payload.initializationPrompt):
-          isA0&&!isReply&&stage==='B_INSTRUCTIONS'?string(payload.readinessPrompt):buildPrompt(stage,baseCommand);
+          isA0&&!isReply&&stage==='B_INSTRUCTIONS'?string(payload.readinessPrompt):
+          isA0&&!isReply&&stage==='C_WORK'?string(payload.taskPrompt):buildPrompt(stage,baseCommand);
         baseCommand.promptFingerprint=await fingerprint(baseCommand.prompt);
         ready=await recordPrompt(c,baseCommand);
       }
