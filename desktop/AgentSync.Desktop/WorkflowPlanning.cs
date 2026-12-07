@@ -26,31 +26,10 @@ internal sealed record PlanningInput(string CommandId, string WorkflowId, string
 
 }
 
-internal sealed record PlanningPacket(string Type, JsonElement Payload);
-
-// Local validation provides bounded correction feedback; server validation remains authoritative.
-// This parser cannot dispatch work or turn an ordinary discussion into a command.
+// Blocker parsing remains for execution paths that have not yet moved to the server.
 internal static class WorkflowPlanning
 {
     private static readonly Regex Id = new("^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$", RegexOptions.CultureInvariant);
-    internal static PlanningPacket? Parse(string raw, PlanningInput input)
-    {
-        if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("Planning response too large.");
-        if (!raw.TrimStart().StartsWith("{", StringComparison.Ordinal)) return null;
-        using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
-        var root = doc.RootElement;
-        RejectDuplicateFields(root);
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var kind)) return null;
-        var type = String(kind, 100);
-        if (type is not ("TASK_LIST_SUBMITTED" or "BLOCKER"))
-            throw new IOException("Unexpected planning packet type.");
-        Fields(root, ["type", "payload"]);
-        var payload = root.GetProperty("payload");
-        if (type == "TASK_LIST_SUBMITTED") ValidateTasks(payload, input);
-        else ValidateBlocker(payload);
-        return new(type, payload.Clone());
-    }
-
     internal static JsonElement? ParseBlocker(string raw)
     {
         if (Encoding.UTF8.GetByteCount(raw) > 300 * 1024) throw new IOException("Blocker response too large.");
@@ -63,37 +42,6 @@ internal static class WorkflowPlanning
         var payload = root.GetProperty("payload");
         ValidateBlocker(payload);
         return payload.Clone();
-    }
-
-    private static void ValidateTasks(JsonElement payload, PlanningInput input)
-    {
-        Fields(payload, ["originalInputRef", "tasks"]);
-        if (String(payload.GetProperty("originalInputRef"), 200) != input.OriginalInputRef)
-            throw new IOException("Original TODO reference mismatch.");
-        var tasks = Array(payload.GetProperty("tasks"), 1, 1000);
-        var prior = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var task in tasks)
-        {
-            Fields(task, ["sourceTaskKey", "title", "description", "dependencies", "acceptanceCriteria",
-                "deliverables", "requiredCapabilities"], ["repositoryContext"]);
-            var key = Identifier(task.GetProperty("sourceTaskKey"));
-            String(task.GetProperty("title"), 300);
-            String(task.GetProperty("description"), 20000);
-            var dependencies = Array(task.GetProperty("dependencies"), 0, 1000).Select(Identifier).ToArray();
-            if (dependencies.Distinct(StringComparer.Ordinal).Count() != dependencies.Length ||
-                dependencies.Any(dependency => !prior.Contains(dependency)) || !prior.Add(key))
-                throw new IOException("Duplicate task key or invalid dependency ordering.");
-            ValidateList(task.GetProperty("acceptanceCriteria"), 1, 100, 20000, true);
-            ValidateList(task.GetProperty("deliverables"), 1, 100, 20000, false);
-            ValidateList(task.GetProperty("requiredCapabilities"), 0, 1000, 100, true);
-            if (task.TryGetProperty("repositoryContext", out var repository))
-            {
-                Fields(repository, [], ["repository", "baseBranch"]);
-                if (repository.TryGetProperty("repository", out var repo) && String(repo, 500) != input.Repository ||
-                    repository.TryGetProperty("baseBranch", out var branch) && String(branch, 200) != input.BaseBranch)
-                    throw new IOException("Planning task repository context mismatch.");
-            }
-        }
     }
 
     private static void ValidateBlocker(JsonElement payload)

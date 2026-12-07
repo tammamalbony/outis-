@@ -1255,6 +1255,14 @@ def apply_message(db, client, body):
         prior, ids = set(), []
         for i, task in enumerate(p["tasks"]):
             key = task["sourceTaskKey"]
+            string(task["title"], f"payload.tasks.{i}.title", 300)
+            string(task["description"], f"payload.tasks.{i}.description", 20000)
+            need(len(task["dependencies"]) <= 1000 and len(task["requiredCapabilities"]) <= 1000,
+                 f"payload.tasks.{i}", "Too many dependencies or capabilities")
+            for name, maximum, length in (("acceptanceCriteria", 100, 20000), ("deliverables", 100, 20000), ("requiredCapabilities", 1000, 100)):
+                need(len(task[name]) <= maximum, f"payload.tasks.{i}.{name}", "List is too long")
+                for value in task[name]:
+                    string(value, f"payload.tasks.{i}.{name}", length)
             need(key not in prior and set(task["dependencies"]) <= prior,
                  f"payload.tasks.{i}", "Duplicate key or dependency must precede task")
             need(task["acceptanceCriteria"] and task["deliverables"],
@@ -1322,6 +1330,13 @@ def apply_message(db, client, body):
         need(not db.execute("SELECT 1 FROM v2_blockers WHERE workflow_id=? AND decision IS NULL", (w["id"],)).fetchone(),
              "workflowId", "Resolve the existing blocker first", "CONFLICT", 409)
         options = {option["optionId"] for option in p["options"]}
+        string(p["question"], "payload.question", 20000)
+        string(p["why"], "payload.why", 20000)
+        for option in p["options"]:
+            string(option["label"], "payload.options.label", 300)
+            string(option["consequence"], "payload.options.consequence", 20000)
+        for blocked_item in p["blockedScope"]:
+            string(blocked_item, "payload.blockedScope", 20000)
         need(len(options) == len(p["options"]) and p["recommendedOptionId"] in options,
              "payload.options", "Duplicate options or invalid recommendation")
         db.execute("INSERT INTO v2_blockers VALUES(?,?,?,NULL)", (mid, w["id"], encoded(p)))
@@ -2145,6 +2160,43 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "accept_planning_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,c.client_id,a.slot,r.body AS response_body
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] == "PLANNING" and row["stage"] == "C_WORK" and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured planning response required", "CONFLICT", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "Planning response must be a single valid JSON object", 400) from None
+        need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and packet["type"] in ("TASK_LIST_SUBMITTED", "BLOCKER") and isinstance(packet["payload"], dict),
+             "responseRef", "Planning response must be a task list or blocker")
+        for previous in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(previous["body"])
+            if message.get("type") in ("TASK_LIST_SUBMITTED", "BLOCKER") and message.get("correlation", {}).get("promptId") == row["id"]:
+                need(message["type"] == packet["type"] and message["payload"] == packet["payload"], "responseRef", "Previously accepted planning packet differs", "CONFLICT", 409)
+                return {"messageId": previous["id"], "type": packet["type"], "alreadyAccepted": True}
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": packet["type"],
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": packet["payload"],
+                   "correlation": {"agentId": row["agent_id"], "conversationId": row["conversation_id"],
+                                   "ownershipEpoch": row["epoch"], "promptId": row["id"]}}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "type": packet["type"], "alreadyAccepted": False}
     if operation == "planning_prompt":
         fields(body, ("workflowId", "commandId"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -2480,7 +2532,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

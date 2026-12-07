@@ -276,7 +276,7 @@ internal sealed class WorkflowV2Protocol
             owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
     }
 
-    internal Task<JsonElement>? SubmitPlanningPacketAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+    internal Task<JsonElement> SubmitPlanningPacketAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
         PlanningInput input, long expectedVersion, CancellationToken ct)
     {
         Match(checkpoint, owned);
@@ -284,9 +284,10 @@ internal sealed class WorkflowV2Protocol
             checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
             input.WorkflowId != owned.WorkflowId || checkpoint.Response is null)
             throw new IOException("Verified captured planning response and durable reference required.");
-        var packet = WorkflowPlanning.Parse(checkpoint.Response, input);
-        return packet is null ? null : MessageAsync(checkpoint.Command.PromptId + ":planning-packet", owned.WorkflowId,
-            packet.Type, packet.Payload, owned.Correlation(checkpoint.Command.PromptId), expectedVersion, ct);
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-planning-packet", "accept_planning_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
     }
 
     internal Task<JsonElement> AcknowledgeCommandAsync(string commandId, string workflowId, CancellationToken ct)

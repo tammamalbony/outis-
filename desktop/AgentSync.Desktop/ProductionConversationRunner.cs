@@ -1058,14 +1058,9 @@ internal sealed class ProductionConversationRunner
         var planCheckpoint = plannerCheckpoint;
         if (planCheckpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(planCheckpoint.ResponseRef))
             throw new IOException("Planning response was not durably reported; workflow remains paused.");
-        var packet = WorkflowPlanning.Parse(planCheckpoint.Response!, planning);
-        if (packet is null)
-            throw new IOException("The planning reply was not a structured TASK_LIST_SUBMITTED or BLOCKER packet. Workflow is paused; review the captured response.");
-        var submitTask = protocol.SubmitPlanningPacketAsync(planCheckpoint, owned, planning,
+        var result = await protocol.SubmitPlanningPacketAsync(planCheckpoint, owned, planning,
             CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        if (submitTask is null) throw new IOException("The structured planning packet could not be submitted.");
-        await submitTask;
-        if (packet.Type == "BLOCKER")
+        if (WorkflowV2Client.RequiredString(result, "type") == "BLOCKER")
         {
             await report("Planning blocker was accepted. The server queued a separate user-decision command with its exact options.");
         }

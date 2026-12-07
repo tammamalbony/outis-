@@ -157,6 +157,67 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(continuation.startswith(prompt))
         self.assertIn('"selectedOptionId":"option"', continuation)
 
+    def test_server_accepts_captured_planning_response_once(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        corr = self.ready_planning(wid)
+        task = {"sourceTaskKey": "one", "title": "First", "description": "Work", "dependencies": [],
+                "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": []}
+        packet = {"type": "TASK_LIST_SUBMITTED", "payload": {"originalInputRef": uploaded["originalInputRef"], "tasks": [task]}}
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
+            db.execute("UPDATE v2_responses SET body=?,fingerprint=? WHERE id=?", ('{"type":"BLOCKER","type":"BLOCKER","payload":{}}', v2.digest("bad"), ref))
+        request = {"workflowId": wid, "promptId": corr["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaisesRegex(v2.Rejected, "valid JSON"):
+            self.call(self.desktop, "accept_planning_response", request)
+        with v2.transaction(self.path) as db:
+            raw = v2.encoded(packet)
+            db.execute("UPDATE v2_responses SET body=?,fingerprint=? WHERE id=?", (raw, v2.digest(raw), ref))
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "accept_planning_response", request)
+        accepted = self.call(self.desktop, "accept_planning_response", request)
+        self.assertEqual(accepted["type"], "TASK_LIST_SUBMITTED")
+        self.assertEqual(self.call(self.desktop, "accept_planning_response", request), accepted)
+        replay = self.call(self.desktop, "accept_planning_response", {**request, "idempotencyKey": self.key()})
+        self.assertTrue(replay["alreadyAccepted"])
+        self.assertEqual(replay["messageId"], accepted["messageId"])
+        self.assertEqual(len(self.status(wid)["tasks"]), 1)
+
+    def test_server_recognizes_planning_packet_accepted_by_older_desktop(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        corr = self.ready_planning(wid)
+        payload = {"originalInputRef": uploaded["originalInputRef"], "tasks": [{"sourceTaskKey": "one", "title": "First",
+                   "description": "Work", "dependencies": [], "acceptanceCriteria": ["Check"], "deliverables": ["Result"], "requiredCapabilities": []}]}
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
+            raw = v2.encoded({"type": "TASK_LIST_SUBMITTED", "payload": payload})
+            db.execute("UPDATE v2_responses SET body=?,fingerprint=? WHERE id=?", (raw, v2.digest(raw), ref))
+        old = self.message(wid, "TASK_LIST_SUBMITTED", payload, corr)
+        replay = self.call(self.desktop, "accept_planning_response", {"workflowId": wid, "promptId": corr["promptId"],
+                           "responseRef": ref, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.assertTrue(replay["alreadyAccepted"])
+        self.assertEqual(replay["messageId"], old["messageId"])
+
+    def test_server_records_captured_planning_blocker(self):
+        wid = self.upload()["workflowId"]
+        corr = self.ready_planning(wid)
+        blocker = {"question": "Which option?", "why": "Need a choice", "options": [
+            {"optionId": "one", "label": "One", "consequence": "First"},
+            {"optionId": "two", "label": "Two", "consequence": "Second"}],
+            "recommendedOptionId": "one", "blockedScope": ["planning"], "partialWork": "MUST_PAUSE"}
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
+            raw = v2.encoded({"type": "BLOCKER", "payload": blocker})
+            db.execute("UPDATE v2_responses SET body=?,fingerprint=? WHERE id=?", (raw, v2.digest(raw), ref))
+        request = {"workflowId": wid, "promptId": corr["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        result = self.call(self.desktop, "accept_planning_response", request)
+        self.assertEqual(result["type"], "BLOCKER")
+        self.assertEqual(self.status(wid)["state"], "WAITING_FOR_USER")
+        self.assertTrue(self.call(self.desktop, "accept_planning_response", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
+
     def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
         legacy_token = "fixture-pairing-token"
         extension_id = "a" * 32
