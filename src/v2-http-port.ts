@@ -261,12 +261,15 @@ export const v2HttpPort:WorkerServerPort={
       leaseExpiresAt:expiresAt,maySubmit:valid&&(row.dispatchAllowed===true||decisionGrant),mayObserve:valid,
       ...(registered?{conversationUrl:registered}:{})};
   },
-  async chatAction(client,command,action,observation,key){
+  async chatAction(client,command,observation,key){
     const c=await credential(client);
     const result=await mutate(c,'chat_action',key,{workflowId:command.workflowId,agentId:command.agentId,
       conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,promptId:command.promptId,
       observation,idempotencyKey:key});
-    if(result.nextAction!==action||result.promptFingerprint!==command.promptFingerprint)throw new Error('Server chat action authorization mismatch.');
+    if(result.promptFingerprint!==command.promptFingerprint)throw new Error('Server chat action prompt mismatch.');
+    const actions=['CREATE_CHAT','FIND_CHAT','PREPARE_DRAFT','SUBMIT_PROMPT','RECONCILE_SUBMISSION','WAIT_RESPONSE','CAPTURE_RESPONSE','READ_LAST_MESSAGE'];
+    if(!actions.includes(result.nextAction))throw new Error('Server returned an unsupported chat action.');
+    return result.nextAction as import('./v2-worker-port').ChatAction;
   },
   async bindConversation(client,command,url,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'VERIFIED_CONVERSATION',url,observedAt:new Date().toISOString()}),key+':evidence');

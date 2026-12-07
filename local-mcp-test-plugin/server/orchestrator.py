@@ -1040,7 +1040,6 @@ def chat_action_operation(db, client, body):
     fields(body, ("workflowId", "agentId", "conversationId", "ownershipEpoch", "promptId",
                   "observation", "expectedVersion", "idempotencyKey"))
     w = member(db, client, body["workflowId"])
-    expected(w, body)
     corr = {"agentId": body["agentId"], "conversationId": body["conversationId"],
             "ownershipEpoch": body["ownershipEpoch"]}
     c, _ = owned_conversation(db, client, w, corr)
@@ -1048,10 +1047,10 @@ def chat_action_operation(db, client, body):
                    (body["promptId"], w["id"], c["id"])).fetchone()
     need(p, "promptId", "Prompt is not assigned to this conversation", "FORBIDDEN", 403)
     observation = body["observation"]
-    fields(observation, (), ("chatPresent", "identityMatched", "idle", "composerEmpty", "draftFingerprint",
+    fields(observation, (), ("chatPresent", "identityMatched", "freshChat", "idle", "composerEmpty", "draftFingerprint",
                              "lastPromptFingerprint", "responseStable", "responseFingerprint",
                              "providerMessageId"))
-    for key in ("chatPresent", "identityMatched", "idle", "composerEmpty", "responseStable"):
+    for key in ("chatPresent", "identityMatched", "freshChat", "idle", "composerEmpty", "responseStable"):
         need(key not in observation or type(observation[key]) is bool, "observation." + key, "Expected boolean")
     for key in ("draftFingerprint", "lastPromptFingerprint", "responseFingerprint"):
         need(key not in observation or re.fullmatch(r"[a-f0-9]{64}", string(observation[key], "observation." + key, 64)),
@@ -1059,11 +1058,37 @@ def chat_action_operation(db, client, body):
     need("providerMessageId" not in observation or len(string(observation["providerMessageId"], "observation.providerMessageId", 300)) <= 300,
          "observation.providerMessageId", "Invalid provider message ID")
     prompt_fp = p["fingerprint"]
+    existing = db.execute("SELECT * FROM v2_chat_actions WHERE request_key=?", (body["idempotencyKey"],)).fetchone()
+    request_fingerprint = digest(encoded(body))
+    if existing:
+        need(existing["workflow_id"] == w["id"] and existing["client_id"] == client["id"] and
+             existing["prompt_id"] == p["id"] and existing["request_fingerprint"] == request_fingerprint,
+             "idempotencyKey", "Key reused with another chat action request", "CONFLICT", 409)
+        action = existing["action"]
+        need(p["state"] == "PREPARED" or action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
+             "promptId", "Prompt state no longer permits this recorded chat action", "CONFLICT", 409)
+        need(w["state"] not in ("PAUSED", "RECOVERING", "CANCELLED", "FAILED", "COMPLETED") or
+             action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
+             "workflowId", "Workflow state no longer authorizes this recorded action", "CONFLICT", 409)
+        need(not dispatch_paused(db) or action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
+             "action", "Server dispatch is paused", "CONFLICT", 409)
+        saved = json.loads(existing["body"])
+        return {"actionId": existing["id"], "nextAction": existing["action"], "promptId": p["id"],
+                "promptFingerprint": prompt_fp, "providerReference": c["provider_ref"],
+                "ownershipEpoch": c["epoch"], "workflowVersion": w["version"],
+                "observation": saved["observation"]}
+    expected(w, body)
     identity = observation.get("identityMatched") is True
     idle = observation.get("idle") is True
     if p["state"] == "PREPARED":
         if c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is not True:
             action = "CREATE_CHAT"
+        elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("freshChat") is True and identity is False and idle and observation.get("composerEmpty") is True:
+            action = "PREPARE_DRAFT"
+        elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("freshChat") is True and idle and observation.get("draftFingerprint") == prompt_fp:
+            action = "SUBMIT_PROMPT"
+        elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is True and not identity:
+            action = "FIND_CHAT"
         elif c["provider_ref"] is not None and not identity:
             action = "FIND_CHAT"
         elif identity and idle and observation.get("draftFingerprint") == prompt_fp:
@@ -1073,7 +1098,13 @@ def chat_action_operation(db, client, body):
         else:
             raise Rejected("CONFLICT", "observation", "Chat is not ready for the next server-directed action", 409)
     elif p["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
-        action = "WAIT_RESPONSE" if identity and observation.get("lastPromptFingerprint") == prompt_fp else "RECONCILE_SUBMISSION"
+        exact_submitted_prompt = identity and observation.get("lastPromptFingerprint") == prompt_fp
+        if not exact_submitted_prompt:
+            action = "RECONCILE_SUBMISSION"
+        elif idle and observation.get("responseStable") is True and observation.get("responseFingerprint"):
+            action = "CAPTURE_RESPONSE"
+        else:
+            action = "WAIT_RESPONSE"
     elif p["state"] == "SUBMITTED":
         if not identity or observation.get("lastPromptFingerprint") not in (None, prompt_fp):
             action = "RECONCILE_SUBMISSION"
@@ -1093,9 +1124,10 @@ def chat_action_operation(db, client, body):
     action_id = uid()
     saved = {"observation": observation, "promptFingerprint": prompt_fp, "conversationId": c["id"]}
     db.execute("INSERT INTO v2_chat_actions VALUES(?,?,?,?,?,?,?,?,?)",
-               (action_id, w["id"], client["id"], p["id"], body["idempotencyKey"], digest(encoded(body)), action, encoded(saved), now()))
+               (action_id, w["id"], client["id"], p["id"], body["idempotencyKey"], request_fingerprint, action, encoded(saved), now()))
     return {"actionId": action_id, "nextAction": action, "promptId": p["id"], "promptFingerprint": prompt_fp,
-            "providerReference": c["provider_ref"], "ownershipEpoch": c["epoch"], "workflowVersion": w["version"]}
+            "providerReference": c["provider_ref"], "ownershipEpoch": c["epoch"], "workflowVersion": w["version"],
+            "observation": observation}
 
 
 def chat_state_operation(db, client, body):

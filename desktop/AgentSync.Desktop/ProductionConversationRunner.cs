@@ -802,7 +802,10 @@ internal sealed class ProductionConversationRunner
 
         var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
         if (!createChat && checkpoint.Phase == DesktopPromptPhase.Prepared)
-            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "FIND_CHAT", new { }, cancellationToken);
+        {
+            var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
+            if (action != "FIND_CHAT") throw new IOException("Server did not authorize finding the registered conversation.");
+        }
         if (serverPromptState == "RECONCILING")
         {
             if (createChat || checkpoint.Phase is not (DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted))
@@ -825,7 +828,8 @@ internal sealed class ProductionConversationRunner
 
         if (checkpoint.Phase == DesktopPromptPhase.Prepared && createChat)
         {
-            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "CREATE_CHAT", new { }, cancellationToken);
+            var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
+            if (action != "CREATE_CHAT") throw new IOException("Server did not authorize creating the initialization conversation.");
             if (owned.Slot == "PLANNING")
             {
                 var before = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
@@ -887,28 +891,34 @@ internal sealed class ProductionConversationRunner
                     target = await ObserveExactAsync(checkpoint, initial: false);
                 }
             }
-            var decision = Decide(checkpoint, target);
-            if (decision == ProductionRunnerDecision.PrepareDraft)
+            var chatObservation = new Dictionary<string, object>
             {
-                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "PREPARE_DRAFT", new
-                {
-                    chatPresent = true, identityMatched = target.ExactUniqueTitle, idle = target.Idle && !target.Generating,
-                    composerEmpty = target.Draft == ""
-                }, cancellationToken);
+                ["chatPresent"] = target.Readable,
+                ["identityMatched"] = target.ExactUniqueTitle,
+                ["freshChat"] = target.NewEmptyChat,
+                ["idle"] = target.Idle && !target.Generating,
+                ["composerEmpty"] = target.Draft == ""
+            };
+            if (!string.IsNullOrEmpty(target.Draft)) chatObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
+            var serverAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, chatObservation, cancellationToken);
+            if (serverAction == "PREPARE_DRAFT")
+            {
                 var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
                 if (!await Task.Run(() => ReadExactDraft(body), cancellationToken))
                     throw new IOException($"Prompt draft did not pass exact readback. {entered.Detail} It was not sent.");
             }
-            else if (decision != ProductionRunnerDecision.SubmitOnce)
+            else if (serverAction != "SUBMIT_PROMPT")
                 throw new IOException("The owned ChatGPT conversation is not uniquely verified and ready. Draft was preserved; reconcile in the UI.");
             if (createChat && owned.Slot == "PLANNING" &&
                 !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
                 throw new IOException("Codex workspace changed before Send. The coordinator draft was preserved.");
-            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "SUBMIT_PROMPT", new
+            var submitAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
             {
-                chatPresent = true, identityMatched = target.ExactUniqueTitle, idle = target.Idle && !target.Generating,
+                chatPresent = true, identityMatched = target.ExactUniqueTitle, freshChat = target.NewEmptyChat,
+                idle = target.Idle && !target.Generating,
                 draftFingerprint = DesktopPromptJournal.Fingerprint(body)
             }, cancellationToken);
+            if (submitAction != "SUBMIT_PROMPT") throw new IOException("Server did not authorize submission of the exact prompt.");
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -1016,8 +1026,12 @@ internal sealed class ProductionConversationRunner
             verifiedSearch = true;
             if (!waitAuthorized)
             {
-                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "WAIT_RESPONSE",
-                    new { identityMatched = current.ExactUniqueTitle }, cancellationToken);
+                var waitObservation = new Dictionary<string, object> { ["identityMatched"] = current.ExactUniqueTitle };
+                if (DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body))
+                    waitObservation["lastPromptFingerprint"] = DesktopPromptJournal.Fingerprint(current.LastPrompt!);
+                var waitAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, waitObservation, cancellationToken);
+                if (waitAction is not ("WAIT_RESPONSE" or "CAPTURE_RESPONSE"))
+                    throw new IOException("Server requested submission reconciliation before response monitoring.");
                 waitAuthorized = true;
             }
             if (current.Generating)
@@ -1031,13 +1045,14 @@ internal sealed class ProductionConversationRunner
             if (decision == ProductionRunnerDecision.CaptureResponse)
             {
                 RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
-                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "CAPTURE_RESPONSE", new
+                var captureAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
                 {
                     identityMatched = current.ExactUniqueTitle, idle = current.Idle && !current.Generating,
                     responseStable = true,
                     lastPromptFingerprint = DesktopPromptJournal.Fingerprint(current.LastPrompt ?? ""),
                     responseFingerprint = DesktopPromptJournal.Fingerprint(current.LastResponse ?? "")
                 }, cancellationToken);
+                if (captureAction != "CAPTURE_RESPONSE") throw new IOException("Server did not authorize capture of the stable response.");
                 return Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse);
             }
             if (decision == ProductionRunnerDecision.Reconcile)

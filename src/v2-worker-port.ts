@@ -76,6 +76,7 @@ export interface RecoveryObservation {
   retryAllowed: false;
 }
 export type CleanupOutcome='DELETED'|'ARCHIVED'|'PRESENT'|'FAILED'|'UNCERTAIN';
+export type ChatAction='CREATE_CHAT'|'FIND_CHAT'|'PREPARE_DRAFT'|'SUBMIT_PROMPT'|'RECONCILE_SUBMISSION'|'WAIT_RESPONSE'|'CAPTURE_RESPONSE'|'READ_LAST_MESSAGE';
 export interface CleanupCommand {
   commandId:string;workflowId:string;cleanupOperationId:string;ownerClientId:string;
   agentId:string;conversationId:string;ownershipEpoch:number;conversationUrl:string;operation:'ARCHIVE'|'DELETE';
@@ -119,7 +120,7 @@ export interface WorkerServerPort {
   poll(client: ClientIdentity, activeConversationIds: readonly string[]): Promise<PromptCommand[]>;
   chatState(client:ClientIdentity,workflowId:string,conversationId:string):Promise<Record<string,unknown>>;
   authorize(client: ClientIdentity, command: PromptCommand, action: 'submit'|'observe'): Promise<DispatchGrant>;
-  chatAction(client:ClientIdentity,command:PromptCommand,action:'CREATE_CHAT'|'FIND_CHAT'|'PREPARE_DRAFT'|'SUBMIT_PROMPT'|'RECONCILE_SUBMISSION'|'WAIT_RESPONSE'|'CAPTURE_RESPONSE'|'READ_LAST_MESSAGE',observation:Record<string,unknown>,key:string):Promise<void>;
+  chatAction(client:ClientIdentity,command:PromptCommand,observation:Record<string,unknown>,key:string):Promise<ChatAction>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;
   storeResponse(client: ClientIdentity, command: PromptCommand, capture: RawCapture, key: string): Promise<ResponseReceipt>;

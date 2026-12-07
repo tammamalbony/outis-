@@ -161,6 +161,43 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(restored["payload"]["initializationPrompt"], payload["initializationPrompt"])
         self.assertEqual(restored["payload"]["readinessPrompt"], ready)
 
+    def test_chat_action_is_server_selected_and_idempotently_replayed(self):
+        workflow = self.upload()["workflowId"]
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["workflowId"] == workflow and c["kind"] == "PREPARE_TASK_LIST")
+        payload = command["payload"]
+        correlation = {key: payload[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        prompt = self.mutate(workflow, "record", kind="PROMPT", content=payload["initializationPrompt"]["body"],
+                             stage="A_INITIALIZE", correlation=correlation)
+        common = {"workflowId": workflow, "agentId": payload["agentId"],
+                  "conversationId": payload["conversationId"], "ownershipEpoch": payload["ownershipEpoch"],
+                  "promptId": prompt["ref"], "expectedVersion": self.status(workflow)["version"]}
+
+        def request(observation, key):
+            return self.call(self.desktop, "chat_action", {**common, "observation": observation, "idempotencyKey": key})
+
+        create_key = self.key()
+        create = request({"chatPresent": False}, create_key)
+        self.assertEqual(create["nextAction"], "CREATE_CHAT")
+        self.assertEqual(request({"chatPresent": False}, create_key)["actionId"], create["actionId"])
+
+        prepare = request({"chatPresent": True, "freshChat": True, "idle": True, "composerEmpty": True}, self.key())
+        self.assertEqual(prepare["nextAction"], "PREPARE_DRAFT")
+        submit_key = self.key()
+        submit_observation = {"chatPresent": True, "freshChat": True, "idle": True,
+                              "draftFingerprint": prompt["fingerprint"]}
+        submit = request(submit_observation, submit_key)
+        self.assertEqual(submit["nextAction"], "SUBMIT_PROMPT")
+        self.assertEqual(request(submit_observation, submit_key)["actionId"], submit["actionId"])
+        with self.assertRaisesRegex(v2.Rejected, "Key reused"):
+            request({"chatPresent": True, "freshChat": True, "idle": True, "composerEmpty": True}, submit_key)
+        response_fp = v2.digest("stable response")
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_prompts SET state='RECONCILING' WHERE id=?", (prompt["ref"],))
+        reconcile = request({"identityMatched": True, "idle": True, "lastPromptFingerprint": prompt["fingerprint"],
+                             "responseStable": True, "responseFingerprint": response_fp}, self.key())
+        self.assertEqual(reconcile["nextAction"], "CAPTURE_RESPONSE")
+
     def test_a0_readiness_is_server_supplied(self):
         body = {"agentId": "agent", "conversationId": "chat", "promptProtocol": {"conversationTitle": "A0 chat"}}
         ready = v2.readiness_prompt("workflow", "INITIALIZE_A0", body)

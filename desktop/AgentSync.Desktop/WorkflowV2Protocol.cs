@@ -233,22 +233,23 @@ internal sealed class WorkflowV2Protocol
                 expectedVersion = evidence.Version, idempotencyKey = key }, ct);
     }
 
-    internal async Task AuthorizeChatActionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
-        string action, object observation, CancellationToken ct)
+    internal async Task<string> AuthorizeChatActionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        object observation, CancellationToken ct)
     {
         Match(checkpoint, owned);
         var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
         if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
             throw new IOException("Server workflow version is unavailable for chat action authorization.");
+        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(observation));
         var result = await client.CallAsync("chat_action", new
         {
             workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
             ownershipEpoch = owned.OwnershipEpoch, promptId = checkpoint.Command.PromptId, observation,
-            expectedVersion, idempotencyKey = Guid.NewGuid().ToString("N")
+            expectedVersion, idempotencyKey = requestKey
         }, ct);
-        if (WorkflowV2Client.RequiredString(result, "nextAction") != action ||
-            WorkflowV2Client.RequiredString(result, "promptFingerprint") != checkpoint.Command.Fingerprint)
-            throw new IOException("Server chat action authorization did not match the exact prompt.");
+        if (WorkflowV2Client.RequiredString(result, "promptFingerprint") != checkpoint.Command.Fingerprint)
+            throw new IOException("Server chat action did not match the exact prompt.");
+        return WorkflowV2Client.RequiredString(result, "nextAction");
     }
 
     internal async Task<JsonElement> PersistCapturedResponseAsync(DesktopPromptCheckpoint checkpoint,

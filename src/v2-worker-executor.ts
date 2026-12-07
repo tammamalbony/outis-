@@ -120,7 +120,9 @@ export class WorkerExecutor {
       };
       if(j.phase==='PREPARED'){
         await authorize('submit');
-        await this.server.chatAction(client,c,c.stage==='A_INITIALIZE'?'CREATE_CHAT':'FIND_CHAT',{},c.promptId+':chat-open');
+        const action=await this.server.chatAction(client,c,{chatPresent:c.stage!=='A_INITIALIZE'},c.promptId+':chat-open');
+        if(action!==(c.stage==='A_INITIALIZE'?'CREATE_CHAT':'FIND_CHAT'))
+          throw new Error('Server did not authorize the expected chat acquisition action.');
         // Persist local opening intent before creating or reopening the tab.
         if(!j.intendedAt){j.intendedAt=new Date().toISOString();await save();}
         j.phase='OPENING';await save();
@@ -140,10 +142,19 @@ export class WorkerExecutor {
           await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
         }
         if(sameText(page.latestUser,c.prompt)) {await report('Prompt is already present without recorded attempt; manual reconciliation required.');return;}
-        await this.server.chatAction(client,c,'PREPARE_DRAFT',{chatPresent:true,identityMatched:true,idle:true,composerEmpty:true},c.promptId+':draft');
-        const draft=await this.browser.prepareDraft(c,j.tabId!,j.url!);
+        const next=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,
+          composerEmpty:!page.draft,...(page.draftFingerprint?{draftFingerprint:page.draftFingerprint}:{})},c.promptId+':draft-decision');
+        if(next==='PREPARE_DRAFT'){
+          const draft=await this.browser.prepareDraft(c,j.tabId!,j.url!);
+          if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
+        }else if(next!=='SUBMIT_PROMPT'){
+          if(next==='RECONCILE_SUBMISSION') {await report('Server requested submission reconciliation; no send was attempted.');return;}
+          throw new Error('Server did not authorize prompt preparation.');
+        }
+        const draft=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
-        await this.server.chatAction(client,c,'SUBMIT_PROMPT',{chatPresent:true,identityMatched:true,idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send');
+        const send=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send-decision');
+        if(send!=='SUBMIT_PROMPT')throw new Error('Server did not authorize prompt submission.');
         await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt??new Date().toISOString()},c.promptId+':intent');
         j.baselineUserId=page.latestUserId;
         // Save before any click; after a crash we never automatically resend.
@@ -159,7 +170,11 @@ export class WorkerExecutor {
         j.tabId=page.tabId;await save();
         const identityMatched=j.url===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(j.url);
         if(!identityMatched){await report('Observed chat identity changed while waiting for the response.');return;}
-        await this.server.chatAction(client,c,'WAIT_RESPONSE',{identityMatched:true},c.promptId+':wait');
+        const next=await this.server.chatAction(client,c,{identityMatched,
+          ...(sameText(page.latestUser,c.prompt)?{lastPromptFingerprint:c.promptFingerprint}:{}),
+          responseStable:page.complete&&page.state==='IDLE'},c.promptId+':wait-decision');
+        if(next==='RECONCILE_SUBMISSION'){await report('Server requested submission reconciliation; no prompt was resent.');return;}
+        if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response monitoring.');
         if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
         if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
           if(j.candidate){delete j.candidate;await save();}
@@ -183,8 +198,9 @@ export class WorkerExecutor {
           j.phase='CONFIRMED';await save();
         }
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
-        await this.server.chatAction(client,c,'CAPTURE_RESPONSE',{identityMatched:true,idle:true,responseStable:true,
-          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture');
+        const captureAction=await this.server.chatAction(client,c,{identityMatched,idle:true,responseStable:true,
+          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture-decision');
+        if(captureAction!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response capture.');
         j.phase='CAPTURED';await save();
       }
       if(j.phase==='CAPTURED'){
