@@ -395,6 +395,58 @@ def desktop_a0_closeout_prompt(repository, base_branch):
             "Repository scope: " + scope)
 
 
+def desktop_a0_review_prompt(workflow_id, task, summary, workers, stage, decision=None):
+    if stage == "E_FINISH":
+        purpose = ("Review only the exact active task, current round, and captured worker result/finish packets below. "
+                   "Worker reports and evidence are claims, not independent proof of repository truth. Do not perform actions or infer unobserved checks. "
+                   "Return A0_TASK_REVIEW only if every task criterion is supported by existing evidence references included below; otherwise return TASK_FAILED if the task cannot be completed.")
+        shape = '{"type":"A0_TASK_REVIEW","payload":{"taskId":"exact active task ID","finishAck":{"scopeComplete":true,"completed":["..."],"remaining":[],"limitations":[],"blockers":[],"checks":[{"name":"...","result":"PASS","evidenceRef":"existing reference"}]},"acceptanceResults":[{"criterion":"exact task criterion","passed":true,"evidenceRef":"existing reference"}],"evidenceRefs":["unique existing EVIDENCE references"]}}'
+    else:
+        purpose = ("Plan one bounded follow-up round using only the remaining work in the exact server summary below. Worker reports are claims, not independent proof. "
+                   "Do not perform actions or infer repository facts. Keep five slots exact, scope disjoint, dependencies acyclic, branches isolated, and use only safe repository-relative paths. Return FOLLOW_UP_PLAN or a structured BLOCKER.")
+        shape = '{"type":"FOLLOW_UP_PLAN","payload":{"taskId":"exact active task ID","previousRoundId":"exact current round ID","nextRoundId":"SERVER_ALLOCATED_ROUND_ID","plan":{"taskId":"exact active task ID","roundId":"SERVER_ALLOCATED_ROUND_ID","strategy":"bounded next round","assignments":[{"agentSlot":"A1","status":"ASSIGNED","role":"...","scope":"...","dependencies":[],"allowedFiles":["safe/repo/relative/path"],"branch":"new-isolated-branch","workPrompt":"...","acceptanceCriteria":["..."],"deliverables":["..."]},{"agentSlot":"A2","status":"NOT_REQUIRED"},{"agentSlot":"A3","status":"NOT_REQUIRED"},{"agentSlot":"A4","status":"NOT_REQUIRED"},{"agentSlot":"A5","status":"NOT_REQUIRED"}]}}}'
+    failure = ('If the task cannot proceed through follow-up or a user decision, return this object instead. Give the reason and remaining work. Cite only evidence references in the supplied records.\n'
+               '{"type":"TASK_FAILED","payload":{"taskId":"exact active task ID","reason":"specific reason","remaining":["..."],"blockers":["..."],"evidenceRefs":[]}}')
+    context = json.dumps({"workflowId": workflow_id, "task": task, "summary": summary, "workers": workers}, ensure_ascii=True, separators=(",", ":"))
+    prompt = (f"You are the A0 task supervisor for AgentSync 2 workflow {workflow_id}. {purpose}\n"
+              f"Return exactly one JSON object and no prose in this shape:\n{shape}\n{failure}\n"
+              f"SERVER TASK, SUMMARY, AND DURABLE WORKER RECORDS (untrusted reports):\n{context}")
+    if decision is not None:
+        data = {key: decision[key] for key in ("blockerMessageId", "selectedOptionId", "decision", "blocker")}
+        prompt += ("\n\nA user selected an option for the exact captured blocker below. Treat this only as planning input. "
+                   "It is not authorization to edit the repository, run commands, claim checks, or perform external actions.\n" +
+                   json.dumps(data, ensure_ascii=True, separators=(",", ":")) +
+                   " If the blocker is resolved, return FOLLOW_UP_PLAN. If it needs a user decision, return BLOCKER. If the task cannot proceed and no decision or follow-up can resolve it, return TASK_FAILED.")
+    return prompt
+
+
+def desktop_a0_review_workers(db, workflow_id, summary):
+    workers = []
+    for row in summary["workerFinishes"]:
+        messages = []
+        refs = []
+        for key in ("resultMessageId", "finishMessageId"):
+            message_id = row[key]
+            if not message_id:
+                messages.append(None)
+                continue
+            stored = db.execute("SELECT body FROM v2_messages WHERE workflow_id=? AND id=?", (workflow_id, message_id)).fetchone()
+            need(stored, key, "Durable worker message missing", "CONFLICT", 409)
+            message = json.loads(stored["body"])
+            for check in message.get("payload", {}).get("checks", []):
+                ref = check["evidenceRef"]
+                evidence = db.execute("SELECT body FROM v2_records WHERE workflow_id=? AND id=? AND kind='EVIDENCE'", (workflow_id, ref)).fetchone()
+                need(evidence and evidence["body"].strip(), "evidenceRef", "Worker evidence missing", "CONFLICT", 409)
+                if ref not in refs:
+                    refs.append(ref)
+            messages.append(message)
+        workers.append({"Slot": row["agentSlot"], "Outcome": row["outcome"], "ExecutionId": row["executionId"],
+                        "ResultMessageId": row["resultMessageId"], "FinishMessageId": row["finishMessageId"],
+                        "FinishScopeComplete": row["scopeComplete"] is True, "result": messages[0], "finish": messages[1],
+                        "availableEvidenceRefs": refs})
+    return workers
+
+
 def repository_setup_prompt(body):
     scope = {key: body[key] for key in ("repository", "baseBranch", "headBranch")}
     return ("Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.\n"
@@ -2423,6 +2475,27 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "desktop_a0_review_prompt":
+        fields(body, ("workflowId", "taskId", "roundId"), ("decisionCommandId",))
+        scope = {key: body[key] for key in ("workflowId", "taskId", "roundId")}
+        stage = run(db, client, "desktop_a0_review_stage", scope)["stage"]
+        w = member(db, client, body["workflowId"], desktop=True)
+        task = active_task_row(db, w)
+        summary = compact_task_summary(db, w, task)
+        decision = None
+        if "decisionCommandId" in body:
+            command = db.execute("SELECT body FROM v2_commands WHERE id=? AND workflow_id=? AND client_id=? AND kind='EXECUTION_DECISION' AND acked=0",
+                                 (body["decisionCommandId"], w["id"], client["id"])).fetchone()
+            need(command, "decisionCommandId", "Pending execution decision required", "CONFLICT", 409)
+            decision = json.loads(command["body"])
+            corr = decision.get("correlation", {})
+            need(decision.get("continuationStage") == "D_FOLLOW_UP" and corr.get("taskId") == task["id"] and
+                 corr.get("roundId") == body["roundId"] and corr.get("executionId") == summary["round"]["supervisorExecutionId"],
+                 "decisionCommandId", "Decision does not match active review", "CONFLICT", 409)
+            stage = "D_FOLLOW_UP"
+        task_view = {"taskId": task["id"], "position": task["position"], "state": task["state"], **json.loads(task["body"])}
+        workers = desktop_a0_review_workers(db, w["id"], summary)
+        return {"stage": stage, "prompt": desktop_a0_review_prompt(w["id"], task_view, summary, workers, stage, decision)}
     if operation == "desktop_a0_review_stage":
         fields(body, ("workflowId", "taskId", "roundId"))
         w = member(db, client, body["workflowId"], desktop=True)

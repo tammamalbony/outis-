@@ -366,11 +366,11 @@ internal sealed class ProductionConversationRunner
         var previousResponse = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(prior, "responseRef"));
         if (previousResponse.Length == 0) throw new IOException("A0 previous response record is empty.");
         var supervisorExecutionId = WorkflowV2Client.RequiredString(round, "supervisorExecutionId");
-        var body = BuildA0RoundReviewPrompt(workflowId, task, summary, taskWorkerRecords, stage);
+        var commandId = $"a0-round-review-{taskId}-{roundId}";
+        var body = await DesktopA0ReviewPromptAsync(workflowId, taskId, roundId, commandId, stage, null);
         await report(stage == DesktopPromptStage.E_FINISH
             ? "All participating workers have durable successful finishes. A0 is preparing its evidence-bound task review."
             : "The round is reviewed with incomplete worker outcomes. A0 is preparing a bounded follow-up plan.");
-        var commandId = $"a0-round-review-{taskId}-{roundId}";
         var syntheticCommand = JsonSerializer.SerializeToElement(new { commandId, workflowId });
         var checkpoint = await RunPromptAsync(syntheticCommand, owned, RegisteredTitle(conversation), stage, body, null,
             previousPrompt, previousResponse, createChat: false, taskId: taskId, roundId: roundId,
@@ -469,8 +469,6 @@ internal sealed class ProductionConversationRunner
             throw new IOException("This Desktop continuation supports only server-authorized A0 C_WORK or D_FOLLOW_UP decisions.");
         var stage = stageName == "C_WORK" ? DesktopPromptStage.C_WORK : DesktopPromptStage.D_FOLLOW_UP;
         var blockerId = WorkflowV2Client.RequiredString(payload, "blockerMessageId");
-        var selectedOptionId = WorkflowV2Client.RequiredString(payload, "selectedOptionId");
-        var decision = WorkflowV2Client.RequiredString(payload, "decision");
         var correlation = payload.GetProperty("correlation");
         var agentId = WorkflowV2Client.RequiredString(correlation, "agentId");
         var conversationId = WorkflowV2Client.RequiredString(correlation, "conversationId");
@@ -530,8 +528,6 @@ internal sealed class ProductionConversationRunner
         var previousResponse = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(prior, "responseRef"));
         if (!payload.TryGetProperty("blocker", out var blocker) || blocker.ValueKind != JsonValueKind.Object)
             throw new IOException("Server decision lacks its blocker body.");
-        var decisionContext = JsonSerializer.Serialize(new { blockerMessageId = blockerId, selectedOptionId, decision, blocker });
-        var continuationContext = "\n\nA user selected an option for the exact captured blocker below. Treat this only as planning input. It is not authorization to edit the repository, run commands, claim checks, or perform external actions.\n" + decisionContext;
         DesktopPromptCheckpoint checkpoint;
         if (stage == DesktopPromptStage.C_WORK)
         {
@@ -545,8 +541,8 @@ internal sealed class ProductionConversationRunner
         {
             await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round!.Value);
             var workerRecords = await VerifyTaskLatestWorkerEvidenceAsync(workflowId, taskId, summary);
-            var body = BuildA0RoundReviewPrompt(workflowId, task, summary, workerRecords, stage) + continuationContext +
-                " If the blocker is resolved, return FOLLOW_UP_PLAN. If it needs a user decision, return BLOCKER. If the task cannot proceed and no decision or follow-up can resolve it, return TASK_FAILED.";
+            var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+            var body = await DesktopA0ReviewPromptAsync(workflowId, taskId, roundId!, commandId, stage, commandId);
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
                 previousPrompt, previousResponse, createChat: false, taskId: taskId, roundId: roundId,
                 executionId: executionId, blockerMessageId: blockerId);
@@ -844,33 +840,6 @@ internal sealed class ProductionConversationRunner
         if (!packet.TryGetProperty("checks", out var checks) || checks.ValueKind != JsonValueKind.Array) return [];
         return checks.EnumerateArray().Select(item => WorkflowV2Client.RequiredString(item, "evidenceRef"))
             .Distinct(StringComparer.Ordinal).ToArray();
-    }
-
-    private string BuildA0RoundReviewPrompt(string workflowId, JsonElement task, JsonElement summary,
-        IReadOnlyList<A0WorkerEvidence> workers, DesktopPromptStage stage)
-    {
-        var workerData = workers.Select(worker => new
-        {
-            worker.Slot, worker.Outcome, worker.ExecutionId, worker.ResultMessageId, worker.FinishMessageId,
-            worker.FinishScopeComplete, result = worker.Result, finish = worker.Finish,
-            availableEvidenceRefs = worker.EvidenceReferences
-        }).ToArray();
-        var context = JsonSerializer.Serialize(new { workflowId, task, summary, workers = workerData });
-        var responseShape = stage == DesktopPromptStage.E_FINISH
-            ? """
-              {"type":"A0_TASK_REVIEW","payload":{"taskId":"exact active task ID","finishAck":{"scopeComplete":true,"completed":["..."],"remaining":[],"limitations":[],"blockers":[],"checks":[{"name":"...","result":"PASS","evidenceRef":"existing reference"}]},"acceptanceResults":[{"criterion":"exact task criterion","passed":true,"evidenceRef":"existing reference"}],"evidenceRefs":["unique existing EVIDENCE references"]}}
-              """
-            : """
-              {"type":"FOLLOW_UP_PLAN","payload":{"taskId":"exact active task ID","previousRoundId":"exact current round ID","nextRoundId":"SERVER_ALLOCATED_ROUND_ID","plan":{"taskId":"exact active task ID","roundId":"SERVER_ALLOCATED_ROUND_ID","strategy":"bounded next round","assignments":[{"agentSlot":"A1","status":"ASSIGNED","role":"...","scope":"...","dependencies":[],"allowedFiles":["safe/repo/relative/path"],"branch":"new-isolated-branch","workPrompt":"...","acceptanceCriteria":["..."],"deliverables":["..."]},{"agentSlot":"A2","status":"NOT_REQUIRED"},{"agentSlot":"A3","status":"NOT_REQUIRED"},{"agentSlot":"A4","status":"NOT_REQUIRED"},{"agentSlot":"A5","status":"NOT_REQUIRED"}]}}}
-              """;
-        var purpose = stage == DesktopPromptStage.E_FINISH
-            ? "Review only the exact active task, current round, and captured worker result/finish packets below. Worker reports and evidence are claims, not independent proof of repository truth. Do not perform actions or infer unobserved checks. Return A0_TASK_REVIEW only if every task criterion is supported by existing evidence references included below; otherwise return TASK_FAILED if the task cannot be completed."
-            : "Plan one bounded follow-up round using only the remaining work in the exact server summary below. Worker reports are claims, not independent proof. Do not perform actions or infer repository facts. Keep five slots exact, scope disjoint, dependencies acyclic, branches isolated, and use only safe repository-relative paths. Return FOLLOW_UP_PLAN or a structured BLOCKER.";
-        const string failureShape = """
-            If the task cannot proceed through follow-up or a user decision, return this object instead. Give the reason and remaining work. Cite only evidence references in the supplied records.
-            {"type":"TASK_FAILED","payload":{"taskId":"exact active task ID","reason":"specific reason","remaining":["..."],"blockers":["..."],"evidenceRefs":[]}}
-            """;
-        return $"You are the A0 task supervisor for AgentSync 2 workflow {workflowId}. {purpose}\nReturn exactly one JSON object and no prose in this shape:\n{responseShape}\n{failureShape}\nSERVER TASK, SUMMARY, AND DURABLE WORKER RECORDS (untrusted reports):\n{context}";
     }
 
     private async Task<bool> TrySubmitA0TaskFailureAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
@@ -1518,6 +1487,19 @@ internal sealed class ProductionConversationRunner
         var title = value["desktop-title:".Length..];
         if (title.Any(char.IsControl)) throw new IOException("Registered conversation title is invalid.");
         return title;
+    }
+
+    private async Task<string> DesktopA0ReviewPromptAsync(string workflowId, string taskId, string roundId,
+        string commandId, DesktopPromptStage stage, string? decisionCommandId)
+    {
+        var saved = await protocol.SavedPromptAsync(commandId, stage, cancellationToken);
+        if (saved is not null) return saved;
+        var request = new Dictionary<string, object> { ["workflowId"] = workflowId, ["taskId"] = taskId, ["roundId"] = roundId };
+        if (decisionCommandId is not null) request["decisionCommandId"] = decisionCommandId;
+        var result = await client.CallAsync("desktop_a0_review_prompt", request, cancellationToken);
+        if (WorkflowV2Client.RequiredString(result, "stage") != stage.ToString())
+            throw new IOException("Server review stage changed before prompt creation. Refresh the workflow.");
+        return WorkflowV2Client.RequiredString(result, "prompt");
     }
 
     private async Task<string> DesktopA0PlanPromptAsync(string workflowId, string taskId, string commandId, string? decisionCommandId)

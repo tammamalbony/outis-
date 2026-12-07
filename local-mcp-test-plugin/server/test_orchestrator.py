@@ -1335,6 +1335,34 @@ class FoundationTests(unittest.TestCase):
                                         (wid,)).fetchall(), [("FAILED",), ("PENDING",)])
             self.assertEqual(db.execute("SELECT state FROM v2_rounds WHERE id=?", (rid,)).fetchone(), ("FAILED",))
 
+    def test_a0_review_prompt_uses_exact_recorded_blocker_decision(self):
+        wid, _, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        plan = self.message(wid, "EXECUTION_PLAN", {"taskId": task["taskId"], "roundId": rid,
+                            "strategy": "Fixture", "assignments": assignments}, pc)
+        a0.update(roundId=rid, executionId=plan["supervisorExecutionId"])
+        blocker = {"question": "Which approach?", "why": "Need a decision.",
+                   "options": [{"optionId": "one", "label": "One", "consequence": "First"},
+                               {"optionId": "two", "label": "Two", "consequence": "Second"}],
+                   "recommendedOptionId": "one", "blockedScope": ["review"], "partialWork": "MUST_PAUSE"}
+        review = self.capture(wid, a0, "D_FOLLOW_UP")
+        raised = self.message(wid, "BLOCKER", blocker, review)
+        self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
+                     "selectedOptionId": "one", "decision": "Use one"})
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["kind"] == "EXECUTION_DECISION")
+        request = {"workflowId": wid, "taskId": task["taskId"], "roundId": rid,
+                   "decisionCommandId": command["commandId"]}
+        result = self.call(self.desktop, "desktop_a0_review_prompt", request)
+        self.assertEqual(result["stage"], "D_FOLLOW_UP")
+        self.assertIn('"selectedOptionId":"one"', result["prompt"])
+        self.assertIn('"decision":"Use one"', result["prompt"])
+        self.assertIn('"type":"FOLLOW_UP_PLAN"', result["prompt"])
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_prompt", {**request, "roundId": "other"})
+
     def test_dependency_round_and_verified_ordered_cursor(self):
         wid, accepted, a0, task = self.prepare_two_tasks()
         pc = self.capture(wid, a0, "C_WORK")
@@ -1423,6 +1451,14 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(finishes["A3"]["resultMessageId"])
         review_request = {"workflowId": wid, "taskId": task["taskId"], "roundId": rid2}
         self.assertEqual(self.call(self.desktop, "desktop_a0_review_stage", review_request)["stage"], "E_FINISH")
+        review_prompt = self.call(self.desktop, "desktop_a0_review_prompt", review_request)
+        self.assertEqual(review_prompt["stage"], "E_FINISH")
+        self.assertIn('"type":"A0_TASK_REVIEW"', review_prompt["prompt"])
+        self.assertIn(finish_ids[0], review_prompt["prompt"])
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_prompt", {**review_request, "decisionCommandId": "not-a-decision"})
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "desktop_a0_review_prompt", review_request)
         with self.assertRaises(v2.Rejected):
             self.call(self.extension, "desktop_a0_review_stage", review_request)
         with self.assertRaises(v2.Rejected):
@@ -1434,6 +1470,9 @@ class FoundationTests(unittest.TestCase):
             db.execute("UPDATE v2_executions SET result_body=?,finish_message_id=NULL WHERE id=?", (v2.encoded(result_body), wc["executionId"]))
             db.commit()
         self.assertEqual(self.call(self.desktop, "desktop_a0_review_stage", review_request)["stage"], "D_FOLLOW_UP")
+        followup = self.call(self.desktop, "desktop_a0_review_prompt", review_request)
+        self.assertEqual(followup["stage"], "D_FOLLOW_UP")
+        self.assertIn('"type":"FOLLOW_UP_PLAN"', followup["prompt"])
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_executions SET result_body=? WHERE id=?", (original[0], wc["executionId"]))
             db.commit()
