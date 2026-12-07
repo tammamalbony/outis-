@@ -421,30 +421,71 @@ def desktop_a0_review_prompt(workflow_id, task, summary, workers, stage, decisio
 
 
 def desktop_a0_review_workers(db, workflow_id, summary):
-    workers = []
-    for row in summary["workerFinishes"]:
+    def verify(row, round_id, require_result):
+        slot, outcome = row["agentSlot"], row["outcome"]
+        need(slot in WORKER_SLOTS and outcome in ("WORK_COMPLETE", "FOLLOW_UP_REQUIRED", "BLOCKED", "FAILED", "CANCELLED", "PENDING"),
+             "roundId", "Invalid worker summary", "CONFLICT", 409)
+        need(not require_result or row.get("resultMessageId"), "roundId", "Round worker result missing", "CONFLICT", 409)
+        need(row.get("resultMessageId") or outcome == "PENDING", "roundId", "Worker result missing", "CONFLICT", 409)
+        need(outcome != "WORK_COMPLETE" or row.get("finishMessageId"), "roundId", "Worker finish missing", "CONFLICT", 409)
+        need(not row.get("finishMessageId") or row.get("resultMessageId"), "roundId", "Worker finish lacks result", "CONFLICT", 409)
+        sources = row.get("sourceResponses")
+        need(isinstance(sources, list) and len(sources) <= 5, "roundId", "Worker response references missing", "CONFLICT", 409)
         messages = []
         refs = []
-        for key in ("resultMessageId", "finishMessageId"):
-            message_id = row[key]
+        for key, kind, stages in (("resultMessageId", "WORKER_RESULT", ("C_WORK", "D_FOLLOW_UP")),
+                                  ("finishMessageId", "FINISH_ACK", ("E_FINISH",))):
+            message_id = row.get(key)
             if not message_id:
                 messages.append(None)
                 continue
             stored = db.execute("SELECT body FROM v2_messages WHERE workflow_id=? AND id=?", (workflow_id, message_id)).fetchone()
             need(stored, key, "Durable worker message missing", "CONFLICT", 409)
             message = json.loads(stored["body"])
-            for check in message.get("payload", {}).get("checks", []):
+            corr, payload = message.get("correlation", {}), message.get("payload", {})
+            need(message.get("messageId") == message_id and message.get("workflowId") == workflow_id and
+                 message.get("type") == kind and message.get("actor", {}).get("kind") == "EXTENSION" and
+                 corr.get("taskId") == summary["task"]["taskId"] and corr.get("roundId") == round_id and
+                 corr.get("executionId") == row["executionId"] and corr.get("agentId") == row["agentId"] and
+                 isinstance(corr.get("conversationId"), str) and corr["conversationId"].strip() and
+                 type(corr.get("ownershipEpoch")) is int and corr["ownershipEpoch"] > 0 and isinstance(payload, dict),
+                 key, "Worker message correlation mismatch", "CONFLICT", 409)
+            source = next((s for s in sources if s.get("promptId") == corr.get("promptId") and s.get("stage") in stages), None)
+            need(source, key, "Worker captured response reference missing", "CONFLICT", 409)
+            prompt = db.execute("SELECT body FROM v2_prompts WHERE workflow_id=? AND id=?", (workflow_id, source["promptId"])).fetchone()
+            response = db.execute("SELECT body FROM v2_responses WHERE workflow_id=? AND id=?", (workflow_id, source["responseRef"])).fetchone()
+            need(prompt and prompt["body"].strip() and response and response["body"].strip(), key,
+                 "Worker prompt or response missing", "CONFLICT", 409)
+            if kind == "WORKER_RESULT":
+                need(payload.get("agentSlot") == slot and payload.get("outcome") == outcome,
+                     key, "Worker result differs from summary", "CONFLICT", 409)
+            else:
+                need(payload.get("agentId") == row["agentId"] and payload.get("executionId") == row["executionId"] and
+                     type(payload.get("scopeComplete")) is bool and
+                     ("scopeComplete" not in row or payload["scopeComplete"] == row["scopeComplete"]),
+                     key, "Worker finish differs from summary", "CONFLICT", 409)
+            for check in payload.get("checks", []):
                 ref = check["evidenceRef"]
                 evidence = db.execute("SELECT body FROM v2_records WHERE workflow_id=? AND id=? AND kind='EVIDENCE'", (workflow_id, ref)).fetchone()
                 need(evidence and evidence["body"].strip(), "evidenceRef", "Worker evidence missing", "CONFLICT", 409)
                 if ref not in refs:
                     refs.append(ref)
             messages.append(message)
-        workers.append({"Slot": row["agentSlot"], "Outcome": row["outcome"], "ExecutionId": row["executionId"],
-                        "ResultMessageId": row["resultMessageId"], "FinishMessageId": row["finishMessageId"],
-                        "FinishScopeComplete": row["scopeComplete"] is True, "result": messages[0], "finish": messages[1],
-                        "availableEvidenceRefs": refs})
-    return workers
+        need(row.get("finishMessageId") or row.get("scopeComplete") is None,
+             "roundId", "Finish status without finish message", "CONFLICT", 409)
+        return {"Slot": slot, "Outcome": outcome, "ExecutionId": row["executionId"],
+                "ResultMessageId": row.get("resultMessageId"), "FinishMessageId": row.get("finishMessageId"),
+                "FinishScopeComplete": row.get("scopeComplete") is True, "result": messages[0], "finish": messages[1],
+                "availableEvidenceRefs": refs}
+    round_view = summary["round"]
+    need(len(round_view["outcomes"]) == 5, "roundId", "Full worker round required", "CONFLICT", 409)
+    for row in round_view["outcomes"]:
+        if row["outcome"] != "NOT_REQUIRED":
+            verify(row, round_view["roundId"], True)
+    rows = summary["workerFinishes"]
+    need(len(rows) <= 5 and len({row["agentSlot"] for row in rows}) == len(rows),
+         "roundId", "Invalid task worker set", "CONFLICT", 409)
+    return [verify(row, row["roundId"], False) for row in rows]
 
 
 def repository_setup_prompt(body):
@@ -2475,6 +2516,11 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "desktop_a0_review_workers":
+        fields(body, ("workflowId", "taskId", "roundId"))
+        run(db, client, "desktop_a0_review_stage", body)
+        w = member(db, client, body["workflowId"], desktop=True)
+        return {"workers": desktop_a0_review_workers(db, w["id"], compact_task_summary(db, w, active_task_row(db, w)))}
     if operation == "desktop_a0_review_prompt":
         fields(body, ("workflowId", "taskId", "roundId"), ("decisionCommandId",))
         scope = {key: body[key] for key in ("workflowId", "taskId", "roundId")}

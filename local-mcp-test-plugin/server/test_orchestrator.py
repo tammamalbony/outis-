@@ -1455,6 +1455,27 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(review_prompt["stage"], "E_FINISH")
         self.assertIn('"type":"A0_TASK_REVIEW"', review_prompt["prompt"])
         self.assertIn(finish_ids[0], review_prompt["prompt"])
+        verified = self.call(self.desktop, "desktop_a0_review_workers", review_request)["workers"]
+        self.assertEqual({row["Slot"] for row in verified}, {"A1", "A2", "A3"})
+        with closing(sqlite3.connect(self.path)) as db:
+            message_id = finishes["A3"]["resultMessageId"]
+            original_message = db.execute("SELECT body FROM v2_messages WHERE id=?", (message_id,)).fetchone()[0]
+            tampered = json.loads(original_message)
+            tampered["correlation"]["promptId"] = "wrong-prompt"
+            db.execute("UPDATE v2_messages SET body=? WHERE id=?", (v2.encoded(tampered), message_id))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_workers", review_request)
+        with closing(sqlite3.connect(self.path)) as db:
+            tampered = json.loads(original_message)
+            tampered["payload"]["checks"] = [{"name": "fixture", "result": "PASS", "evidenceRef": "missing-evidence"}]
+            db.execute("UPDATE v2_messages SET body=? WHERE id=?", (v2.encoded(tampered), message_id))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_workers", review_request)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_messages SET body=? WHERE id=?", (original_message, message_id))
+            db.commit()
         with self.assertRaises(v2.Rejected):
             self.call(self.desktop, "desktop_a0_review_prompt", {**review_request, "decisionCommandId": "not-a-decision"})
         with self.assertRaises(v2.Rejected):
@@ -1470,9 +1491,9 @@ class FoundationTests(unittest.TestCase):
             db.execute("UPDATE v2_executions SET result_body=?,finish_message_id=NULL WHERE id=?", (v2.encoded(result_body), wc["executionId"]))
             db.commit()
         self.assertEqual(self.call(self.desktop, "desktop_a0_review_stage", review_request)["stage"], "D_FOLLOW_UP")
-        followup = self.call(self.desktop, "desktop_a0_review_prompt", review_request)
-        self.assertEqual(followup["stage"], "D_FOLLOW_UP")
-        self.assertIn('"type":"FOLLOW_UP_PLAN"', followup["prompt"])
+        # A summary changed without the matching durable message is not trustworthy.
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_prompt", review_request)
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_executions SET result_body=? WHERE id=?", (original[0], wc["executionId"]))
             db.commit()
