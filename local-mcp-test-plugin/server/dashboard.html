@@ -225,7 +225,9 @@
         if (!response.ok) throw new Error(result.error || "Planning request rejected.");
         await refreshWorkflows();
         const label = {plan:"task planning", review:"round review", closeout:"repository closeout"}[action];
-        document.getElementById("workflowStatus").textContent = `A0 ${label} is queued for Desktop.`;
+        document.getElementById("workflowStatus").textContent = workflow.a0SubmissionUncertain
+          ? "Checking the existing A0 submission; the prompt will not be sent again."
+          : `A0 ${label} is queued for Desktop.`;
       } catch(error) {
         document.getElementById("workflowStatus").textContent = `Action not queued: ${error.message}. Refresh before retrying.`;
         for (const button of card.querySelectorAll("button")) button.disabled = false;
@@ -296,15 +298,15 @@
           ).join(" · ");
           card.append(heading, metadata, source, coordinator, agents, tasks);
           if (workflow.canQueueDesktopA0Plan) {
-            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Plan active task";
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent=workflow.a0SubmissionUncertain ? "Check A0 submission" : "Plan active task";
             button.addEventListener("click",()=>void queueA0Action(workflow,card,"plan")); card.append(button);
           }
           if (workflow.canQueueDesktopA0Review) {
-            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Review round";
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent=workflow.a0SubmissionUncertain ? "Check A0 submission" : "Review round";
             button.addEventListener("click",()=>void queueA0Action(workflow,card,"review")); card.append(button);
           }
           if (workflow.canQueueDesktopA0Closeout) {
-            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Repository closeout";
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent=workflow.a0SubmissionUncertain ? "Check A0 submission" : "Repository closeout";
             button.addEventListener("click",()=>void queueA0Action(workflow,card,"closeout")); card.append(button);
           }
           const controls = [];

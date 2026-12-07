@@ -800,6 +800,27 @@ internal sealed class ProductionConversationRunner
         var journal = Journal(owned);
         var checkpoint = journal.Open(desktopCommand);
 
+        var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
+        if (serverPromptState == "RECONCILING")
+        {
+            if (createChat || checkpoint.Phase is not (DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted))
+                throw new IOException("Uncertain submission does not match a durable existing-chat send intent. No resend is allowed.");
+            if (!await WaitForExistingTurnAsync(checkpoint, owned))
+                throw new IOException("The exact submitted prompt and stable response could not be confirmed. Submission remains uncertain.");
+            var evidence = await protocol.RecordEvidenceAsync(prompt.Reference + ":submission-reconciliation", owned.WorkflowId,
+                $"Observed the exact registered chat idle twice with an empty composer, the intended prompt fingerprint {checkpoint.Command.Fingerprint}, and the same new response. No prompt was sent during reconciliation.",
+                CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+            var receipt = await protocol.MessageAsync(prompt.Reference + ":submission-reconciliation", owned.WorkflowId, "RECOVERY_REPORT",
+                new { scope = "PROMPT", action = "SUBMISSION_CONFIRMED", outcome = "RECONCILED", evidenceRefs = new[] { evidence.Reference }, retryAllowed = false },
+                owned.Correlation(prompt.Reference, taskId, roundId, executionId, blockerMessageId),
+                CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+            if (WorkflowV2Client.RequiredString(receipt, "promptState") != "SUBMITTED" ||
+                !receipt.TryGetProperty("retryAllowed", out var retryAllowed) || retryAllowed.ValueKind != JsonValueKind.False)
+                throw new IOException("Server did not confirm the no-resend reconciliation.");
+            if (checkpoint.Phase == DesktopPromptPhase.SendIntended)
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
+        }
+
         if (checkpoint.Phase == DesktopPromptPhase.Prepared && createChat)
         {
             if (owned.Slot == "PLANNING")

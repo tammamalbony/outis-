@@ -1171,10 +1171,16 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(replay["commandId"], result["commandId"])
         self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, pc)
         view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
-        self.assertFalse(view["canQueueDesktopA0Plan"])
+        self.assertTrue(view["canQueueDesktopA0Plan"] and view["a0SubmissionUncertain"])
         self.assertFalse(any(item["commandId"] == result["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
-        with self.assertRaises(v2.Rejected):
-            v2.dashboard_queue_a0_plan(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        v2.dashboard_queue_a0_plan(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == result["commandId"])
+        self.assertEqual(command["payload"]["reconcilePromptId"], pc["promptId"])
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Exact registered idle chat and submitted prompt observed twice")
+        receipt = self.message(wid, "RECOVERY_REPORT", {"scope": "PROMPT", "action": "SUBMISSION_CONFIRMED", "outcome": "RECONCILED",
+                               "evidenceRefs": [evidence["ref"]], "retryAllowed": False}, pc)
+        self.assertEqual(receipt["promptState"], "SUBMITTED")
+        self.assertFalse(receipt["retryAllowed"])
         self.mutate(wid, "control", action="PAUSE")
         with self.assertRaises(v2.Rejected):
             v2.dashboard_queue_a0_plan(self.path, {**request, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
@@ -1475,10 +1481,11 @@ class FoundationTests(unittest.TestCase):
         self.message(wid, "PROMPT_SUBMISSION", submission, pc)
         self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, pc)
         view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
-        self.assertFalse(view["canQueueDesktopA0Closeout"])
+        self.assertTrue(view["canQueueDesktopA0Closeout"] and view["a0SubmissionUncertain"])
         self.assertFalse(any(item["commandId"] == queued["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
-        with self.assertRaises(v2.Rejected):
-            v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["payload"]["reconcilePromptId"], pc["promptId"])
 
     def test_server_closeout_packet_rejects_unverified_claims(self):
         payload = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
@@ -1539,10 +1546,11 @@ class FoundationTests(unittest.TestCase):
         self.message(wid, "PROMPT_SUBMISSION", submission, review)
         self.message(wid, "PROMPT_SUBMISSION", {**submission, "submissionState": "UNCERTAIN"}, review)
         view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
-        self.assertFalse(view["canQueueDesktopA0Review"])
+        self.assertTrue(view["canQueueDesktopA0Review"] and view["a0SubmissionUncertain"])
         self.assertFalse(any(item["commandId"] == queued["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
-        with self.assertRaises(v2.Rejected):
-            v2.dashboard_queue_a0_review(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        v2.dashboard_queue_a0_review(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["payload"]["reconcilePromptId"], review["promptId"])
 
     def test_server_accepts_a0_finish_review_failure(self):
         wid, _, a0, task = self.prepare_two_tasks()

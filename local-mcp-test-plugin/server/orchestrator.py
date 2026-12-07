@@ -2057,7 +2057,7 @@ def dashboard_a0_prompt_recoverable(db, w, owner, kind, task_id=None, round_id=N
     if len(active) != 1:
         return False
     prompt = active[0]
-    if (prompt["state"] == "RECONCILING" or prompt["conversation_id"] != owner["conversation_id"] or
+    if (prompt["conversation_id"] != owner["conversation_id"] or
         db.execute("SELECT 1 FROM v2_prompt_blocker WHERE prompt_id=?", (prompt["id"],)).fetchone()):
         return False
     if kind == "DESKTOP_A0_PLAN":
@@ -2076,6 +2076,12 @@ def dashboard_a0_prompt_recoverable(db, w, owner, kind, task_id=None, round_id=N
             (task_id is None or payload.get("taskId") == task_id) and (round_id is None or payload.get("roundId") == round_id)):
             return True
     return False
+
+
+def dashboard_reconciliation_prompt(db, workflow_id, conversation_id):
+    row = db.execute("SELECT id FROM v2_prompts WHERE workflow_id=? AND conversation_id=? AND state='RECONCILING'",
+                     (workflow_id, conversation_id)).fetchone()
+    return row["id"] if row else None
 
 
 def dashboard_a0_review_scope(db, w):
@@ -2128,6 +2134,7 @@ def dashboard_workflows(path):
                 dashboard_a0_prompt_recoverable(db, w, owner, "DESKTOP_A0_PLAN", task["id"]) and not pending_decision)
             item["canQueueDesktopA0Review"] = dashboard_a0_review_scope(db, w) is not None
             item["canQueueDesktopA0Closeout"] = dashboard_a0_closeout_scope(db, w) is not None
+            item["a0SubmissionUncertain"] = bool(owner and dashboard_reconciliation_prompt(db, w["id"], owner["conversation_id"]))
             blocker = db.execute("SELECT * FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1", (w["id"],)).fetchone()
             if blocker:
                 item["pendingBlocker"] = blocker_view(db, blocker)
@@ -2227,6 +2234,7 @@ def dashboard_queue_a0_plan(path, body):
             need(command_body.get("conversationId") == owner["conversation_id"] and command_body.get("ownershipEpoch") == owner["epoch"],
                  "workflowId", "Planning command owner changed; reconcile before retrying", "CONFLICT", 409)
             command_body["dispatchAttempt"] = command_body.get("dispatchAttempt", 1) + 1
+            command_body["reconcilePromptId"] = dashboard_reconciliation_prompt(db, w["id"], owner["conversation_id"])
             db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(command_body), command_id))
         else:
             command_id = enqueue(db, desktop["id"], w["id"], "DESKTOP_A0_PLAN",
@@ -2263,6 +2271,7 @@ def dashboard_queue_a0_review(path, body):
             need(command_body.get("conversationId") == owner["conversation_id"] and command_body.get("ownershipEpoch") == owner["epoch"],
                  "workflowId", "Review command owner changed; reconcile before retrying", "CONFLICT", 409)
             command_body["dispatchAttempt"] = command_body.get("dispatchAttempt", 1) + 1
+            command_body["reconcilePromptId"] = dashboard_reconciliation_prompt(db, w["id"], owner["conversation_id"])
             db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(command_body), command_id))
         else:
             command_id = enqueue(db, desktop["id"], w["id"], "DESKTOP_A0_REVIEW",
@@ -2298,6 +2307,7 @@ def dashboard_queue_a0_closeout(path, body):
             need(command_body.get("conversationId") == owner["conversation_id"] and command_body.get("ownershipEpoch") == owner["epoch"],
                  "workflowId", "Closeout command owner changed; reconcile before retrying", "CONFLICT", 409)
             command_body["dispatchAttempt"] = command_body.get("dispatchAttempt", 1) + 1
+            command_body["reconcilePromptId"] = dashboard_reconciliation_prompt(db, w["id"], owner["conversation_id"])
             db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(command_body), command_id))
         else:
             command_id = enqueue(db, desktop["id"], w["id"], "DESKTOP_A0_CLOSEOUT",
@@ -3454,9 +3464,9 @@ def run(db, client, operation, body):
                 eligible = bool(task and task["id"] == payload.get("taskId") and round_row and round_row["id"] == payload.get("roundId") and
                                 round_row["state"] == "REVIEW" and not decision)
             if kind in ("DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") and eligible:
-                uncertain = db.execute("SELECT 1 FROM v2_prompts WHERE workflow_id=? AND conversation_id=? AND state='RECONCILING'",
+                uncertain = db.execute("SELECT id FROM v2_prompts WHERE workflow_id=? AND conversation_id=? AND state='RECONCILING'",
                                        (c["workflow_id"], payload.get("conversationId"))).fetchone()
-                eligible = not uncertain
+                eligible = not uncertain or payload.get("reconcilePromptId") == uncertain["id"]
             if kind == "WORKER_ASSIGNMENT" and state == "EXECUTING_TASKS":
                 x = db.execute("""SELECT x.* FROM v2_executions x JOIN v2_command_execution l ON l.execution_id=x.id
                                   JOIN v2_rounds r ON r.id=x.round_id WHERE l.command_id=? AND r.state='RUNNING'""",
