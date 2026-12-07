@@ -14,10 +14,6 @@ internal enum ProductionRunnerDecision
 // observations and text/send primitives, but every action is correlated to a v2 owner/prompt.
 internal sealed class ProductionConversationRunner
 {
-    private sealed record A0WorkerEvidence(string Slot, string Outcome, string? ExecutionId,
-        string? ResultMessageId, string? FinishMessageId, bool FinishScopeComplete,
-        JsonElement? Result, JsonElement? Finish, IReadOnlyList<string> EvidenceReferences);
-
     private readonly WorkflowV2Client client;
     private readonly WorkflowV2Protocol protocol;
     private readonly Func<string, Task> report;
@@ -343,7 +339,7 @@ internal sealed class ProductionConversationRunner
             throw new IOException("A0 round position is outside the server's configured bound.");
         if (summary.TryGetProperty("truncated", out var summaryTruncated) && summaryTruncated.ValueKind == JsonValueKind.True)
             throw new IOException("Server summary is truncated; A0 cannot verify exact worker evidence.");
-        var taskWorkerRecords = await ServerVerifiedWorkersAsync(workflowId, taskId, roundId);
+        await client.CallAsync("desktop_a0_review_workers", new { workflowId, taskId, roundId }, cancellationToken);
         var reviewDecision = await client.CallAsync("desktop_a0_review_stage", new { workflowId, taskId, roundId }, cancellationToken);
         var stage = WorkflowV2Client.RequiredString(reviewDecision, "stage") switch
         {
@@ -377,11 +373,7 @@ internal sealed class ProductionConversationRunner
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
             throw new IOException("A0 review response was not durably captured.");
         if (stage == DesktopPromptStage.E_FINISH)
-        {
-            if (await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId, supervisorExecutionId, taskWorkerRecords))
-                return;
-            await SubmitA0TaskCompletionAsync(checkpoint, owned, task, round, roundId, supervisorExecutionId, taskWorkerRecords);
-        }
+            await SubmitA0ReviewResponseAsync(checkpoint, owned);
         else
             await SubmitA0FollowUpResponseAsync(checkpoint, owned);
     }
@@ -590,43 +582,6 @@ internal sealed class ProductionConversationRunner
         return (owned, conversation);
     }
 
-    private async Task<IReadOnlyList<A0WorkerEvidence>> ServerVerifiedWorkersAsync(string workflowId, string taskId, string roundId)
-    {
-        var result = await client.CallAsync("desktop_a0_review_workers", new { workflowId, taskId, roundId }, cancellationToken);
-        if (!result.TryGetProperty("workers", out var rows) || rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 5)
-            throw new IOException("Server did not return a bounded verified worker set.");
-        return rows.EnumerateArray().Select(row => new A0WorkerEvidence(
-            WorkflowV2Client.RequiredString(row, "Slot"), WorkflowV2Client.RequiredString(row, "Outcome"),
-            WorkflowV2Client.RequiredString(row, "ExecutionId"),
-            row.GetProperty("ResultMessageId").ValueKind == JsonValueKind.String ? row.GetProperty("ResultMessageId").GetString() : null,
-            row.GetProperty("FinishMessageId").ValueKind == JsonValueKind.String ? row.GetProperty("FinishMessageId").GetString() : null,
-            row.GetProperty("FinishScopeComplete").GetBoolean(),
-            row.GetProperty("result").ValueKind == JsonValueKind.Object ? row.GetProperty("result").Clone() : null,
-            row.GetProperty("finish").ValueKind == JsonValueKind.Object ? row.GetProperty("finish").Clone() : null,
-            row.GetProperty("availableEvidenceRefs").EnumerateArray().Select(item => item.GetString()!).ToArray())).ToArray();
-    }
-
-    private async Task<bool> TrySubmitA0TaskFailureAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
-        string taskId, string roundId, string supervisorExecutionId, IReadOnlyList<A0WorkerEvidence> workers)
-    {
-        if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
-            throw new IOException("A0 review response was not durably captured.");
-        var availableEvidence = workers.SelectMany(worker => worker.EvidenceReferences).ToHashSet(StringComparer.Ordinal);
-        var failure = A0TaskFailurePacket.Parse(checkpoint.Response!, taskId, availableEvidence);
-        if (failure is null) return false;
-
-        var workflowId = owned.WorkflowId;
-        await EnsureCurrentReviewAsync(workflowId, taskId, roundId, supervisorExecutionId);
-        var correlation = owned.Correlation(checkpoint.Command.PromptId, taskId, roundId, supervisorExecutionId,
-            checkpoint.Command.BlockerMessageId);
-        var result = await protocol.MessageAsync(checkpoint.Command.PromptId + ":task-failed", workflowId,
-            "TASK_FAILED", failure.Value, correlation, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        if (WorkflowV2Client.RequiredString(result, "state") != "FAILED")
-            throw new IOException("Server did not confirm the task failure.");
-        await report("A0 task failure was recorded. The workflow is FAILED and the task cursor has not advanced.");
-        return true;
-    }
-
     private async Task SubmitA0FollowUpResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
         var result = await protocol.SubmitA0FollowUpResponseAsync(checkpoint, owned,
@@ -641,63 +596,16 @@ internal sealed class ProductionConversationRunner
         else throw new IOException("Server returned an unsupported follow-up result.");
     }
 
-    private async Task SubmitA0TaskCompletionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
-        JsonElement task, JsonElement round, string roundId, string supervisorExecutionId,
-        IReadOnlyList<A0WorkerEvidence> workers)
+    private async Task SubmitA0ReviewResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
-        var workflowId = owned.WorkflowId;
-        var evidenceRefs = workers.SelectMany(worker => worker.EvidenceReferences).ToHashSet(StringComparer.Ordinal);
-        var completion = A0TaskCompletionPacket.Parse(checkpoint.Response!, task, evidenceRefs);
-        foreach (var reference in completion.EvidenceRefs.EnumerateArray().Select(item => item.GetString()!))
-        {
-            var evidence = await ReadWholeRecordAsync(workflowId, "EVIDENCE", reference);
-            if (string.IsNullOrWhiteSpace(evidence)) throw new IOException($"A0 acceptance evidence {reference} is unavailable.");
-        }
-        var correlation = owned.Correlation(checkpoint.Command.PromptId, WorkflowV2Client.RequiredString(task, "taskId"),
-            roundId, supervisorExecutionId);
-        await EnsureCurrentReviewAsync(workflowId, WorkflowV2Client.RequiredString(task, "taskId"),
-            roundId, supervisorExecutionId);
-        var finishPayload = JsonNode.Parse(JsonSerializer.Serialize(completion.FinishAck))!.AsObject();
-        finishPayload["agentId"] = owned.AgentId;
-        finishPayload["executionId"] = supervisorExecutionId;
-        var finishAck = await protocol.MessageAsync(checkpoint.Command.PromptId + ":a0-finish-ack", workflowId,
-            "FINISH_ACK", finishPayload,
-            correlation, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        if (WorkflowV2Client.RequiredString(finishAck, "messageId").Length == 0)
-            throw new IOException("Server did not return the durable A0 finish acknowledgment ID.");
-        await EnsureCurrentReviewAsync(workflowId, WorkflowV2Client.RequiredString(task, "taskId"), roundId, supervisorExecutionId);
-        var finishIds = workers.Where(worker => worker.Outcome != "NOT_REQUIRED")
-            .Select(worker => worker.FinishMessageId ?? throw new IOException("A participating worker finish ID is missing."))
-            .Append(WorkflowV2Client.RequiredString(finishAck, "messageId")).Distinct(StringComparer.Ordinal).ToArray();
-        if (finishIds.Length > 6 || finishIds.Length != workers.Count(worker => worker.Outcome != "NOT_REQUIRED") + 1)
-            throw new IOException("Worker/A0 finish acknowledgment set is incomplete or duplicated.");
-        var taskComplete = new
-        {
-            taskId = WorkflowV2Client.RequiredString(task, "taskId"),
-            acceptanceResults = completion.AcceptanceResults,
-            finishAckMessageIds = finishIds,
-            evidenceRefs = completion.EvidenceRefs
-        };
-        var result = await protocol.MessageAsync(checkpoint.Command.PromptId + ":task-complete", workflowId,
-            "TASK_COMPLETE", taskComplete, correlation, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        if (WorkflowV2Client.RequiredString(result, "state") != "WAITING_FOR_APPROVAL")
-            throw new IOException("Task completion was not accepted into the operator verification gate.");
-        await report("A0 task completion was reported. The workflow is WAITING_FOR_APPROVAL; run trusted verify-task after independent evidence review. The cursor has not advanced.");
-    }
-
-    private async Task EnsureCurrentReviewAsync(string workflowId, string taskId, string roundId, string supervisorExecutionId)
-    {
-        var status = await client.StatusAsync(workflowId, cancellationToken);
-        var active = await client.ActiveTaskAsync(workflowId, cancellationToken);
-        var summary = await client.SummaryAsync(workflowId, cancellationToken);
-        if (WorkflowV2Client.RequiredString(status, "state") != "EXECUTING_TASKS" ||
-            !active.TryGetProperty("task", out var task) || task.ValueKind != JsonValueKind.Object ||
-            WorkflowV2Client.RequiredString(task, "taskId") != taskId)
-            throw new IOException("Workflow no longer has the same executing task.");
-        var round = RequireReviewRound(summary, taskId);
-        if (WorkflowV2Client.RequiredString(round, "roundId") != roundId ||
-            WorkflowV2Client.RequiredString(round, "supervisorExecutionId") != supervisorExecutionId)
-            throw new IOException("Server review round or A0 execution changed; no stale packet will be submitted.");
+        var result = await protocol.SubmitA0ReviewResponseAsync(checkpoint, owned,
+            CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+        var type = WorkflowV2Client.RequiredString(result, "type");
+        if (type == "TASK_FAILED")
+            await report("A0 task failure was recorded by the server; the task cursor has not advanced.");
+        else if (type == "A0_TASK_REVIEW")
+            await report("A0 task completion awaits independent operator verification; the task cursor has not advanced.");
+        else throw new IOException("Server returned an unsupported review result.");
     }
 
     private async Task RunPlanningDecisionAsync(JsonElement command)

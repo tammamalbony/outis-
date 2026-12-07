@@ -1370,6 +1370,25 @@ class FoundationTests(unittest.TestCase):
                                         (wid,)).fetchall(), [("FAILED",), ("PENDING",)])
             self.assertEqual(db.execute("SELECT state FROM v2_rounds WHERE id=?", (rid,)).fetchone(), ("FAILED",))
 
+    def test_server_accepts_a0_finish_review_failure(self):
+        wid, _, a0, task = self.prepare_two_tasks()
+        pc = self.capture(wid, a0, "C_WORK")
+        rid = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
+        assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
+        plan = self.message(wid, "EXECUTION_PLAN", {"taskId": task["taskId"], "roundId": rid,
+                            "strategy": "Fixture", "assignments": assignments}, pc)
+        a0.update(roundId=rid, executionId=plan["supervisorExecutionId"])
+        failure = {"taskId": task["taskId"], "reason": "Cannot finish", "remaining": ["check"], "blockers": []}
+        review = self.capture(wid, a0, "E_FINISH", content=v2.encoded({"type": "TASK_FAILED", "payload": failure}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": review["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        result = self.call(self.desktop, "accept_desktop_a0_review_response", request)
+        self.assertEqual(result["state"], "FAILED")
+        self.assertTrue(self.call(self.desktop, "accept_desktop_a0_review_response", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
+        self.assertEqual(self.status(wid)["cursor"], 0)
+
     def test_a0_review_prompt_uses_exact_recorded_blocker_decision(self):
         wid, _, a0, task = self.prepare_two_tasks()
         pc = self.capture(wid, a0, "C_WORK")
@@ -1430,6 +1449,7 @@ class FoundationTests(unittest.TestCase):
         result = self.message(wid, "EXECUTION_PLAN", plan, pc)
         a0.update(roundId=rid, executionId=result["supervisorExecutionId"])
         finish_ids = []
+        worker_evidence = self.mutate(wid, "record", self.extension, kind="EVIDENCE", content="Fixture worker acceptance evidence")
         for slot in ("A1", "A2"):
             commands = self.call(self.extension, "commands", {})["commands"]
             self.assertEqual([c["payload"]["assignment"]["agentSlot"] for c in commands], [slot])
@@ -1438,7 +1458,7 @@ class FoundationTests(unittest.TestCase):
             pc = self.capture(wid, wc, "C_WORK", self.extension)
             result = self.message(wid, "WORKER_RESULT", {"agentSlot": slot, "agentId": wc["agentId"],
                 "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture"],
-                "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
+                "remaining": [], "artifacts": [], "checks": [{"name": "fixture", "result": "PASS", "evidenceRef": worker_evidence["ref"]}], "blockers": []}, pc, self.extension)
             self.assertTrue(result["finishCommandQueued"])
             finish_command = next(c for c in self.call(self.extension, "commands", {})["commands"]
                                   if c["kind"] == "WORKER_FINISH")
@@ -1573,14 +1593,40 @@ class FoundationTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_executions SET finish_message_id=? WHERE id=?", (original[1], wc["executionId"]))
             db.commit()
-        pc, ack = self.finish(wid, a0, self.desktop)
-        finish_ids.append(ack)
-        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture acceptance evidence")
-        payload = {"taskId": task["taskId"], "acceptanceResults": [{"criterion": "check", "passed": True,
-                   "evidenceRef": evidence["ref"]}], "finishAckMessageIds": finish_ids, "evidenceRefs": [evidence["ref"]]}
+        evidence_ref = worker_evidence["ref"]
+        payload = {"taskId": task["taskId"], "finishAck": {"scopeComplete": True, "completed": ["fixture"],
+                   "remaining": [], "limitations": [], "blockers": [], "checks": []},
+                   "acceptanceResults": [{"criterion": "check", "passed": True, "evidenceRef": evidence_ref}],
+                   "evidenceRefs": [evidence_ref]}
+        pc = self.capture(wid, a0, "E_FINISH", content=v2.encoded({"type": "A0_TASK_REVIEW", "payload": payload}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (pc["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": pc["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
         with self.assertRaises(v2.Rejected):
-            self.message(wid, "TASK_COMPLETE", {**payload, "finishAckMessageIds": finish_ids[:-1]}, pc)
-        report = self.message(wid, "TASK_COMPLETE", payload, pc)
+            self.call(self.extension, "accept_desktop_a0_review_response", request)
+        invalid = {**payload, "evidenceRefs": ["unavailable"]}
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "A0_TASK_REVIEW", "payload": invalid}), ref))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_desktop_a0_review_response", {**request, "idempotencyKey": self.key()})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT finish_message_id FROM v2_executions WHERE id=?", (a0["executionId"],)).fetchone()[0])
+            invalid = {**payload, "acceptanceResults": [{"criterion": "wrong", "passed": True, "evidenceRef": evidence_ref}]}
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "A0_TASK_REVIEW", "payload": invalid}), ref))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_desktop_a0_review_response", {**request, "idempotencyKey": self.key()})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT finish_message_id FROM v2_executions WHERE id=?", (a0["executionId"],)).fetchone()[0])
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "A0_TASK_REVIEW", "payload": payload}), ref))
+            db.commit()
+        report = self.call(self.desktop, "accept_desktop_a0_review_response", request)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_review_response", request), report)
+        replay = self.call(self.desktop, "accept_desktop_a0_review_response", {**request, "idempotencyKey": self.key()})
+        self.assertTrue(replay["alreadyAccepted"])
+        self.assertEqual(replay["messageId"], report["messageId"])
         self.assertEqual(self.status(wid)["cursor"], 0)
         self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
         v2.verify_task(self.path, wid, report["messageId"], report["version"])

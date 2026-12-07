@@ -318,6 +318,20 @@ internal sealed class WorkflowV2Protocol
                 responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
     }
 
+    internal Task<JsonElement> SubmitA0ReviewResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        long expectedVersion, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (owned.Slot != "A0" || checkpoint.Command.Stage != DesktopPromptStage.E_FINISH ||
+            checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef) ||
+            string.IsNullOrWhiteSpace(checkpoint.Command.TaskId))
+            throw new IOException("Verified captured A0 finish review required.");
+        return journal.InvokeAsync(checkpoint.Command.PromptId + ":server-a0-review", "accept_desktop_a0_review_response",
+            new { owned.WorkflowId, checkpoint.Command.PromptId, checkpoint.ResponseRef },
+            key => new { workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+                responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
     internal Task<JsonElement> AcknowledgeCommandAsync(string commandId, string workflowId, CancellationToken ct)
         => journal.InvokeAsync(commandId + ":delivery-ack", "ack", new { commandId, workflowId },
             key => new { commandId, idempotencyKey = key }, ct);

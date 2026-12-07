@@ -2744,6 +2744,98 @@ def run(db, client, operation, body):
                    "idempotencyKey": body["idempotencyKey"], "payload": result_payload, "correlation": corr}
         result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
         return {**result, "type": expected_type, "alreadyAccepted": False}
+    if operation == "accept_desktop_a0_review_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body,l.round_id,l.execution_id
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            JOIN v2_prompt_links l ON l.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] == "A0" and row["stage"] == "E_FINISH" and row["task_id"] and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured A0 finish review required", "CONFLICT", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "A0 response must be a single valid JSON object", 400) from None
+        need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and
+             packet["type"] in ("A0_TASK_REVIEW", "TASK_FAILED") and isinstance(packet["payload"], dict),
+             "responseRef", "A0 response must be a task review or failure")
+        kind, payload = packet["type"], packet["payload"]
+        need(payload.get("taskId") == row["task_id"], "responseRef", "Review task mismatch")
+        previous = {}
+        for saved in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(saved["body"])
+            if message.get("type") in ("FINISH_ACK", "TASK_COMPLETE", "TASK_FAILED") and message.get("correlation", {}).get("promptId") == row["id"]:
+                previous[message["type"]] = message
+        if "TASK_FAILED" in previous or "TASK_COMPLETE" in previous:
+            terminal = previous.get("TASK_FAILED") or previous["TASK_COMPLETE"]
+            if kind == "TASK_FAILED":
+                matches = terminal["type"] == "TASK_FAILED" and terminal["payload"] == payload
+            else:
+                prior_finish = previous.get("FINISH_ACK", {}).get("payload", {})
+                expected_finish = {**payload.get("finishAck", {}), "agentId": row["agent_id"], "executionId": row["execution_id"]}
+                matches = (terminal["type"] == "TASK_COMPLETE" and prior_finish == expected_finish and
+                           terminal["payload"].get("acceptanceResults") == payload.get("acceptanceResults") and
+                           terminal["payload"].get("evidenceRefs") == payload.get("evidenceRefs"))
+            need(matches, "responseRef", "Previously accepted A0 review differs", "CONFLICT", 409)
+            return {"messageId": terminal["messageId"], "type": kind, "state": w["state"], "alreadyAccepted": True}
+        scope = {"workflowId": w["id"], "taskId": row["task_id"], "roundId": row["round_id"]}
+        workers = run(db, client, "desktop_a0_review_workers", scope)["workers"]
+        available = {ref for worker in workers for ref in worker["availableEvidenceRefs"]}
+        corr = {"agentId": row["agent_id"], "conversationId": row["conversation_id"], "ownershipEpoch": row["epoch"],
+                "promptId": row["id"], "taskId": row["task_id"], "roundId": row["round_id"], "executionId": row["execution_id"]}
+        blocker = db.execute("SELECT blocker_id FROM v2_prompt_blocker WHERE prompt_id=?", (row["id"],)).fetchone()
+        if blocker:
+            corr["blockerMessageId"] = blocker["blocker_id"]
+        expected(w, body)
+        def emit(message_type, message_payload, version):
+            mid = uid()
+            db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+            message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": message_type,
+                       "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                       "idempotencyKey": body["idempotencyKey"], "payload": message_payload, "correlation": corr}
+            return apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": version, "message": message})
+        if kind == "TASK_FAILED":
+            refs = payload.get("evidenceRefs", [])
+            need(isinstance(refs, list) and all(isinstance(ref, str) and ref in available for ref in refs),
+                 "responseRef", "Failure evidence outside review context", "CONFLICT", 409)
+            result = emit("TASK_FAILED", payload, w["version"])
+        else:
+            fields(payload, ("taskId", "finishAck", "acceptanceResults", "evidenceRefs"))
+            finish = payload["finishAck"]
+            fields(finish, ("scopeComplete", "completed", "remaining", "limitations", "blockers"), ("checks",))
+            need(finish["scopeComplete"] is True and not finish["remaining"] and not finish["blockers"],
+                 "responseRef", "Finish review must confirm completed scope")
+            checks, results, refs = finish.get("checks", []), payload["acceptanceResults"], payload["evidenceRefs"]
+            need(isinstance(checks, list) and isinstance(results, list) and isinstance(refs, list) and 0 < len(refs) <= 500 and
+                 all(isinstance(ref, str) and ref in available for ref in refs) and len(set(refs)) == len(refs),
+                 "responseRef", "Review evidence must be unique and available")
+            need(all(isinstance(check, dict) and check.get("result") == "PASS" and check.get("evidenceRef") in refs for check in checks) and
+                 all(isinstance(item, dict) and item.get("evidenceRef") in refs for item in results),
+                 "responseRef", "Check and acceptance evidence must be included")
+            finish_payload = {**finish, "agentId": row["agent_id"], "executionId": row["execution_id"]}
+            if "FINISH_ACK" in previous:
+                need(previous["FINISH_ACK"]["payload"] == finish_payload, "responseRef", "Prior finish acknowledgment differs", "CONFLICT", 409)
+                finish_id, version = previous["FINISH_ACK"]["messageId"], w["version"]
+            else:
+                finish_result = emit("FINISH_ACK", finish_payload, w["version"])
+                finish_id, version = finish_result["messageId"], finish_result["version"]
+            finish_ids = [worker["FinishMessageId"] for worker in workers] + [finish_id]
+            need(all(finish_ids) and len(finish_ids) == len(set(finish_ids)) <= 6,
+                 "responseRef", "Worker finish acknowledgments incomplete", "CONFLICT", 409)
+            completion = {"taskId": row["task_id"], "acceptanceResults": results,
+                          "finishAckMessageIds": finish_ids, "evidenceRefs": refs}
+            result = emit("TASK_COMPLETE", completion, version)
+        return {**result, "type": kind, "alreadyAccepted": False}
     if operation == "accept_desktop_a0_followup_response":
         fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -3280,7 +3372,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):
