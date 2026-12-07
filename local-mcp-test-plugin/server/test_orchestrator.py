@@ -1352,10 +1352,16 @@ class FoundationTests(unittest.TestCase):
         failure = {"taskId": task["taskId"], "reason": "Fixture failure", "remaining": ["check"], "blockers": []}
         with self.assertRaises(v2.Rejected):
             self.message(wid, "TASK_FAILED", failure, pc)
-        review = self.capture(wid, a0, "D_FOLLOW_UP")
+        review = self.capture(wid, a0, "D_FOLLOW_UP", content=v2.encoded({"type": "TASK_FAILED", "payload": failure}))
         with self.assertRaises(v2.Rejected):
             self.message(wid, "TASK_FAILED", {**failure, "taskId": accepted["taskIds"][1]}, review)
-        result = self.message(wid, "TASK_FAILED", failure, review)
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": review["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        result = self.call(self.desktop, "accept_desktop_a0_followup_response", request)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_followup_response", request), result)
+        self.assertTrue(self.call(self.desktop, "accept_desktop_a0_followup_response", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
         self.assertEqual(result["state"], "FAILED")
         self.assertEqual(self.status(wid)["cursor"], 0)
         self.assertIsNone(self.call(self.desktop, "active_task", {"workflowId": wid})["task"])
@@ -1376,8 +1382,13 @@ class FoundationTests(unittest.TestCase):
                    "options": [{"optionId": "one", "label": "One", "consequence": "First"},
                                {"optionId": "two", "label": "Two", "consequence": "Second"}],
                    "recommendedOptionId": "one", "blockedScope": ["review"], "partialWork": "MUST_PAUSE"}
-        review = self.capture(wid, a0, "D_FOLLOW_UP")
-        raised = self.message(wid, "BLOCKER", blocker, review)
+        review = self.capture(wid, a0, "D_FOLLOW_UP", content=v2.encoded({"type": "BLOCKER", "payload": blocker}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (review["promptId"],)).fetchone()[0]
+        accept = {"workflowId": wid, "promptId": review["promptId"], "responseRef": ref,
+                  "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        raised = self.call(self.desktop, "accept_desktop_a0_followup_response", accept)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_followup_response", accept), raised)
         self.message(wid, "USER_DECISION", {"blockerMessageId": raised["blockerMessageId"],
                      "selectedOptionId": "one", "decision": "Use one"})
         command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
@@ -1391,6 +1402,15 @@ class FoundationTests(unittest.TestCase):
         self.assertIn('"type":"FOLLOW_UP_PLAN"', result["prompt"])
         with self.assertRaises(v2.Rejected):
             self.call(self.desktop, "desktop_a0_review_prompt", {**request, "roundId": "other"})
+        a0["blockerMessageId"] = raised["blockerMessageId"]
+        again = self.capture(wid, a0, "D_FOLLOW_UP", content=v2.encoded({"type": "BLOCKER", "payload": blocker}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (again["promptId"],)).fetchone()[0]
+        result = self.call(self.desktop, "accept_desktop_a0_followup_response", {"workflowId": wid,
+            "promptId": again["promptId"], "responseRef": ref, "expectedVersion": self.status(wid)["version"],
+            "idempotencyKey": self.key()})
+        self.assertEqual(result["type"], "BLOCKER")
+        self.assertEqual(self.status(wid)["state"], "WAITING_FOR_USER")
 
     def test_dependency_round_and_verified_ordered_cursor(self):
         wid, accepted, a0, task = self.prepare_two_tasks()
@@ -1429,8 +1449,6 @@ class FoundationTests(unittest.TestCase):
 
         # A1 finishes in round one and is not reassigned in round two. Its
         # FINISH_ACK must remain available for the task-wide TASK_COMPLETE gate.
-        pc = self.capture(wid, a0, "D_FOLLOW_UP")
-        rid2 = self.mutate(wid, "reserve", kind="ROUND", taskId=task["taskId"])["id"]
         followup_worker = {"status": "ASSIGNED", "role": "dev", "scope": "follow-up", "workPrompt": "follow-up work",
                            "acceptanceCriteria": ["check"], "deliverables": ["file"]}
         followup_assignments = [
@@ -1439,10 +1457,34 @@ class FoundationTests(unittest.TestCase):
               "allowedFiles": ["src/three.py"]}] + [
             {"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A4", "A5")
         ]
-        followup_plan = {"taskId": task["taskId"], "roundId": rid2, "strategy": "follow-up",
+        followup_plan = {"taskId": task["taskId"], "roundId": "SERVER_ALLOCATED_ROUND_ID", "strategy": "follow-up",
                          "assignments": followup_assignments}
-        followup = self.message(wid, "FOLLOW_UP_PLAN", {"taskId": task["taskId"], "previousRoundId": rid,
-                                  "nextRoundId": rid2, "plan": followup_plan}, pc)
+        payload = {"taskId": task["taskId"], "previousRoundId": rid,
+                   "nextRoundId": "SERVER_ALLOCATED_ROUND_ID", "plan": followup_plan}
+        pc = self.capture(wid, a0, "D_FOLLOW_UP", content=v2.encoded({"type": "FOLLOW_UP_PLAN", "payload": payload}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (pc["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": pc["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "accept_desktop_a0_followup_response", request)
+        invalid = {**payload, "plan": {**followup_plan, "assignments": []}}
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "FOLLOW_UP_PLAN", "payload": invalid}), ref))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_desktop_a0_followup_response", {**request, "idempotencyKey": self.key()})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM v2_rounds WHERE workflow_id=?", (wid,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM v2_reservations WHERE workflow_id=? AND kind='ROUND'", (wid,)).fetchone()[0], 1)
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "FOLLOW_UP_PLAN", "payload": payload}), ref))
+            db.commit()
+        followup = self.call(self.desktop, "accept_desktop_a0_followup_response", request)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_followup_response", request), followup)
+        replay = self.call(self.desktop, "accept_desktop_a0_followup_response", {**request, "idempotencyKey": self.key()})
+        self.assertTrue(replay["alreadyAccepted"])
+        rid2 = followup["roundId"]
+        self.assertEqual(replay["roundId"], rid2)
         a0.update(roundId=rid2, executionId=followup["supervisorExecutionId"])
         packet = next(c["payload"] for c in self.call(self.extension, "commands", {})["commands"]
                       if c["kind"] == "WORKER_ASSIGNMENT")

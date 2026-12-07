@@ -376,12 +376,14 @@ internal sealed class ProductionConversationRunner
             executionId: supervisorExecutionId);
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
             throw new IOException("A0 review response was not durably captured.");
-        if (await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId, supervisorExecutionId, taskWorkerRecords))
-            return;
         if (stage == DesktopPromptStage.E_FINISH)
+        {
+            if (await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId, supervisorExecutionId, taskWorkerRecords))
+                return;
             await SubmitA0TaskCompletionAsync(checkpoint, owned, task, round, roundId, supervisorExecutionId, taskWorkerRecords);
+        }
         else
-            await SubmitA0FollowUpPlanAsync(checkpoint, owned, task, status, round, roundId, supervisorExecutionId);
+            await SubmitA0FollowUpResponseAsync(checkpoint, owned);
     }
 
     private const string CloseoutPromptHeader = "AgentSync 2 repository closeout review";
@@ -538,14 +540,12 @@ internal sealed class ProductionConversationRunner
         }
         else
         {
-            var workerRecords = await ServerVerifiedWorkersAsync(workflowId, taskId, roundId!);
             var commandId = WorkflowV2Client.RequiredString(command, "commandId");
             var body = await DesktopA0ReviewPromptAsync(workflowId, taskId, roundId!, commandId, stage, commandId);
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
                 previousPrompt, previousResponse, createChat: false, taskId: taskId, roundId: roundId,
                 executionId: executionId, blockerMessageId: blockerId);
-            if (!await TrySubmitA0TaskFailureAsync(checkpoint, owned, taskId, roundId!, executionId!, workerRecords))
-                await SubmitA0FollowUpPlanAsync(checkpoint, owned, task, status, round!.Value, roundId!, executionId!);
+            await SubmitA0FollowUpResponseAsync(checkpoint, owned);
         }
         await Acknowledge(command);
     }
@@ -627,41 +627,18 @@ internal sealed class ProductionConversationRunner
         return true;
     }
 
-    private async Task SubmitA0FollowUpPlanAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
-        JsonElement task, JsonElement status, JsonElement priorRound, string previousRoundId, string supervisorExecutionId)
+    private async Task SubmitA0FollowUpResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
-        var workflowId = owned.WorkflowId;
-        var roundPosition = priorRound.GetProperty("position").GetInt32();
-        if (roundPosition >= 10)
-            throw new IOException("Server round limit reached; Desktop will not reserve another round.");
-        await EnsureCurrentReviewAsync(workflowId, WorkflowV2Client.RequiredString(task, "taskId"),
-            previousRoundId, supervisorExecutionId);
-        var parsed = A0FollowUpPlan.Parse(checkpoint.Response!, task, previousRoundId,
-            WorkflowV2Client.RequiredString(status, "baseBranch"));
-        if (parsed is null)
-        {
-            var blocker = WorkflowPlanning.ParseBlocker(checkpoint.Response!);
-            if (blocker is null)
-                throw new IOException("A0 D_FOLLOW_UP response is not a valid FOLLOW_UP_PLAN or BLOCKER.");
-            await protocol.MessageAsync(checkpoint.Command.PromptId + ":follow-up-blocker", workflowId, "BLOCKER",
-                blocker.Value, owned.Correlation(checkpoint.Command.PromptId, checkpoint.Command.TaskId,
-                    previousRoundId, supervisorExecutionId, checkpoint.Command.BlockerMessageId),
-                CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-            await report("A0 follow-up blocker was recorded with exact round correlation; no next round was reserved.");
-            return;
-        }
-        var reservation = await protocol.ReserveRoundAsync(checkpoint.Command.CommandId + ":follow-up",
-            workflowId, WorkflowV2Client.RequiredString(task, "taskId"),
-            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        var nextRoundId = WorkflowV2Client.RequiredString(reservation, "id");
-        var packet = JsonNode.Parse(parsed.Value.GetRawText())!.AsObject();
-        packet["nextRoundId"] = nextRoundId;
-        packet["plan"]!.AsObject()["roundId"] = nextRoundId;
-        var correlation = owned.Correlation(checkpoint.Command.PromptId, WorkflowV2Client.RequiredString(task, "taskId"),
-            previousRoundId, supervisorExecutionId, checkpoint.Command.BlockerMessageId);
-        await protocol.MessageAsync(checkpoint.Command.PromptId + ":follow-up-plan", workflowId, "FOLLOW_UP_PLAN",
-            packet, correlation, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        await report($"Validated A0 follow-up plan started server round {nextRoundId}. Worker execution remains extension-owned.");
+        var result = await protocol.SubmitA0FollowUpResponseAsync(checkpoint, owned,
+            CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+        var type = WorkflowV2Client.RequiredString(result, "type");
+        if (type == "BLOCKER")
+            await report("A0 follow-up blocker was recorded by the server. Wait for the user decision.");
+        else if (type == "TASK_FAILED")
+            await report("A0 task failure was recorded by the server; the task cursor has not advanced.");
+        else if (type == "FOLLOW_UP_PLAN")
+            await report($"Server accepted the A0 follow-up plan and started round {WorkflowV2Client.RequiredString(result, "roundId")}.");
+        else throw new IOException("Server returned an unsupported follow-up result.");
     }
 
     private async Task SubmitA0TaskCompletionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,

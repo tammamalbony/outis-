@@ -1131,7 +1131,7 @@ def store_record(db, client, w, body):
                      "replyCommandId", "Reply already has a prompt; reconcile it instead of resending", "CONFLICT", 409)
                 db.execute("INSERT INTO v2_reply_deliveries VALUES(?,?)", (reply_id, ref))
             need(stage is not None and stage == expected_stage, "stage", "Stage not allowed")
-            if execution:
+            if execution and not continuation:
                 need(not db.execute("""SELECT 1 FROM v2_prompts p JOIN v2_prompt_links l ON l.prompt_id=p.id
                     WHERE l.execution_id=? AND p.stage=? AND p.state='RESPONSE_CAPTURED'""",
                                     (execution["id"], stage)).fetchone(), "stage",
@@ -1608,10 +1608,10 @@ def apply_message(db, client, body):
             context["taskId"] = task["id"]
             if a["slot"] == "A0" and "roundId" not in corr and "executionId" not in corr:
                 need(prompt["stage"] == "C_WORK" and latest_round(db, task["id"]) is None and
-                     set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
+                     set(corr) - {"blockerMessageId"} == {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId"},
                      "correlation", "Initial supervisor blocker must precede round allocation")
             else:
-                need(set(corr) == {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
+                need(set(corr) - {"blockerMessageId"} == {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId"},
                      "correlation", "Full execution blocker correlation required")
                 execution = execution_for(db, w, a, corr)
                 context.update({"roundId": execution["round_id"], "executionId": execution["id"]})
@@ -2744,6 +2744,74 @@ def run(db, client, operation, body):
                    "idempotencyKey": body["idempotencyKey"], "payload": result_payload, "correlation": corr}
         result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
         return {**result, "type": expected_type, "alreadyAccepted": False}
+    if operation == "accept_desktop_a0_followup_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body,l.round_id,l.execution_id
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            JOIN v2_prompt_links l ON l.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] == "A0" and row["stage"] == "D_FOLLOW_UP" and row["task_id"] and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured A0 follow-up response required", "CONFLICT", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "A0 response must be a single valid JSON object", 400) from None
+        need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and
+             packet["type"] in ("FOLLOW_UP_PLAN", "BLOCKER", "TASK_FAILED") and isinstance(packet["payload"], dict),
+             "responseRef", "A0 response must be a follow-up plan, blocker, or task failure")
+        kind, payload = packet["type"], packet["payload"]
+        if kind == "FOLLOW_UP_PLAN":
+            plan = payload.get("plan")
+            need(payload.get("taskId") == row["task_id"] and payload.get("previousRoundId") == row["round_id"] and
+                 payload.get("nextRoundId") == "SERVER_ALLOCATED_ROUND_ID" and isinstance(plan, dict) and
+                 plan.get("taskId") == row["task_id"] and plan.get("roundId") == "SERVER_ALLOCATED_ROUND_ID",
+                 "responseRef", "Follow-up task or round placeholder mismatch")
+        for previous in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(previous["body"])
+            if message.get("type") in ("FOLLOW_UP_PLAN", "BLOCKER", "TASK_FAILED") and message.get("correlation", {}).get("promptId") == row["id"]:
+                old_payload = message["payload"]
+                round_id = None
+                if message["type"] == "FOLLOW_UP_PLAN":
+                    old_payload = dict(old_payload)
+                    round_id = old_payload["nextRoundId"]
+                    old_payload["nextRoundId"] = "SERVER_ALLOCATED_ROUND_ID"
+                    old_payload["plan"] = {**old_payload["plan"], "roundId": "SERVER_ALLOCATED_ROUND_ID"}
+                need(message["type"] == kind and old_payload == payload, "responseRef", "Previously accepted A0 response differs", "CONFLICT", 409)
+                return {"messageId": previous["id"], "type": kind, "roundId": round_id, "alreadyAccepted": True}
+        scope = {"workflowId": w["id"], "taskId": row["task_id"], "roundId": row["round_id"]}
+        workers = run(db, client, "desktop_a0_review_workers", scope)["workers"]
+        if kind == "TASK_FAILED":
+            refs = payload.get("evidenceRefs", [])
+            available = {ref for worker in workers for ref in worker["availableEvidenceRefs"]}
+            need(isinstance(refs, list) and all(isinstance(ref, str) and ref in available for ref in refs),
+                 "responseRef", "Failure evidence outside review context", "CONFLICT", 409)
+        corr = {"agentId": row["agent_id"], "conversationId": row["conversation_id"], "ownershipEpoch": row["epoch"],
+                "promptId": row["id"], "taskId": row["task_id"], "roundId": row["round_id"], "executionId": row["execution_id"]}
+        blocker = db.execute("SELECT blocker_id FROM v2_prompt_blocker WHERE prompt_id=?", (row["id"],)).fetchone()
+        if blocker:
+            corr["blockerMessageId"] = blocker["blocker_id"]
+        if kind == "FOLLOW_UP_PLAN":
+            round_id = uid()
+            db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (round_id, w["id"], client["id"], "ROUND"))
+            db.execute("INSERT INTO v2_round_reservations VALUES(?,?)", (round_id, row["task_id"]))
+            payload = {**payload, "nextRoundId": round_id, "plan": {**payload["plan"], "roundId": round_id}}
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": kind,
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": payload, "correlation": corr}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "type": kind, "alreadyAccepted": False}
     if operation == "accept_desktop_a0_plan_response":
         fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -3212,7 +3280,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):
