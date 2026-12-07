@@ -524,6 +524,13 @@ class FoundationTests(unittest.TestCase):
                     self.assertTrue(accepted["reported"])
                     self.assertEqual(self.call(paired, "accept_a0_response", request), accepted)
                     self.assertTrue(self.call(paired, "accept_a0_response", {**request, "idempotencyKey": self.key()})["alreadyReported"])
+                    observed = {"workflowId": wid, "conversationId": chrome["conversationId"],
+                                "conversationUrl": f"https://chatgpt.com/c/verified-a0-{pass_number}",
+                                "messageId": "fixture-reply", "content": v2.encoded(report), "idempotencyKey": self.key()}
+                    self.assertTrue(self.call(paired, "observe_a0_response", observed)["alreadyReported"])
+                    with self.assertRaises(v2.Rejected):
+                        self.call(paired, "observe_a0_response", {**observed, "conversationUrl": "https://chatgpt.com/c/other", "idempotencyKey": self.key()})
+                    self.assertFalse(self.call(paired, "observe_a0_response", {**observed, "content": "Ordinary reply", "idempotencyKey": self.key()})["reported"])
                 else:
                     self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
                 review = pending(self.desktop, "COORDINATOR_A0_REPORT")

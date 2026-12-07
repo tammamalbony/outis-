@@ -463,7 +463,7 @@ function synchronizeWorkflows():Promise<void>{
         const value=(await browser.storage.local.get(key))[key] as {id:string;body:string;relayed?:boolean}|undefined;
         if(value?.id===page.replyId&&value.body===page.reply){
           if(value.relayed)continue;
-          await relayA0Reply(flow.workflowId,page.reply);
+          await relayA0Reply(flow.workflowId,chat.conversationId,chat.url,page.replyId,page.reply);
           await browser.storage.local.set({[key]:{...value,relayed:true}});
         }else await browser.storage.local.set({[key]:{id:page.replyId,body:page.reply}});
       }

@@ -2377,6 +2377,25 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "observe_a0_response":
+        fields(body, ("workflowId", "conversationId", "conversationUrl", "messageId", "content", "idempotencyKey"))
+        w = member(db, client, body["workflowId"])
+        need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+        chat = db.execute("""SELECT c.* FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+            WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND a.slot='A0'""", (body["conversationId"], w["id"], client["id"])).fetchone()
+        need(chat and chat["provider_ref"] == body["conversationUrl"], "conversationUrl", "Registered A0 conversation required", "FORBIDDEN", 403)
+        string(body["messageId"], "messageId", 300)
+        content = string(body["content"], "content", 250000)
+        try:
+            packet = json.loads(normalize_copied_json(content))
+        except (ValueError, RecursionError):
+            return {"reported": False}
+        if not isinstance(packet, dict) or packet.get("type") not in ("A0_TO_COORDINATOR", "A0_FINISH"):
+            return {"reported": False}
+        prior = db.execute("SELECT id FROM v2_a0_inbox WHERE workflow_id=? AND body=? ORDER BY rowid DESC LIMIT 1", (w["id"], encoded(packet))).fetchone()
+        if prior:
+            return {"reported": True, "reportId": prior["id"], "alreadyReported": True}
+        return {**accept_a0_report(db, client, {"workflowId": w["id"], "packet": packet, "idempotencyKey": body["idempotencyKey"]}), "reported": True, "alreadyReported": False}
     if operation == "accept_a0_response":
         fields(body, ("workflowId", "promptId", "responseRef", "ownershipEpoch", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"])
@@ -2895,7 +2914,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

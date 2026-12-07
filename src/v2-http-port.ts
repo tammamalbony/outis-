@@ -109,12 +109,10 @@ function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVer
     assignment,repository:typeof payload.repository==='string'?payload.repository:undefined,baseBranch:typeof payload.baseBranch==='string'?payload.baseBranch:undefined};
 }
 const leaseKey=(commandId:string,epoch:number)=>commandId+':lease:'+Math.floor(Date.now()/30_000)+':'+epoch;
-export async function relayA0Reply(workflowId:string,raw:string):Promise<void>{
-  let packet:unknown;
-  try{packet=JSON.parse(normalizeCopiedJson(raw));}catch{return;}
-  if(!packet||typeof packet!=='object'||Array.isArray(packet))return;
-  const type=(packet as Json).type;
-  if(type==='A0_TO_COORDINATOR'||type==='A0_FINISH')await submitA0Report(workflowId,raw);
+export async function relayA0Reply(workflowId:string,conversationId:string,conversationUrl:string,messageId:string,raw:string):Promise<void>{
+  const c=await credential();
+  const key=await fingerprint(JSON.stringify([workflowId,conversationId,conversationUrl,messageId,raw]));
+  await createMutation(c,'observe_a0_response',key,{workflowId,conversationId,conversationUrl,messageId,content:raw,idempotencyKey:key});
 }
 
 export async function submitA0Report(workflowId:string,raw:string):Promise<string>{
