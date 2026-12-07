@@ -365,6 +365,15 @@ def chrome_a0_reply_prompt(body):
     return "\n\n".join((identity, "Coordinator reply for your report:", body.get("summary") or "", direction))
 
 
+def chrome_worker_initialization_prompt(body):
+    slot = body["assignment"]["agentSlot"]
+    identity = (f"AgentSync worker {slot}; agent ID {body['agentId']}; workflow {body['workflowId']}; "
+                f"task {body['taskId']}; execution {body['executionId']}; conversation {body['conversationId']}.")
+    return "\n\n".join((identity,
+        "Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.",
+        'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'))
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
         body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
@@ -376,6 +385,8 @@ def enqueue(db, client_id, workflow_id, kind, body):
                 "readinessPrompt": chrome_a0_readiness_prompt(body), "taskPrompt": chrome_a0_task_prompt(body)}
     elif kind == "A0_COORDINATOR_REPLY":
         body = {**body, "replyPrompt": chrome_a0_reply_prompt(body)}
+    elif kind == "WORKER_ASSIGNMENT":
+        body = {**body, "initializationPrompt": chrome_worker_initialization_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2404,6 +2415,8 @@ def run(db, client, operation, body):
                 payload["taskPrompt"] = chrome_a0_task_prompt(payload)
             if kind == "A0_COORDINATOR_REPLY" and "replyPrompt" not in payload:
                 payload["replyPrompt"] = chrome_a0_reply_prompt(payload)
+            if kind == "WORKER_ASSIGNMENT" and "initializationPrompt" not in payload:
+                payload["initializationPrompt"] = chrome_worker_initialization_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

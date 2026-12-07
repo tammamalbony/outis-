@@ -845,6 +845,17 @@ class FoundationTests(unittest.TestCase):
         plan = {"taskId": task_id, "roundId": round_id, "strategy": "fixture", "assignments": assignments}
         started = self.message(wid, "EXECUTION_PLAN", plan, plan_prompt)
         command = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT")
+        assigned = command["payload"]
+        identity = f"AgentSync worker A1; agent ID {assigned['agentId']}; workflow {wid}; task {task_id}; execution {assigned['executionId']}; conversation {assigned['conversationId']}."
+        expected = "\n\n".join((identity, "Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.",
+            'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'))
+        self.assertEqual(assigned["initializationPrompt"], expected)
+        with v2.transaction(self.path) as db:
+            old = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
+            self.assertEqual(old.pop("initializationPrompt"), expected)
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(old), command["commandId"]))
+        restored = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["commandId"] == command["commandId"])
+        self.assertEqual(restored["payload"]["initializationPrompt"], expected)
         self.call(self.extension, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
         wc = self.initialize(wid, "A1", self.extension, command["payload"])
         captured = self.capture(wid, wc, "C_WORK", self.extension)

@@ -110,8 +110,7 @@ function buildPrompt(stage:PromptCommand['stage'],c:PromptCommand):string{
     throw new Error('A0 prompts must come from the server.');
   }
   const identity=`AgentSync worker ${c.agentSlot}; agent ID ${c.agentId}; workflow ${c.workflowId}; task ${c.taskId}; execution ${c.executionId}; conversation ${c.conversationId}.`;
-  if(stage==='A_INITIALIZE')return [identity,'Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.',
-    'After confirming the identity and that you will wait, return exactly one JSON object: {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}. Do not claim either value unless true.'].join('\n\n');
+  if(stage==='A_INITIALIZE')throw new Error('Worker initialization requires the server prompt.');
   if(stage==='B_INSTRUCTIONS')return [identity,'A0 owns your assignment and user communication. Remain ready when a pass has no work for you. Start only when A0 dispatches a task whose prerequisites are satisfied.',
     'Return exactly one JSON object: {"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"agentsync-v2-worker-1","ready":true}}.'].join('\n\n');
   const assignment=JSON.stringify(c.assignment??{});
@@ -252,7 +251,8 @@ export const v2HttpPort:WorkerServerPort={
         baseCommand.prompt=isReply?string(payload.replyPrompt):
           isA0&&!isReply&&stage==='A_INITIALIZE'?string(payload.initializationPrompt):
           isA0&&!isReply&&stage==='B_INSTRUCTIONS'?string(payload.readinessPrompt):
-          isA0&&!isReply&&stage==='C_WORK'?string(payload.taskPrompt):buildPrompt(stage,baseCommand);
+          isA0&&!isReply&&stage==='C_WORK'?string(payload.taskPrompt):
+          row.kind==='WORKER_ASSIGNMENT'&&stage==='A_INITIALIZE'?string(payload.initializationPrompt):buildPrompt(stage,baseCommand);
         baseCommand.promptFingerprint=await fingerprint(baseCommand.prompt);
         ready=await recordPrompt(c,baseCommand);
       }
