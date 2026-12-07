@@ -253,7 +253,22 @@ def expected(w, body):
          "Refresh workflow state", "STALE_VERSION", 409)
 
 
+def initialization_prompt(workflow_id, kind, body):
+    slot = "PLANNING" if kind == "PREPARE_TASK_LIST" else "A0"
+    agent, conversation = body["agentId"], body["conversationId"]
+    title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
+    expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
+    prompt = (f"Exact conversation title: {title}\n"
+              f"First rename this conversation to exactly \"{title}\" using the chat's rename capability. "
+              "Confirm the rename only after it has actually succeeded. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. "
+              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}, conversation {conversation}. "
+              f"Do not claim external actions or repository access. Only after confirming the exact rename, reply with exactly this line and nothing else: {expected}")
+    return {"body": prompt, "expectedResponse": expected}
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
+    if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
+        body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2160,6 +2175,9 @@ def run(db, client, operation, body):
         for c in rows:
             state, kind = c["workflow_state"], c["kind"]
             payload = json.loads(c["body"])
+            # Commands created before this field existed remain recoverable.
+            if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0") and "initializationPrompt" not in payload:
+                payload["initializationPrompt"] = initialization_prompt(c["workflow_id"], kind, payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

@@ -109,6 +109,23 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 401)
         self.assertTrue(self.call(self.extension, "heartbeat", {})["ok"])
 
+    def test_server_supplies_initialization_prompt_and_recovers_legacy_commands(self):
+        workflow = self.upload()["workflowId"]
+        command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["workflowId"] == workflow and c["kind"] == "PREPARE_TASK_LIST")
+        payload = command["payload"]
+        expected = f"AGENTSYNC2-INITIALIZED/{workflow}/{payload['agentId']}"
+        self.assertEqual(payload["initializationPrompt"]["expectedResponse"], expected)
+        self.assertIn(payload["promptProtocol"]["conversationTitle"], payload["initializationPrompt"]["body"])
+        self.assertIn(payload["conversationId"], payload["initializationPrompt"]["body"])
+        with closing(sqlite3.connect(self.path)) as db:
+            raw = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
+            self.assertEqual(raw.pop("initializationPrompt"), payload["initializationPrompt"])
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (json.dumps(raw), command["commandId"]))
+            db.commit()
+        restored = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["commandId"] == command["commandId"])
+        self.assertEqual(restored["payload"]["initializationPrompt"], payload["initializationPrompt"])
+
     def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
         legacy_token = "fixture-pairing-token"
         extension_id = "a" * 32

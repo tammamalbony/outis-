@@ -139,7 +139,7 @@ internal sealed class ProductionConversationRunner
 
         PlanningInput? planning = kind == "PREPARE_TASK_LIST" ? PlanningInput.FromCommand(command) : null;
         var instructions = planning is null ? A0Instructions(owned, title) : PlanningInstructions(planning, owned, title);
-        var identity = IdentityPrompt(owned, title);
+        var identity = IdentityPrompt(command);
         var status = await StatusAsync(workflowId);
         var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
             WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
@@ -1156,7 +1156,7 @@ internal sealed class ProductionConversationRunner
         await Task.Delay(1500, cancellationToken);
         var second = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
         var stage = WorkflowV2Client.RequiredString(prompts[0], "stage");
-        var expected = stage == "A_INITIALIZE" ? IdentityPrompt(owned, title).Expected :
+        var expected = stage == "A_INITIALIZE" ? IdentityPrompt(command).Expected :
             PlanningInstructions(PlanningInput.FromCommand(command), owned, title).Expected;
         bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
@@ -1599,14 +1599,12 @@ internal sealed class ProductionConversationRunner
             """ + "\n" + context;
     }
 
-    private static (string Body, string Expected) IdentityPrompt(OwnedDesktopConversation owned, string title)
+    private static (string Body, string Expected) IdentityPrompt(JsonElement command)
     {
-        var expected = $"AGENTSYNC2-INITIALIZED/{owned.WorkflowId}/{owned.AgentId}";
-        return ($"Exact conversation title: {title}\n" +
-            $"First rename this conversation to exactly \"{title}\" using the chat's rename capability. " +
-            "Confirm the rename only after it has actually succeeded. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. " +
-            $"You are the dedicated AgentSync 2 {owned.Slot} conversation for workflow {owned.WorkflowId}, agent {owned.AgentId}, conversation {owned.ConversationId}. " +
-            $"Do not claim external actions or repository access. Only after confirming the exact rename, reply with exactly this line and nothing else: {expected}", expected);
+        var payload = command.GetProperty("payload");
+        if (!payload.TryGetProperty("initializationPrompt", out var prompt) || prompt.ValueKind != JsonValueKind.Object)
+            throw new IOException("The server did not supply the initialization prompt. Update the server before dispatching.");
+        return (WorkflowV2Client.RequiredString(prompt, "body"), WorkflowV2Client.RequiredString(prompt, "expectedResponse"));
     }
 
     private static (string Body, string Expected) PlanningInstructions(PlanningInput input, OwnedDesktopConversation owned, string title)
