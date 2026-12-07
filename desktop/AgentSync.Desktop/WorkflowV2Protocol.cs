@@ -48,51 +48,40 @@ internal sealed record OwnedDesktopConversation(string WorkflowId, string AgentI
 
 internal sealed record DesktopRecordReceipt(string Reference, string Fingerprint, long Version);
 
-// Immutable, encrypted mutation requests/results. A replay is an HTTP idempotency replay,
-// never permission to repeat an external send, create, repository operation or cleanup.
-internal sealed class WorkflowMutationJournal
+// The server owns durable request receipts. This adapter keeps no workflow request, prompt or
+// result journal on Desktop; after interruption it reconciles by the same scoped server key.
+internal sealed class WorkflowServerReceipts
 {
     private readonly WorkflowV2Client client;
-    private readonly string directory;
     private readonly SemaphoreSlim gate = new(1, 1);
-    private sealed record Receipt(string Operation, string IntentFingerprint, JsonElement Request, JsonElement? Result);
 
-    internal WorkflowMutationJournal(WorkflowV2Client client)
-    {
-        if (!client.Registered) throw new InvalidOperationException("Register Desktop before opening its protocol journal.");
-        this.client = client;
-        directory = Path.Combine(client.JournalDirectory, "protocol-" + DesktopPromptJournal.Fingerprint(client.ClientId!));
-        Directory.CreateDirectory(directory);
-    }
+    internal WorkflowServerReceipts(WorkflowV2Client client) => this.client = client;
 
     internal async Task<JsonElement> InvokeAsync(string scope, string operation, object intent,
         Func<string, object> requestFactory, CancellationToken ct)
     {
         var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope);
-        var fingerprint = DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(intent));
-        var path = Path.Combine(directory, key + ".dpapi");
+        var intentFingerprint = DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(intent));
         await gate.WaitAsync(ct);
         try
         {
-            Receipt receipt;
-            if (File.Exists(path))
+            var prior = await client.CallAsync("mutation_receipt", new { operation, idempotencyKey = key }, ct);
+            if (prior.TryGetProperty("found", out var found) && found.ValueKind == JsonValueKind.True)
             {
-                receipt = JsonSerializer.Deserialize<Receipt>(DesktopSecretFile.Read(path))
-                    ?? throw new IOException("Unreadable protocol request journal.");
-                if (receipt.Operation != operation || receipt.IntentFingerprint != fingerprint)
-                    throw new IOException("Protocol mutation intent changed; reconcile before proceeding.");
-                if (receipt.Result is { } known) return known;
+                if (prior.TryGetProperty("intentFingerprint", out var priorFingerprint) &&
+                    priorFingerprint.ValueKind == JsonValueKind.String && priorFingerprint.GetString() != intentFingerprint)
+                    throw new IOException("Server recorded a different mutation intent; reconcile before proceeding.");
+                if (!prior.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                    throw new IOException("Server mutation receipt has no result; reconcile before proceeding.");
+                return result.Clone();
             }
-            else
-            {
-                receipt = new(operation, fingerprint, JsonSerializer.SerializeToElement(requestFactory(key)), null);
-                DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt), replace: false);
-            }
-            // The exact stored JSON, including expectedVersion, IDs, time and request key,
-            // is reused if the network or process lost the earlier acknowledgment.
-            var result = await client.CallAsync(operation, receipt.Request, ct);
-            DesktopSecretFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(receipt with { Result = result }));
-            return result;
+
+            var generated = JsonSerializer.SerializeToElement(requestFactory(key));
+            if (generated.ValueKind != JsonValueKind.Object)
+                throw new IOException("Mutation request factory did not return an object.");
+            var request = generated.EnumerateObject().ToDictionary(item => item.Name, item => item.Value.Clone());
+            request["_clientIntentFingerprint"] = JsonSerializer.SerializeToElement(intentFingerprint);
+            return await client.CallAsync(operation, request, ct);
         }
         finally { gate.Release(); }
     }
@@ -100,30 +89,25 @@ internal sealed class WorkflowMutationJournal
     internal async Task<string?> SavedPromptAsync(string scope, CancellationToken ct)
     {
         var key = DesktopPromptJournal.Fingerprint(client.ClientId + "\n" + scope + ":prompt");
-        var path = Path.Combine(directory, key + ".dpapi");
-        await gate.WaitAsync(ct);
-        try
-        {
-            if (!File.Exists(path)) return null;
-            var receipt = JsonSerializer.Deserialize<Receipt>(DesktopSecretFile.Read(path))
-                ?? throw new IOException("Unreadable protocol request journal.");
-            if (receipt.Operation != "record" || WorkflowV2Client.RequiredString(receipt.Request, "kind") != "PROMPT")
-                throw new IOException("Unexpected saved prompt request.");
-            return WorkflowV2Client.RequiredString(receipt.Request, "content");
-        }
-        finally { gate.Release(); }
+        var receipt = await client.CallAsync("mutation_receipt", new { operation = "record", idempotencyKey = key }, ct);
+        if (!receipt.TryGetProperty("found", out var found) || found.ValueKind != JsonValueKind.True ||
+            !receipt.TryGetProperty("request", out var request) || request.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!request.TryGetProperty("kind", out var kind) || kind.GetString() != "PROMPT")
+            throw new IOException("Server receipt is not a saved prompt.");
+        return WorkflowV2Client.RequiredString(request, "content");
     }
 }
 
 internal sealed class WorkflowV2Protocol
 {
     private readonly WorkflowV2Client client;
-    private readonly WorkflowMutationJournal journal;
+    private readonly WorkflowServerReceipts journal;
 
     internal WorkflowV2Protocol(WorkflowV2Client client)
     {
         this.client = client;
-        journal = new(client);
+        journal = new WorkflowServerReceipts(client);
     }
 
     internal Task<string?> SavedPromptAsync(string commandId, DesktopPromptStage stage, CancellationToken ct) =>

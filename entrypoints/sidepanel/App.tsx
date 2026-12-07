@@ -1,4 +1,5 @@
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
+import {browser} from 'wxt/browser';
 import GuideTab from './GuideTab';
 import PermissionsTab from './PermissionsTab';
 import LocalMcpPanel from './LocalMcpPanel';
@@ -10,6 +11,12 @@ export default function App(){
   const [activeTab,setActiveTab]=useState<Tab>('guide');
   const [theme,setTheme]=useState<'dark'|'light'>(()=>window.localStorage.getItem(themeKey)==='light'?'light':'dark');
   const [permissionError,setPermissionError]=useState('');
+  useEffect(()=>{
+    const sync=()=>{void browser.runtime.sendMessage({type:'AGENTSYNC_SERVER_SYNC'}).catch(()=>{});};
+    sync();
+    const timer=window.setInterval(sync,2500);
+    return ()=>window.clearInterval(timer);
+  },[]);
   return <main data-theme={theme}>
     <header className="brand-header">
       <div className="brand-lockup"><img src="/agentsync-icons/agentsync-128.png" alt=""/><div>

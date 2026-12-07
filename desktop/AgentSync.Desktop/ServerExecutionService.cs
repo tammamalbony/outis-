@@ -10,7 +10,7 @@ public partial class MainWindow
 {
     private WorkflowV2Client? workflowClient;
     private string? workflowClientOrigin;
-    private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
+    private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer detectorTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool detectorReportBusy;
     private readonly CancellationTokenSource workflowShutdown = new();

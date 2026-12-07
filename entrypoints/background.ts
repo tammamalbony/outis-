@@ -40,6 +40,11 @@ export default defineBackground(()=>{
     if(change.status==='complete'&&tab.url?.startsWith('https://chatgpt.com/'))reportAfterTabChange();
   });
   browser.windows.onFocusChanged.addListener(reportAfterTabChange);
+  browser.runtime.onMessage.addListener((message,sender)=>{
+    if(sender.id!==browser.runtime.id||!message||typeof message!=='object'||
+      (message as {type?:unknown}).type!=='AGENTSYNC_SERVER_SYNC')return;
+    return synchronizeServerCommands().then(()=>({ok:true}),()=>({ok:false}));
+  });
   void ensureAlarm().catch(()=>{});
   void browser.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>{});
   connect();

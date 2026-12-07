@@ -119,7 +119,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_tasks (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, position INTEGER NOT NULL, source_key TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(workflow_id,position), UNIQUE(workflow_id,source_key))",
     "CREATE TABLE IF NOT EXISTS v2_commands (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, workflow_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS v2_events (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, created TEXT NOT NULL, body TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS v2_requests (client_id TEXT NOT NULL, operation TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(client_id,operation,key))",
+    "CREATE TABLE IF NOT EXISTS v2_requests (client_id TEXT NOT NULL, operation TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, request_body TEXT NOT NULL DEFAULT '{}', intent_fingerprint TEXT, PRIMARY KEY(client_id,operation,key))",
     "CREATE TABLE IF NOT EXISTS v2_reservations (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, kind TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_messages (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_records (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL)",
@@ -163,6 +163,11 @@ def transaction(path):
             raise RuntimeError("Unsupported v2 database version")
         for statement in DDL[1:]:
             db.execute(statement)
+        request_columns = {row[1] for row in db.execute("PRAGMA table_info(v2_requests)")}
+        if "request_body" not in request_columns:
+            db.execute("ALTER TABLE v2_requests ADD COLUMN request_body TEXT NOT NULL DEFAULT '{}'")
+        if "intent_fingerprint" not in request_columns:
+            db.execute("ALTER TABLE v2_requests ADD COLUMN intent_fingerprint TEXT")
         yield db
         db.commit()
     except BaseException:
@@ -1494,7 +1499,8 @@ def start_dashboard_test(path, body):
             return json.loads(prior["result"])
         request = {k: v for k, v in body.items() if k != "desktopClientId"}
         result = {"ok": True, **start_server_test(db, desktop, request)}
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop_id, operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop_id, operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -2305,7 +2311,8 @@ def dashboard_blocker_decision(path, body):
             for command in db.execute("SELECT id,body FROM v2_commands WHERE workflow_id=? AND kind='USER_DECISION_REQUIRED' AND acked=0", (w["id"],)).fetchall():
                 if json.loads(command["body"]).get("blockerMessageId") == blocker["id"]:
                     db.execute("UPDATE v2_commands SET acked=1 WHERE id=?", (command["id"],))
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop["id"], operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -2325,7 +2332,8 @@ def dashboard_workflow_control(path, body):
             need(prior["fingerprint"] == fingerprint, "idempotencyKey", "Key reused for different request", "CONFLICT", 409)
             return json.loads(prior["result"])
         result = {"ok": True, **run(db, desktop, "control", body)}
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop["id"], operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -2370,7 +2378,8 @@ def dashboard_queue_a0_plan(path, body):
                 {"workflowId": w["id"], "taskId": task["id"], "agentId": owner["agent_id"],
                  "conversationId": owner["conversation_id"], "ownershipEpoch": owner["epoch"], "dispatchAttempt": 1})
         result = {"ok": True, "commandId": command_id, "alreadyQueued": bool(command), "workflowId": w["id"]}
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop["id"], operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -2407,7 +2416,8 @@ def dashboard_queue_a0_review(path, body):
                 {"workflowId": w["id"], "taskId": task["id"], "roundId": round_row["id"], "agentId": owner["agent_id"],
                  "conversationId": owner["conversation_id"], "ownershipEpoch": owner["epoch"], "dispatchAttempt": 1})
         result = {"ok": True, "commandId": command_id, "alreadyQueued": bool(command), "workflowId": w["id"]}
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop["id"], operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -2443,7 +2453,8 @@ def dashboard_queue_a0_closeout(path, body):
                 {"workflowId": w["id"], "agentId": owner["agent_id"], "conversationId": owner["conversation_id"],
                  "ownershipEpoch": owner["epoch"], "dispatchAttempt": 1})
         result = {"ok": True, "commandId": command_id, "alreadyQueued": bool(command), "workflowId": w["id"]}
-        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,NULL)",
+                   (desktop["id"], operation, key, fingerprint, encoded(result), encoded(body)))
         return result
 
 
@@ -3870,6 +3881,35 @@ def dispatch(path, operation, body, token=None):
         if operation == "register":
             return {"ok": True, **register(db, body)}
         client = auth(db, token)
+        if operation == "mutation_receipt":
+            need(client["kind"] in ("DESKTOP", "EXTENSION"), "credential", "Registered execution client required", "FORBIDDEN", 403)
+            fields(body, ("operation", "idempotencyKey"))
+            mutation = string(body["operation"], "operation", 80)
+            key = string(body["idempotencyKey"], "idempotencyKey")
+            need(mutation in MUTATIONS, "operation", "Unsupported receipt operation")
+            row = db.execute("SELECT request_body,intent_fingerprint,result FROM v2_requests WHERE client_id=? AND operation=? AND key=?",
+                             (client["id"], mutation, key)).fetchone()
+            if not row:
+                return {"ok": True, "found": False}
+            saved_result = json.loads(row["result"])
+            if mutation == "cleanup_intent":
+                saved_result["dispatchAllowed"] = False
+                saved_result["replayed"] = True
+            return {"ok": True, "found": True,
+                    "intentFingerprint": row["intent_fingerprint"],
+                    "request": json.loads(row["request_body"] or "{}"),
+                    "result": saved_result}
+        client_intent_fingerprint = body.pop("_clientIntentFingerprint", None)
+        need(client_intent_fingerprint is None or
+             isinstance(client_intent_fingerprint, str) and re.fullmatch(r"[a-f0-9]{64}", client_intent_fingerprint),
+             "_clientIntentFingerprint", "Expected SHA-256 intent fingerprint")
+        request_body = dict(body)
+        if client_intent_fingerprint is not None:
+            request_body["_clientIntentFingerprint"] = client_intent_fingerprint
+        request_body_text = encoded(request_body)
+        # The intent digest is receipt metadata, not part of the API payload identity.
+        # Excluding it preserves idempotency for receipts written before this field existed.
+        request_fingerprint = digest(encoded(body))
         if operation == "commands":
             need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
                  "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
@@ -3877,12 +3917,15 @@ def dispatch(path, operation, body, token=None):
             need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
         if operation in MUTATIONS:
             key = string(body.get("idempotencyKey"), "idempotencyKey")
-            fingerprint = digest(encoded(body))
+            fingerprint = request_fingerprint
             prior = db.execute("SELECT * FROM v2_requests WHERE client_id=? AND operation=? AND key=?",
                                (client["id"], operation, key)).fetchone()
             if prior:
                 need(prior["fingerprint"] == fingerprint, "idempotencyKey",
                      "Key reused for different request", "CONFLICT", 409)
+                need(not prior["intent_fingerprint"] or not client_intent_fingerprint or
+                     prior["intent_fingerprint"] == client_intent_fingerprint,
+                     "_clientIntentFingerprint", "Key reused for different mutation intent", "CONFLICT", 409)
                 replay = json.loads(prior["result"])
                 if operation == "cleanup_intent":
                     # A retry after a lost response cannot grant another external
@@ -3893,8 +3936,8 @@ def dispatch(path, operation, body, token=None):
             need(client["seen"] >= time.time() - limit("STALE_SECONDS", 60), "heartbeat",
                  "Heartbeat expired; reconcile before acting", "STALE_CLIENT", 409)
             result = {"ok": True, **run(db, client, operation, body)}
-            db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)",
-                       (client["id"], operation, key, fingerprint, encoded(result)))
+            db.execute("INSERT INTO v2_requests (client_id,operation,key,fingerprint,result,request_body,intent_fingerprint) VALUES(?,?,?,?,?,?,?)",
+                       (client["id"], operation, key, fingerprint, encoded(result), request_body_text, client_intent_fingerprint))
             return result
         return {"ok": True, **run(db, client, operation, body)}
 

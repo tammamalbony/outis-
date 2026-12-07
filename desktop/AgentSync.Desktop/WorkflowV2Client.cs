@@ -23,7 +23,6 @@ internal sealed class WorkflowV2Client : IDisposable
     private sealed record Identity(string InstallationId, string? ClientId, string? Token);
     private Identity identity;
     internal string? ClientId => identity.ClientId;
-    internal string JournalDirectory => Path.GetDirectoryName(identityPath)!;
     internal string ServerOrigin => endpoint.GetLeftPart(UriPartial.Authority);
     internal bool Registered => !string.IsNullOrEmpty(identity.ClientId) && !string.IsNullOrEmpty(identity.Token);
 
@@ -107,38 +106,6 @@ internal sealed class WorkflowV2Client : IDisposable
         CallAsync("active_task", new { workflowId }, ct);
     internal Task<JsonElement> SummaryAsync(string workflowId, CancellationToken ct) =>
         CallAsync("summary", new { workflowId }, ct);
-    internal sealed record PendingServerTest(string idempotencyKey, string installationId, object todo,
-        string repository, string baseBranch, string chromeProfile);
-    private string ServerTestPath => Path.Combine(JournalDirectory, "server-test-pending.dpapi");
-    private string LastServerTestPath => Path.Combine(JournalDirectory, "server-test-latest.dpapi");
-    internal bool HasPendingServerTest => File.Exists(ServerTestPath);
-    internal string? ReadLastServerTest() => File.Exists(LastServerTestPath)
-        ? Encoding.UTF8.GetString(DesktopSecretFile.Read(LastServerTestPath)) : null;
-    internal async Task<JsonElement> StartServerTestAsync(string installationId, string name, string content,
-        string repository, string baseBranch, string chromeProfile, CancellationToken ct)
-    {
-        if (HasPendingServerTest) throw new InvalidOperationException("Resolve the previous server test request before starting another.");
-        if (string.IsNullOrWhiteSpace(installationId) || installationId.Length > 200 ||
-            string.IsNullOrWhiteSpace(name) || name.Length > 260 || string.IsNullOrWhiteSpace(content) || content.Length > 300000 ||
-            string.IsNullOrWhiteSpace(repository) || repository.Length > 500 || string.IsNullOrWhiteSpace(baseBranch) || baseBranch.Length > 200 ||
-            string.IsNullOrWhiteSpace(chromeProfile) || chromeProfile.Length > 120)
-            throw new ArgumentException("Check the selected installation, profile, repository, branch and TODO.");
-        var pending = new PendingServerTest(Guid.NewGuid().ToString("N"), installationId, new { name, content }, repository, baseBranch, chromeProfile);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(pending);
-        if (bytes.Length > 300 * 1024) throw new ArgumentException("The encoded TODO request exceeds the server limit.");
-        DesktopSecretFile.Write(ServerTestPath, bytes, replace: false);
-        return await RetryServerTestAsync(ct);
-    }
-    internal async Task<JsonElement> RetryServerTestAsync(CancellationToken ct)
-    {
-        if (!HasPendingServerTest) throw new InvalidOperationException("No pending server test request.");
-        using var request = JsonDocument.Parse(DesktopSecretFile.Read(ServerTestPath));
-        var result = await CallAsync("start_server_test", request.RootElement, ct);
-        var workflowId = RequiredString(result, "workflowId");
-        DesktopSecretFile.Write(LastServerTestPath, Encoding.UTF8.GetBytes(workflowId));
-        File.Delete(ServerTestPath);
-        return result;
-    }
     internal Task<JsonElement> ReadRecordAsync(string workflowId, string kind, string reference, int offset, CancellationToken ct) =>
         CallAsync("read_record", new { workflowId, kind, @ref = reference, offset, limit = 4096 }, ct);
 

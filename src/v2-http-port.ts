@@ -54,29 +54,52 @@ async function readRecord(c:Credential,workflowId:string,kind:'PROMPT'|'RESPONSE
   }
   if(await fingerprint(content)!==fingerprintValue)throw new Error('V2 record content fingerprint mismatch.');return {ref,kind,content,fingerprint:fingerprintValue};
 }
-/** Persist exact mutation bodies so a lost HTTP acknowledgment retries byte-for-byte. */
+type MutationReceipt={request?:Json;result?:Json;intentFingerprint?:string|null};
+async function mutationReceipt(c:Credential,operation:string,key:string):Promise<MutationReceipt|undefined>{
+  const result=await request('mutation_receipt',{operation,idempotencyKey:key},c.token);
+  if(result.found!==true)return undefined;
+  return {request:result.request&&typeof result.request==='object'?object(result.request):undefined,
+    result:result.result&&typeof result.result==='object'?object(result.result):undefined,
+    intentFingerprint:typeof result.intentFingerprint==='string'?result.intentFingerprint:null};
+}
+function withIntent(body:Json,intentFingerprint:string):Json{return {...body,_clientIntentFingerprint:intentFingerprint};}
+async function validateReceipt(receipt:MutationReceipt,intentFingerprint:string):Promise<Json>{
+  if(receipt.intentFingerprint&&receipt.intentFingerprint!==intentFingerprint)throw new Error('Server recorded a different mutation intent. Reconcile before retrying.');
+  if(!receipt.result)throw new Error('Server mutation receipt has no result. Reconcile before retrying.');
+  return receipt.result;
+}
+/** The server owns the durable exact request and result; Chrome stores no workflow mutation journal. */
 async function mutate(c:Credential,operation:string,key:string,bodyWithoutVersion:Json):Promise<Json>{
-  const storageKey=mutationPrefix+encodeURIComponent(c.clientId+':'+operation+':'+key);
-  const saved=(await browser.storage.local.get(storageKey))[storageKey] as {body:Json;result?:Json}|undefined;
-  if(saved?.result)return saved.result;
-  let body:Json;
-  if(saved)body=saved.body;
-  else{
-    const current=await status(c,string(bodyWithoutVersion.workflowId));
-    body={...bodyWithoutVersion,expectedVersion:version(current.version)};
-    await browser.storage.local.set({[storageKey]:{body}});
-  }
-  const result=await request(operation,body,c.token);
-  await browser.storage.local.set({[storageKey]:{body,result}});
-  return result;
+  const intentFingerprint=await fingerprint(JSON.stringify({operation,bodyWithoutVersion}));
+  const prior=await mutationReceipt(c,operation,key);
+  if(prior)return validateReceipt(prior,intentFingerprint);
+  const current=await status(c,string(bodyWithoutVersion.workflowId));
+  const body=withIntent({...bodyWithoutVersion,expectedVersion:version(current.version)},intentFingerprint);
+  return request(operation,body,c.token);
 }
 async function createMutation(c:Credential,operation:string,key:string,body:Json):Promise<Json>{
-  const storageKey=mutationPrefix+encodeURIComponent(c.clientId+':'+operation+':'+key);
-  const saved=(await browser.storage.local.get(storageKey))[storageKey] as {body:Json;result?:Json}|undefined;
-  if(saved?.result)return saved.result;
-  if(saved&&JSON.stringify(saved.body)!==JSON.stringify(body))throw new Error('Conflicting local v2 mutation journal.');
-  if(!saved)await browser.storage.local.set({[storageKey]:{body}});
-  const result=await request(operation,body,c.token);await browser.storage.local.set({[storageKey]:{body,result}});return result;
+  const intentFingerprint=await fingerprint(JSON.stringify({operation,body}));
+  const prior=await mutationReceipt(c,operation,key);
+  if(prior)return validateReceipt(prior,intentFingerprint);
+  return request(operation,withIntent(body,intentFingerprint),c.token);
+}
+async function migrateLegacyMutationJournals(c:Credential):Promise<void>{
+  const stored=await browser.storage.local.get(null);
+  for(const [storageKey,value] of Object.entries(stored)){
+    if(!storageKey.startsWith(mutationPrefix))continue;
+    let identity:string,operation:string,key:string;
+    try{
+      const parts=decodeURIComponent(storageKey.slice(mutationPrefix.length)).split(':');
+      identity=parts.shift()??'';operation=parts.shift()??'';key=parts.join(':');
+    }catch{continue;}
+    if(identity!==c.clientId||!operation||!key)continue;
+    const saved=value as {body?:Json};
+    const prior=await mutationReceipt(c,operation,key);
+    if(prior){await browser.storage.local.remove(storageKey);continue;}
+    if(!saved?.body)continue;
+    await request(operation,saved.body,c.token);
+    await browser.storage.local.remove(storageKey);
+  }
 }
 async function sendMessage(c:Credential,workflowId:string,type:string,payload:Json,corr:Json,key:string):Promise<Json>{
   const reserveKey=key+':reserve';
@@ -91,9 +114,8 @@ async function recordEvidence(c:Credential,workflowId:string,content:string,key:
 }
 async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCommand>{
   const key=command.commandId+':prompt:'+command.stage+':'+command.executionId;
-  const storageKey=mutationPrefix+encodeURIComponent(c.clientId+':record:'+key);
-  const saved=(await browser.storage.local.get(storageKey))[storageKey] as {body?:Json}|undefined;
-  const content=promptContentForRecord(command.prompt,saved);
+  const saved=await mutationReceipt(c,'record',key);
+  const content=promptContentForRecord(command.prompt,saved?.request?{body:saved.request}:undefined);
   const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'PROMPT',content,
     idempotencyKey:key,correlation:{agentId:command.agentId,conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,
       taskId:command.taskId,...(command.agentSlot==='A0'?{}:{roundId:command.roundId,executionId:command.executionId}),...(command.blockerMessageId?{blockerMessageId:command.blockerMessageId}:{})},stage:command.stage,...(command.agentSlot==='A0'&&command.stage==='D_FOLLOW_UP'?{replyCommandId:command.commandId}:{})});
@@ -143,6 +165,7 @@ export const v2HttpPort:WorkerServerPort={
     if(saved.installationId!==installationId)throw new Error('V2 installation identity mismatch.');
     const result=await request('heartbeat',{},saved.token);
     if(result.clientId!==saved.clientId)throw new Error('V2 server client identity mismatch.');
+    await migrateLegacyMutationJournals(saved);
     return {clientId:saved.clientId,installationId};
   },
   async heartbeat(client){const c=await credential(client);const result=await request('heartbeat',{},c.token);if(result.clientId!==c.clientId)throw new Error('V2 heartbeat identity mismatch.');},
