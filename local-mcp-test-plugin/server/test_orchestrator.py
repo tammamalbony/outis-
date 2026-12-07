@@ -507,14 +507,25 @@ class FoundationTests(unittest.TestCase):
                 content='{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"supervisor-1","ready":true}}')
             self.assertEqual(self.accept_chrome_ack(wid, instructions, paired)["type"], "INSTRUCTIONS_ACK")
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "C_WORK")
-            self.capture(wid, chrome, "C_WORK", paired)
+            a0_work = self.capture(wid, chrome, "C_WORK", paired)
             self.call(paired, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
 
             prior_review_ref = None
             for report_type in ("A0_TO_COORDINATOR", "A0_FINISH"):
                 report = {"type": report_type, "workflowId": wid, "taskId": handoff["taskId"],
                           "agentId": handoff["agentId"], "summary": "Awaiting review"}
-                self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
+                if report_type == "A0_TO_COORDINATOR":
+                    with v2.transaction(self.path) as db:
+                        ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (a0_work["promptId"],)).fetchone()[0]
+                        db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded(report), ref))
+                    request = {"workflowId": wid, "promptId": a0_work["promptId"], "responseRef": ref,
+                               "ownershipEpoch": chrome["ownershipEpoch"], "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+                    accepted = self.call(paired, "accept_a0_response", request)
+                    self.assertTrue(accepted["reported"])
+                    self.assertEqual(self.call(paired, "accept_a0_response", request), accepted)
+                    self.assertTrue(self.call(paired, "accept_a0_response", {**request, "idempotencyKey": self.key()})["alreadyReported"])
+                else:
+                    self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
                 review = pending(self.desktop, "COORDINATOR_A0_REPORT")
                 with self.assertRaisesRegex(v2.Rejected, "Previous coordinator review"):
                     self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})

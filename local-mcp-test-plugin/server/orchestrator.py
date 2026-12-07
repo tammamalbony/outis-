@@ -2377,6 +2377,33 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "accept_a0_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "ownershipEpoch", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"])
+        need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+        row = db.execute("""SELECT p.*,c.epoch,a.slot,r.body AS response_body FROM v2_prompts p
+            JOIN v2_conversations c ON c.id=p.conversation_id JOIN v2_agents a ON a.id=c.agent_id
+            JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] == "A0" and row["stage"] in ("C_WORK", "D_FOLLOW_UP") and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured A0 response required", "CONFLICT", 409)
+        need(type(body["ownershipEpoch"]) is int and body["ownershipEpoch"] == row["epoch"], "ownershipEpoch", "Stale conversation owner", "STALE_EPOCH", 409)
+        expected(w, body)
+        reply = db.execute("SELECT c.body FROM v2_reply_deliveries d JOIN v2_commands c ON c.id=d.command_id WHERE d.prompt_id=?", (row["id"],)).fetchone()
+        if reply and json.loads(reply["body"]).get("finishApproved") is True:
+            return {"reported": False, "reason": "FINISH_ACKNOWLEDGMENT"}
+        try:
+            packet = json.loads(normalize_copied_json(row["response_body"]))
+        except (ValueError, RecursionError):
+            return {"reported": False, "reason": "NO_REPORT"}
+        if not isinstance(packet, dict) or packet.get("type") not in ("A0_TO_COORDINATOR", "A0_FINISH"):
+            return {"reported": False, "reason": "NO_REPORT"}
+        prior = db.execute("SELECT id FROM v2_a0_inbox WHERE workflow_id=? AND body=? ORDER BY rowid DESC LIMIT 1", (w["id"], encoded(packet))).fetchone()
+        if prior:
+            return {"reported": True, "reportId": prior["id"], "alreadyReported": True}
+        result = accept_a0_report(db, client, {"workflowId": w["id"], "packet": packet, "idempotencyKey": body["idempotencyKey"]})
+        return {**result, "reported": True, "alreadyReported": False}
     if operation == "accept_worker_response":
         fields(body, ("workflowId", "promptId", "responseRef", "ownershipEpoch", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"])
@@ -2868,7 +2895,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

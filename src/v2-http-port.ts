@@ -308,7 +308,8 @@ export const v2HttpPort:WorkerServerPort={
       responseRef:receipt.responseRef,responseFingerprint:receipt.fingerprint,complete:true,capturedAt:capture.capturedAt,
       ...(capture.providerMessageId?{providerMessageId:capture.providerMessageId}:{})},correlation(command),key+':response');
     if(command.agentSlot==='A0'&&(command.stage==='C_WORK'||command.stage==='D_FOLLOW_UP')){
-      if(command.assignment?.finishApproved!==true)await relayA0Reply(command.workflowId,capture.body);
+      await mutate(c,'accept_a0_response',key+':server-a0',{workflowId:command.workflowId,promptId:command.promptId,
+        responseRef:receipt.responseRef,ownershipEpoch:command.ownershipEpoch,idempotencyKey:key+':server-a0'});
       return;
     }
     if(command.stage==='A_INITIALIZE'||command.stage==='B_INSTRUCTIONS'){
