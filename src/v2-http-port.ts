@@ -105,12 +105,6 @@ function parsePacket(body:string,expected:string):Json{
   let parsed:unknown;try{parsed=JSON.parse(normalizeCopiedJson(body));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
   const packet=object(parsed);if(packet.type!==expected)throw new Error('Worker response packet type does not match the server transition.');return object(packet.payload);
 }
-function stageFor(agentState:string,assignment:Json,previous:Json[],execution:Json|undefined):PromptCommand['stage']{
-  if(agentState==='INITIALIZING')return 'A_INITIALIZE';if(agentState==='INITIALIZED')return 'B_INSTRUCTIONS';
-  if(execution?.outcome==='WORK_COMPLETE'&&!execution.finishMessageId)return 'E_FINISH';
-  if(previous.some(p=>(p.stage==='C_WORK'||p.stage==='D_FOLLOW_UP')&&p.roundId!==assignment.roundId))return 'D_FOLLOW_UP';
-  return 'C_WORK';
-}
 function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVersion:number,stage:PromptCommand['stage'],promptId:string,prompt:string,promptFingerprint:string,dispatchAllowed:boolean):PromptCommand{
   const assignment=object(payload.assignment);
   return {commandId,ownerClientId,stateVersion,workflowId:string(payload.workflowId),taskId:string(payload.taskId),roundId:string(payload.roundId),
@@ -204,8 +198,6 @@ export const v2HttpPort:WorkerServerPort={
       const s=await status(c,string(row.workflowId));const agents=array(s.agents).map(object),agent=agents.find(a=>a.agentId===payload.agentId);if(!agent)continue;
       const owned=array(s.ownedConversations).map(object).find(v=>v.conversationId===payload.conversationId);if(!owned)continue;
       const prior=array(owned.prompts).map(object);
-      const execution=array(s.executions??[]).map(object).find(x=>x.executionId===payload.executionId);
-      if(execution?.outcome&&execution.outcome!=='WORK_COMPLETE')continue;
       const isFinish=row.kind==='WORKER_FINISH',isDecision=row.kind==='WORKER_DECISION';
       const decisionCorrelation=isDecision?object(payload.correlation):undefined;
       if(isDecision&&(payload.scope!=='EXECUTION'||payload.continuationStage!=='D_FOLLOW_UP'||
@@ -215,7 +207,8 @@ export const v2HttpPort:WorkerServerPort={
         typeof payload.blockerMessageId!=='string'))continue;
       const assignment=isA0?{agentSlot:'A0',task:payload.task,repositorySetup:payload.repositorySetup,previousTaskSummary:payload.previousTaskSummary,summary:payload.summary,finishApproved:payload.finishApproved}:isFinish?(payload.promptProtocol&&typeof payload.promptProtocol==='object'?object(payload.promptProtocol):{}):
         isDecision?{agentSlot:agent.slot,role:agent.slot,scope:payload.blocker,decision:payload.decision,selectedOptionId:payload.selectedOptionId}:object(payload.assignment);
-      const stage=isReply?'D_FOLLOW_UP':isA0?(agent.state==='INITIALIZING'?'A_INITIALIZE':agent.state==='INITIALIZED'?'B_INSTRUCTIONS':'C_WORK'):isFinish?'E_FINISH':isDecision?'D_FOLLOW_UP':stageFor(string(agent.state),assignment,prior,execution);
+      if(typeof row.nextStage!=='string'||!['A_INITIALIZE','B_INSTRUCTIONS','C_WORK','D_FOLLOW_UP','E_FINISH'].includes(row.nextStage))continue;
+      const stage=row.nextStage as PromptCommand['stage'];
       // Keep an already prepared prompt through restart. A captured prompt is replayed
       // from the local journal; the status snapshot supplies only its durable reference.
       const current=prior.find(p=>(isReply?p.replyCommandId===row.commandId:isA0?p.taskId===payload.taskId:p.executionId===payload.executionId)&&p.stage===stage&&

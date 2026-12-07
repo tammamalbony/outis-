@@ -415,6 +415,7 @@ class FoundationTests(unittest.TestCase):
         chrome_ids = []
         for pass_number in (1, 2):
             command = pending(paired, "A0_TASK_HANDOFF")
+            self.assertEqual(command["nextStage"], "A_INITIALIZE")
             handoff = command["payload"]
             init_prompt = handoff["initializationPrompt"]
             readiness = handoff["readinessPrompt"]
@@ -456,9 +457,11 @@ class FoundationTests(unittest.TestCase):
             init = self.capture(wid, chrome, "A_INITIALIZE", paired)
             self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
                          "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+            self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "B_INSTRUCTIONS")
             instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
             self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
                          "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
+            self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "C_WORK")
             self.capture(wid, chrome, "C_WORK", paired)
             self.call(paired, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
 
@@ -509,6 +512,7 @@ class FoundationTests(unittest.TestCase):
                           "responseRef": recorded["ref"], "idempotencyKey": self.key()})
                 prior_review_ref = recorded["ref"]
                 reply = pending(paired, "A0_COORDINATOR_REPLY")
+                self.assertEqual(reply["nextStage"], "D_FOLLOW_UP")
                 self.assertEqual(reply["payload"]["conversationId"], chrome["conversationId"])
                 self.assertEqual(reply["payload"]["finishApproved"], report_type == "A0_FINISH")
                 reply_prompt = reply["payload"]["replyPrompt"]
@@ -845,6 +849,7 @@ class FoundationTests(unittest.TestCase):
         plan = {"taskId": task_id, "roundId": round_id, "strategy": "fixture", "assignments": assignments}
         started = self.message(wid, "EXECUTION_PLAN", plan, plan_prompt)
         command = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT")
+        self.assertEqual(command["nextStage"], "A_INITIALIZE")
         assigned = command["payload"]
         identity = f"AgentSync worker A1; agent ID {assigned['agentId']}; workflow {wid}; task {task_id}; execution {assigned['executionId']}; conversation {assigned['conversationId']}."
         expected = "\n\n".join((identity, "Initialize this worker conversation and wait for the next instruction. Do not start repository work yet.",
@@ -867,8 +872,16 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(restored["payload"]["initializationPrompt"], expected)
         self.assertEqual(restored["payload"]["readinessPrompt"], expected_ready)
         self.assertEqual(json.loads(restored["payload"]["workPrompt"].split("\n\n")[4]), assigned["assignment"])
+        wc = self.initialize(wid, "A1", self.extension, command["payload"], verify_stages=True)
+        ready_command = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["commandId"] == command["commandId"])
+        self.assertEqual(ready_command["nextStage"], "C_WORK")
+        with v2.transaction(self.path) as db:
+            db.execute("INSERT INTO v2_executions(id,workflow_id,task_id,round_id,agent_id,slot,assignment) VALUES(?,?,?,?,?,?,?)",
+                       ("prior-execution", wid, task_id, "prior-round", wc["agentId"], "A1", "{}"))
+        self.assertEqual(next(c for c in self.call(self.extension, "commands", {})["commands"] if c["commandId"] == command["commandId"])["nextStage"], "D_FOLLOW_UP")
+        with v2.transaction(self.path) as db:
+            db.execute("DELETE FROM v2_executions WHERE id='prior-execution'")
         self.call(self.extension, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
-        wc = self.initialize(wid, "A1", self.extension, command["payload"])
         captured = self.capture(wid, wc, "C_WORK", self.extension)
         blocker = {"question": "Use which implementation?", "why": "Two approaches remain.",
                    "options": [{"optionId": "use-a", "label": "Approach A", "consequence": "Add one adapter."},
@@ -898,6 +911,7 @@ class FoundationTests(unittest.TestCase):
         worker_decision = next(c for c in self.call(self.extension, "commands", {})["commands"]
                                if c["kind"] == "WORKER_DECISION")
         self.assertEqual(worker_decision["payload"]["continuationStage"], "D_FOLLOW_UP")
+        self.assertEqual(worker_decision["nextStage"], "D_FOLLOW_UP")
         decision_payload = worker_decision["payload"]
         self.assertEqual(decision_payload["scope"], "EXECUTION")
         for field in ("agentId", "conversationId", "ownershipEpoch", "taskId", "roundId", "executionId"):
@@ -936,6 +950,7 @@ class FoundationTests(unittest.TestCase):
             "remaining": [], "artifacts": [], "checks": [], "blockers": []}, followup, self.extension)
         self.assertTrue(result["finishCommandQueued"])
         finish = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_FINISH")
+        self.assertEqual(finish["nextStage"], "E_FINISH")
         finish_payload = finish["payload"]
         finish_identity = f"AgentSync worker A1; agent ID {wc['agentId']}; workflow {wid}; task {task_id}; execution {wc['executionId']}; conversation {wc['conversationId']}."
         finish_prompt = finish_payload["finishPrompt"]
@@ -1092,7 +1107,7 @@ class FoundationTests(unittest.TestCase):
                                       "I independently checked the exact conversation")
         self.assertEqual(result["state"], "COMPLETED")
 
-    def initialize(self, wid, slot, actor, execution=None):
+    def initialize(self, wid, slot, actor, execution=None, verify_stages=False):
         agent = next(a for a in self.status(wid, actor)["agents"] if a["slot"] == slot)
         corr = {k: agent[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
         ev = self.mutate(wid, "record", actor, kind="EVIDENCE", content="Observed exact fixture " + slot)
@@ -1103,6 +1118,9 @@ class FoundationTests(unittest.TestCase):
         pc = self.capture(wid, corr, "A_INITIALIZE", actor)
         self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
                      "acknowledgedIdentity": True, "waitConfirmed": True}, pc, actor)
+        if verify_stages:
+            command = next(c for c in self.call(actor, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT" and c["payload"]["agentId"] == corr["agentId"])
+            self.assertEqual(command["nextStage"], "B_INSTRUCTIONS")
         pc = self.capture(wid, corr, "B_INSTRUCTIONS", actor)
         self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
                      "instructionVersion": "1", "ready": True}, pc, actor)

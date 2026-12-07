@@ -410,6 +410,29 @@ def worker_decision_payload(db, workflow_id, payload):
     return {**payload, **corr, "scope": "EXECUTION", "continuationPrompt": chrome_worker_work_prompt(prompt_body)}
 
 
+def chrome_command_stage(db, kind, payload):
+    if kind in ("A0_COORDINATOR_REPLY", "WORKER_DECISION"):
+        return "D_FOLLOW_UP"
+    if kind == "WORKER_FINISH":
+        return "E_FINISH"
+    if kind not in ("A0_TASK_HANDOFF", "WORKER_ASSIGNMENT"):
+        return None
+    agent = db.execute("SELECT state FROM v2_agents WHERE id=? AND workflow_id=?", (payload.get("agentId"), payload.get("workflowId"))).fetchone()
+    if not agent:
+        return None
+    if agent["state"] == "INITIALIZING":
+        return "A_INITIALIZE"
+    if agent["state"] == "INITIALIZED":
+        return "B_INSTRUCTIONS"
+    if agent["state"] != "READY":
+        return None
+    if kind == "WORKER_ASSIGNMENT":
+        prior = db.execute("SELECT 1 FROM v2_executions WHERE task_id=? AND agent_id=? AND round_id<>? LIMIT 1",
+                           (payload.get("taskId"), payload.get("agentId"), payload.get("roundId"))).fetchone()
+        return "D_FOLLOW_UP" if prior else "C_WORK"
+    return "C_WORK"
+
+
 def chrome_worker_finish_prompt(body):
     protocol = body["promptProtocol"]
     identity = chrome_worker_identity({**body, "assignment": {"agentSlot": protocol["agentSlot"]}})
@@ -2531,6 +2554,7 @@ def run(db, client, operation, body):
                            (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
                             or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
+                             "nextStage": chrome_command_stage(db, kind, payload),
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
