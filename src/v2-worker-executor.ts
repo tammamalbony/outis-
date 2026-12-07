@@ -90,11 +90,11 @@ export class WorkerExecutor {
       if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
       // A following server command proves that the prior structured transition
       // committed, even if the browser journal was interrupted before its ACK write.
-      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||(c.agentSlot==='A0'&&c.stage==='C_WORK')){
+      if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||c.stage==='C_WORK'||c.stage==='D_FOLLOW_UP'){
         for(const prior of await this.journal.list()){
           const followsInit=prior.command.conversationId===c.conversationId&&
             (c.stage==='B_INSTRUCTIONS'&&prior.command.stage==='A_INITIALIZE'||
-             c.agentSlot==='A0'&&c.stage==='C_WORK'&&prior.command.stage==='B_INSTRUCTIONS');
+             (c.stage==='C_WORK'||c.stage==='D_FOLLOW_UP')&&prior.command.stage==='B_INSTRUCTIONS'&&prior.command.commandId===c.commandId);
           const followsWork=c.stage==='E_FINISH'&&prior.command.conversationId===c.conversationId&&prior.command.executionId===c.executionId&&
             (prior.command.stage==='C_WORK'||prior.command.stage==='D_FOLLOW_UP');
           if(!followsInit&&!followsWork||prior.phase==='ACKED')continue;
@@ -185,9 +185,9 @@ export class WorkerExecutor {
         j.phase='ACCEPTED';await save();
       }
       if(j.phase==='ACCEPTED'){
-        // A/B share one server delivery command. Keep it outstanding after A so
-        // the server-authorized B_INSTRUCTIONS stage can be delivered next.
-        if(c.stage!=='A_INITIALIZE'&&!(c.agentSlot==='A0'&&c.stage==='B_INSTRUCTIONS')){
+        // Initialization, instructions, and work share the delivery command.
+        // Acknowledge it only after the work response has been accepted.
+        if(c.stage!=='A_INITIALIZE'&&c.stage!=='B_INSTRUCTIONS'){
           await this.server.ackCommand(client,c,c.commandId+':ack');
           j.phase='ACKED';await save();
         }

@@ -898,6 +898,27 @@ class FoundationTests(unittest.TestCase):
         worker_decision = next(c for c in self.call(self.extension, "commands", {})["commands"]
                                if c["kind"] == "WORKER_DECISION")
         self.assertEqual(worker_decision["payload"]["continuationStage"], "D_FOLLOW_UP")
+        decision_payload = worker_decision["payload"]
+        self.assertEqual(decision_payload["scope"], "EXECUTION")
+        for field in ("agentId", "conversationId", "ownershipEpoch", "taskId", "roundId", "executionId"):
+            self.assertEqual(decision_payload[field], decision_payload["correlation"][field])
+        self.assertTrue(worker_decision["dispatchAllowed"])
+        self.assertEqual(worker_decision["currentOwnershipEpoch"], wc["ownershipEpoch"])
+        decision_prompt = decision_payload["continuationPrompt"]
+        self.assertIn('"selectedOptionId":"use-a"', decision_prompt)
+        self.assertIn('"workPrompt":"work"', decision_prompt)
+        self.assertIn('"blockerMessageId":', decision_prompt)
+        # Older queued decisions had correlation only in a nested object.
+        with v2.transaction(self.path) as db:
+            old = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (worker_decision["commandId"],)).fetchone()[0])
+            for field in ("scope", "agentId", "conversationId", "ownershipEpoch", "taskId", "roundId", "executionId", "continuationPrompt"):
+                old.pop(field)
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(old), worker_decision["commandId"]))
+        restored = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["commandId"] == worker_decision["commandId"])
+        self.assertEqual(restored["payload"]["scope"], "EXECUTION")
+        self.assertEqual(restored["payload"]["executionId"], wc["executionId"])
+        self.assertIn('"selectedOptionId":"use-a"', restored["payload"]["continuationPrompt"])
+        self.assertTrue(restored["dispatchAllowed"])
         wc["blockerMessageId"] = raised["blockerMessageId"]
         followup = self.capture(wid, wc, "D_FOLLOW_UP", self.extension)
         owner_status = self.status(wid, self.extension)
@@ -908,11 +929,25 @@ class FoundationTests(unittest.TestCase):
         history = self.call(self.extension, "commands", {"includeAcknowledged": True})["commands"]
         historical_decision = next(c for c in history if c["kind"] == "WORKER_DECISION")
         self.assertFalse(historical_decision["dispatchAllowed"])
+        self.assertEqual(historical_decision["currentOwnershipEpoch"], wc["ownershipEpoch"])
         self.assertEqual(historical_decision["payload"]["blockerMessageId"], raised["blockerMessageId"])
         result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A1", "agentId": wc["agentId"],
             "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["resolved fixture"],
             "remaining": [], "artifacts": [], "checks": [], "blockers": []}, followup, self.extension)
         self.assertTrue(result["finishCommandQueued"])
+        finish = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_FINISH")
+        finish_payload = finish["payload"]
+        finish_identity = f"AgentSync worker A1; agent ID {wc['agentId']}; workflow {wid}; task {task_id}; execution {wc['executionId']}; conversation {wc['conversationId']}."
+        finish_prompt = finish_payload["finishPrompt"]
+        self.assertTrue(finish_prompt.startswith(finish_identity))
+        self.assertIn('type "FINISH_ACK"', finish_prompt)
+        self.assertIn(finish_payload["promptProtocol"]["role"], finish_prompt)
+        with v2.transaction(self.path) as db:
+            old = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (finish["commandId"],)).fetchone()[0])
+            self.assertEqual(old.pop("finishPrompt"), finish_prompt)
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(old), finish["commandId"]))
+        restored_finish = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["commandId"] == finish["commandId"])
+        self.assertEqual(restored_finish["payload"]["finishPrompt"], finish_prompt)
 
     def test_a0_initial_execution_blocker_continues_c_before_allocating_round(self):
         uploaded = self.upload()

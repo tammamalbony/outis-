@@ -393,6 +393,32 @@ def chrome_worker_work_prompt(body):
         'If you need a user decision before continuing, return instead one JSON object with type "BLOCKER" and payload fields question, why, options (at least two objects {optionId,label,consequence}), recommendedOptionId, blockedScope, partialWork (CAN_CONTINUE or MUST_PAUSE). Ask one finite, necessary question and do not invent an answer.'))
 
 
+def worker_decision_payload(db, workflow_id, payload):
+    corr = payload.get("correlation")
+    need(isinstance(corr, dict) and all(key in corr for key in ("agentId", "conversationId", "ownershipEpoch", "taskId", "roundId", "executionId")),
+         "correlation", "Worker decision correlation unavailable", "CONFLICT", 409)
+    row = db.execute("""SELECT x.*,a.slot,c.id AS conversation_id FROM v2_executions x
+        JOIN v2_agents a ON a.id=x.agent_id JOIN v2_conversations c ON c.agent_id=a.id
+        WHERE x.id=? AND x.workflow_id=? AND x.agent_id=? AND x.task_id=? AND x.round_id=? AND c.id=?""",
+        (corr["executionId"], workflow_id, corr["agentId"], corr["taskId"], corr["roundId"], corr["conversationId"])).fetchone()
+    need(row and row["slot"] in WORKER_SLOTS, "correlation", "Worker execution unavailable", "CONFLICT", 409)
+    workflow = db.execute("SELECT repository,base_branch FROM v2_workflows WHERE id=?", (workflow_id,)).fetchone()
+    assignment = {**json.loads(row["assignment"]), "userDecision": {"blockerMessageId": payload["blockerMessageId"],
+        "selectedOptionId": payload["selectedOptionId"], "decision": payload["decision"], "blocker": payload["blocker"]}}
+    prompt_body = {"workflowId": workflow_id, **corr, "assignment": assignment,
+                   "repository": workflow["repository"], "baseBranch": workflow["base_branch"]}
+    return {**payload, **corr, "scope": "EXECUTION", "continuationPrompt": chrome_worker_work_prompt(prompt_body)}
+
+
+def chrome_worker_finish_prompt(body):
+    protocol = body["promptProtocol"]
+    identity = chrome_worker_identity({**body, "assignment": {"agentSlot": protocol["agentSlot"]}})
+    role = protocol.get("role") or "assigned worker"
+    return "\n\n".join((identity,
+        f"Role: {role}. The server accepted your WORK_COMPLETE result. Confirm the assigned scope and report whether it is complete, remaining work, limitations, blockers, artifacts and checks.",
+        'Return one JSON object with type "FINISH_ACK" and payload fields scopeComplete, completed, remaining, limitations, blockers, artifacts and checks. Include agentId and executionId exactly as supplied. Do not claim unverified evidence.'))
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
         body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
@@ -407,6 +433,10 @@ def enqueue(db, client_id, workflow_id, kind, body):
     elif kind == "WORKER_ASSIGNMENT":
         body = {**body, "initializationPrompt": chrome_worker_initialization_prompt(body),
                 "readinessPrompt": chrome_worker_readiness_prompt(body), "workPrompt": chrome_worker_work_prompt(body)}
+    elif kind == "WORKER_DECISION":
+        body = worker_decision_payload(db, workflow_id, body)
+    elif kind == "WORKER_FINISH":
+        body = {**body, "finishPrompt": chrome_worker_finish_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2441,6 +2471,10 @@ def run(db, client, operation, body):
                 payload["readinessPrompt"] = chrome_worker_readiness_prompt(payload)
             if kind == "WORKER_ASSIGNMENT" and "workPrompt" not in payload:
                 payload["workPrompt"] = chrome_worker_work_prompt(payload)
+            if kind == "WORKER_DECISION" and ("continuationPrompt" not in payload or "scope" not in payload or "agentId" not in payload):
+                payload = worker_decision_payload(db, c["workflow_id"], payload)
+            if kind == "WORKER_FINISH" and "finishPrompt" not in payload:
+                payload["finishPrompt"] = chrome_worker_finish_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

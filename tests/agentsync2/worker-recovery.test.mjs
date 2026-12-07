@@ -64,6 +64,20 @@ async function fixture() {
   };
 }
 
+test('worker instructions keep the assignment available until work begins',async()=>{
+  const f=await fixture();
+  f.command.stage='B_INSTRUCTIONS';
+  await f.journal.put({command:structuredClone(f.command),phase:'CAPTURED',tabId:1,url,
+    capture:{body:'ready',fingerprint:await fingerprint('ready'),capturedAt:at(2)}});
+  await f.step();
+  assert.equal(await f.phase(),'ACCEPTED');
+  assert.equal(f.count('ack'),0,'Readiness must not acknowledge the worker assignment.');
+  f.command.stage='C_WORK';f.command.promptId='prompt-work';
+  await f.step();
+  assert.equal((await f.journal.get('prompt-1')).phase,'ACKED','A server work stage settles the readiness journal.');
+  assert.equal(f.count('ack'),0,'The assignment stays available during work.');
+});
+
 test('R01/R02: uncertain Send, Stop-only provisional evidence and restart never resend',async()=>{
   const f=await fixture();f.failSend();
   await f.step();
