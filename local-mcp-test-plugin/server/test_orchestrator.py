@@ -1377,11 +1377,29 @@ class FoundationTests(unittest.TestCase):
 
     def test_server_accepts_closeout_response_and_preserves_approval(self):
         wid, _, a0, _ = self.prepare_two_tasks()
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_closeout(self.path, {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
             db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
             db.commit()
         a0.pop("taskId")
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertTrue(view["canQueueDesktopA0Closeout"])
+        queue_request = {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        queued = v2.dashboard_queue_a0_closeout(self.path, queue_request)
+        self.assertEqual(v2.dashboard_queue_a0_closeout(self.path, queue_request), queued)
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["kind"], "DESKTOP_A0_CLOSEOUT")
+        self.assertTrue(command["automaticDispatch"] and command["dispatchAllowed"])
+        retry = v2.dashboard_queue_a0_closeout(self.path, {**queue_request, "idempotencyKey": self.key()})
+        self.assertEqual(retry["commandId"], queued["commandId"])
+        self.assertTrue(retry["alreadyQueued"])
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == queued["commandId"])
+        self.assertEqual(command["payload"]["dispatchAttempt"], 2)
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_closeout(self.path, {**queue_request, "expectedVersion": queue_request["expectedVersion"] - 1,
+                                           "idempotencyKey": self.key()})
         closeout = self.call(self.desktop, "desktop_a0_closeout_prompt", {"workflowId": wid})["prompt"]
         payload = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
                    "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
@@ -1408,6 +1426,7 @@ class FoundationTests(unittest.TestCase):
         result = self.call(self.desktop, "accept_desktop_a0_closeout_response", request)
         self.assertEqual(result["state"], "WAITING_FOR_APPROVAL")
         self.assertFalse(result["cleanupAuthorized"])
+        self.assertFalse(any(item["commandId"] == queued["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
         self.assertEqual(self.call(self.desktop, "accept_desktop_a0_closeout_response", request), result)
         replay = self.call(self.desktop, "accept_desktop_a0_closeout_response", {**request, "idempotencyKey": self.key()})
         self.assertTrue(replay["alreadyAccepted"])

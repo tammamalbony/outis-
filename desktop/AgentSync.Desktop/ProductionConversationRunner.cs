@@ -102,6 +102,13 @@ internal sealed class ProductionConversationRunner
             await Acknowledge(command);
             return;
         }
+        if (kind == "DESKTOP_A0_CLOSEOUT")
+        {
+            var closeoutWorkflowId = WorkflowV2Client.RequiredString(command, "workflowId");
+            await RunA0RepositoryCloseoutAsync(closeoutWorkflowId);
+            await Acknowledge(command);
+            return;
+        }
         if (kind == "CLEANUP_CONVERSATION")
         {
             await RunArchiveAsync(command);

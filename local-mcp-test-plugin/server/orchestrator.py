@@ -2067,6 +2067,20 @@ def dashboard_a0_review_scope(db, w):
     return task, round_row, owner, desktop
 
 
+def dashboard_a0_closeout_scope(db, w):
+    owner = db.execute("""SELECT a.id AS agent_id,c.id AS conversation_id,c.epoch,c.expires,c.provider_ref
+        FROM v2_agents a JOIN v2_conversations c ON c.agent_id=a.id
+        WHERE a.workflow_id=? AND a.slot='A0' AND a.state='READY' AND c.client_id=?""", (w["id"], w["desktop"])).fetchone()
+    desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
+    if not (w["state"] == "REPOSITORY_CLOSEOUT" and owner and desktop and owner["expires"] >= time.time() and
+            owner["provider_ref"] and no_active_prompts(db, w["id"]) and
+            not db.execute("SELECT 1 FROM v2_tasks WHERE workflow_id=? AND state<>'COMPLETED'", (w["id"],)).fetchone() and
+            db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state='RESPONSE_CAPTURED' AND response_ref IS NOT NULL",
+                       (owner["conversation_id"],)).fetchone()):
+        return None
+    return owner, desktop
+
+
 def dashboard_workflows(path):
     with transaction(path) as db:
         result = []
@@ -2079,6 +2093,7 @@ def dashboard_workflows(path):
             item["canQueueDesktopA0Plan"] = bool(w["state"] == "EXECUTING_TASKS" and task and not latest_round(db, task["id"]) and
                 owner and owner["expires"] >= time.time() and owner["provider_ref"] and no_active_prompts(db, w["id"]) and not pending_decision)
             item["canQueueDesktopA0Review"] = dashboard_a0_review_scope(db, w) is not None
+            item["canQueueDesktopA0Closeout"] = dashboard_a0_closeout_scope(db, w) is not None
             blocker = db.execute("SELECT * FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1", (w["id"],)).fetchone()
             if blocker:
                 item["pendingBlocker"] = blocker_view(db, blocker)
@@ -2218,6 +2233,41 @@ def dashboard_queue_a0_review(path, body):
             command_id = enqueue(db, desktop["id"], w["id"], "DESKTOP_A0_REVIEW",
                 {"workflowId": w["id"], "taskId": task["id"], "roundId": round_row["id"], "agentId": owner["agent_id"],
                  "conversationId": owner["conversation_id"], "ownershipEpoch": owner["epoch"], "dispatchAttempt": 1})
+        result = {"ok": True, "commandId": command_id, "alreadyQueued": bool(command), "workflowId": w["id"]}
+        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        return result
+
+
+def dashboard_queue_a0_closeout(path, body):
+    fields(body, ("workflowId", "expectedVersion", "idempotencyKey"))
+    key = string(body["idempotencyKey"], "idempotencyKey")
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (body["workflowId"],)).fetchone()
+        need(w, "workflowId", "Workflow not found", "NOT_FOUND", 404)
+        desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
+        need(desktop, "workflowId", "Assigned Desktop is unavailable", "CONFLICT", 409)
+        operation, fingerprint = "dashboard_queue_a0_closeout", digest(encoded(body))
+        prior = db.execute("SELECT * FROM v2_requests WHERE client_id=? AND operation=? AND key=?", (desktop["id"], operation, key)).fetchone()
+        if prior:
+            need(prior["fingerprint"] == fingerprint, "idempotencyKey", "Key reused for different request", "CONFLICT", 409)
+            return json.loads(prior["result"])
+        expected(w, body)
+        scope = dashboard_a0_closeout_scope(db, w)
+        need(scope, "workflowId", "Completed tasks and a ready Desktop A0 conversation are required", "CONFLICT", 409)
+        owner, _ = scope
+        command = db.execute("SELECT * FROM v2_commands WHERE workflow_id=? AND client_id=? AND kind='DESKTOP_A0_CLOSEOUT' AND acked=0 ORDER BY rowid DESC LIMIT 1",
+                             (w["id"], desktop["id"])).fetchone()
+        if command:
+            command_id = command["id"]
+            command_body = json.loads(command["body"])
+            need(command_body.get("conversationId") == owner["conversation_id"] and command_body.get("ownershipEpoch") == owner["epoch"],
+                 "workflowId", "Closeout command owner changed; reconcile before retrying", "CONFLICT", 409)
+            command_body["dispatchAttempt"] = command_body.get("dispatchAttempt", 1) + 1
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(command_body), command_id))
+        else:
+            command_id = enqueue(db, desktop["id"], w["id"], "DESKTOP_A0_CLOSEOUT",
+                {"workflowId": w["id"], "agentId": owner["agent_id"], "conversationId": owner["conversation_id"],
+                 "ownershipEpoch": owner["epoch"], "dispatchAttempt": 1})
         result = {"ok": True, "commandId": command_id, "alreadyQueued": bool(command), "workflowId": w["id"]}
         db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
         return result
@@ -3354,6 +3404,7 @@ def run(db, client, operation, body):
                         (kind == "EXECUTION_DECISION" and state == "EXECUTING_TASKS") or
                         (kind == "WORKER_DECISION" and state == "EXECUTING_TASKS") or
                         (kind == "INITIALIZE_A0" and state == "INITIALIZING_A0") or
+                        (kind == "DESKTOP_A0_CLOSEOUT" and state == "REPOSITORY_CLOSEOUT") or
                         (kind == "CLEANUP_CONVERSATION" and state == "CLEANUP_PENDING"))
             if kind == "DESKTOP_A0_PLAN" and state == "EXECUTING_TASKS":
                 workflow = db.execute("SELECT * FROM v2_workflows WHERE id=?", (c["workflow_id"],)).fetchone()
@@ -3415,7 +3466,7 @@ def run(db, client, operation, body):
                            (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
                             or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
             automatic = (client["kind"] == "DESKTOP" and
-                         (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT", "DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW") or
+                         (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT", "DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") or
                           kind == "CLEANUP_CONVERSATION" and bool(payload.get("taskId")) and payload.get("operation") == "ARCHIVE"))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "nextStage": chrome_command_stage(db, kind, payload),

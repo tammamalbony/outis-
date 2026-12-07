@@ -22,7 +22,7 @@ import orchestrator
 class HttpTransportTests(unittest.TestCase):
     def test_a0_plan_route_requires_dashboard_origin(self):
         body = json.dumps({"workflowId": "missing", "expectedVersion": 0, "idempotencyKey": "fixture"}).encode()
-        for action in ("a0-plan", "a0-review"):
+        for action in ("a0-plan", "a0-review", "a0-closeout"):
             url = f"http://127.0.0.1:{self.port}/api/workflows/{action}"
             for origin, expected in ((None, 403), ("https://example.com", 403), (f"http://127.0.0.1:{self.port}", 404)):
                 headers = {"Content-Type": "application/json"}

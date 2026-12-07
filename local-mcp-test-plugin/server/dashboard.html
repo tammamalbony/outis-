@@ -224,7 +224,8 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Planning request rejected.");
         await refreshWorkflows();
-        document.getElementById("workflowStatus").textContent = `A0 ${action === "plan" ? "task planning" : "round review"} is queued for Desktop.`;
+        const label = {plan:"task planning", review:"round review", closeout:"repository closeout"}[action];
+        document.getElementById("workflowStatus").textContent = `A0 ${label} is queued for Desktop.`;
       } catch(error) {
         document.getElementById("workflowStatus").textContent = `Action not queued: ${error.message}. Refresh before retrying.`;
         for (const button of card.querySelectorAll("button")) button.disabled = false;
@@ -301,6 +302,10 @@
           if (workflow.canQueueDesktopA0Review) {
             const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Review round";
             button.addEventListener("click",()=>void queueA0Action(workflow,card,"review")); card.append(button);
+          }
+          if (workflow.canQueueDesktopA0Closeout) {
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Repository closeout";
+            button.addEventListener("click",()=>void queueA0Action(workflow,card,"closeout")); card.append(button);
           }
           const controls = [];
           if (["PREPARING_TASK_LIST","TASK_LIST_READY","INITIALIZING_A0","REPOSITORY_PREFLIGHT","EXECUTING_TASKS"].includes(workflow.state)) controls.push(["PAUSE","Pause"]);
