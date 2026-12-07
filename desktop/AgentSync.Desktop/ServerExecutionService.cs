@@ -122,10 +122,11 @@ public partial class MainWindow
                 var workflowId = WorkflowV2Client.RequiredString(command, "workflowId");
                 var commandId = WorkflowV2Client.RequiredString(command, "commandId");
                 var status = await client.StatusAsync(workflowId, workflowShutdown.Token);
+                var expectedVersion = status.GetProperty("version").GetInt64();
                 await client.CallAsync("claim_initialization", new
                 {
-                    workflowId, commandId, expectedVersion = status.GetProperty("version").GetInt64(),
-                    idempotencyKey = commandId + ":claim-initialization"
+                    workflowId, commandId, expectedVersion,
+                    idempotencyKey = commandId + ":claim-initialization:" + expectedVersion
                 }, workflowShutdown.Token);
                 var refreshed = await client.CommandsAsync(workflowShutdown.Token);
                 command = refreshed.GetProperty("commands").EnumerateArray().FirstOrDefault(item =>

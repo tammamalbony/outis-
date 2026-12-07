@@ -4,11 +4,9 @@
 
 ## 1. Local automated checks
 
-From the repository root, switch to `agentsync2/coordinator-review-correlation` after fetching it. Record the exact HEAD, environment, exit codes, and logs below.
+Run these commands from the checkout being tested. Record its exact HEAD, environment, exit codes and logs below.
 
 ```powershell
-git fetch origin
-git switch agentsync2/coordinator-review-correlation
 git rev-parse HEAD
 python -m pip install -r local-mcp-test-plugin/server/requirements-v2.txt
 python -m py_compile local-mcp-test-plugin/server/orchestrator.py local-mcp-test-plugin/server/test_orchestrator.py
@@ -67,6 +65,8 @@ python local-mcp-test-plugin/server/orchestrator.py --db "<DB>" approve-coordina
 Do not enter the confirmation unless the independent inspection was actually performed. The legacy operator closeout command is separate. This newer gate is CLI-only until a trusted Desktop approval control is implemented. The Desktop tracking details display the final task ID, current workflow version, and cleanup policy when approval is pending.
 
 ## 4. Record results
+
+At `a71fa62`, Desktop source and composer fixtures include the coordinator rename acknowledgment change. The recorded one-click readiness result below used Desktop build `987a56d`. Live coordinator initialization with the rename change and the full R01-R12 run remain unverified.
 
 | Date | Tested commit | Check ID | PASS / FAIL / BLOCKED | Command / evidence / first failure |
 |---|---|---|---|---|

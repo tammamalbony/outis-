@@ -224,7 +224,8 @@ internal sealed class WorkflowV2Protocol
         var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
         if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
             throw new IOException("Server workflow version is unavailable for chat action authorization.");
-        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(observation));
+        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + expectedVersion + ":" +
+            DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(observation));
         var result = await client.CallAsync("chat_action", new
         {
             workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,

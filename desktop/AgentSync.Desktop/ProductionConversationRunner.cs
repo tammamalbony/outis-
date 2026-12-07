@@ -829,27 +829,37 @@ internal sealed class ProductionConversationRunner
         if (checkpoint.Phase == DesktopPromptPhase.Prepared && createChat)
         {
             var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
-            if (action != "CREATE_CHAT") throw new IOException("Server did not authorize creating the initialization conversation.");
-            if (owned.Slot == "PLANNING")
+            if (action == "FIND_CHAT")
             {
-                var before = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
-                if (!DesktopChatService.IsCodexWorkspace(before))
-                {
-                    var draft = await Task.Run(DesktopChatAdapter.ReadCurrentComposer, cancellationToken);
-                    if (!draft.Supported || draft.Detail != "")
-                        throw new IOException("Cannot switch to Codex: the current composer is unavailable or contains a draft. Inspect it before retrying.");
-                    var switched = await Task.Run(() => DesktopChatAdapter.SwitchWorkspace("Codex"), cancellationToken);
-                    if (!DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
-                        throw new IOException("Codex workspace could not be verified before creating the coordinator chat: " + switched);
-                }
+                // A replayed one-use CREATE_CHAT authorization becomes FIND_CHAT on the server.
+                // Reconcile the existing view instead of opening another conversation.
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
+                await report("Finding the conversation from the prior server-authorized create; no second chat will be opened.");
             }
-            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
-            await report("Opening a fresh ChatGPT conversation for the server-owned identity.");
-            var result = await Task.Run(() => owned.Slot == "PLANNING"
-                ? DesktopChatAdapter.OpenNewChat(requireCodexWorkspace: true)
-                : DesktopChatAdapter.OpenNewChat(), cancellationToken);
-            if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
-                throw new IOException("New chat creation could not be verified: " + result);
+            else if (action == "CREATE_CHAT")
+            {
+                if (owned.Slot == "PLANNING")
+                {
+                    var before = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
+                    if (!DesktopChatService.IsCodexWorkspace(before))
+                    {
+                        var draft = await Task.Run(DesktopChatAdapter.ReadCurrentComposer, cancellationToken);
+                        if (!draft.Supported || draft.Detail != "")
+                            throw new IOException("Cannot switch to Codex: the current composer is unavailable or contains a draft. Inspect it before retrying.");
+                        var switched = await Task.Run(() => DesktopChatAdapter.SwitchWorkspace("Codex"), cancellationToken);
+                        if (!DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
+                            throw new IOException("Codex workspace could not be verified before creating the coordinator chat: " + switched);
+                    }
+                }
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.CreationIntended);
+                await report("Opening a fresh ChatGPT conversation for the server-owned identity.");
+                var result = await Task.Run(() => owned.Slot == "PLANNING"
+                    ? DesktopChatAdapter.OpenNewChat(requireCodexWorkspace: true)
+                    : DesktopChatAdapter.OpenNewChat(), cancellationToken);
+                if (!result.StartsWith("New Chat requested", StringComparison.Ordinal))
+                    throw new IOException("New chat creation could not be verified: " + result);
+            }
+            else throw new IOException("Server did not authorize the next initialization chat action.");
         }
         if (checkpoint.Phase == DesktopPromptPhase.CreationIntended && createChat)
         {
