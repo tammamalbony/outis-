@@ -49,7 +49,7 @@ internal sealed class ProductionConversationRunner
             !command.TryGetProperty("dispatchAllowed", out var dispatch) || dispatch.ValueKind != JsonValueKind.True ||
             !command.TryGetProperty("payload", out var payload) ||
             !payload.TryGetProperty("scope", out var scope) || scope.GetString() != "EXECUTION" ||
-            !payload.TryGetProperty("continuationStage", out var stage) || stage.GetString() != "C_WORK" ||
+            !payload.TryGetProperty("continuationStage", out var stage) || stage.GetString() is not ("C_WORK" or "D_FOLLOW_UP") ||
             !payload.TryGetProperty("blockerMessageId", out var blocker) || string.IsNullOrWhiteSpace(blocker.GetString()) ||
             !payload.TryGetProperty("selectedOptionId", out var option) || string.IsNullOrWhiteSpace(option.GetString()) ||
             !payload.TryGetProperty("decision", out var decision) || string.IsNullOrWhiteSpace(decision.GetString()) ||

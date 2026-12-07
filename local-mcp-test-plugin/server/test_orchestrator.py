@@ -1151,6 +1151,16 @@ class FoundationTests(unittest.TestCase):
                    "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
         with self.assertRaises(v2.Rejected):
             self.call(self.desktop, "accept_desktop_a0_plan_response", request)
+        assigned = {"agentSlot": "A1", "status": "ASSIGNED", "role": "developer", "scope": "fixture", "workPrompt": "work",
+                    "allowedFiles": ["src/feature.py"], "branch": "main", "acceptanceCriteria": ["check"], "deliverables": ["change"]}
+        assignments = [assigned, *[{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A2", "A3", "A4", "A5")]]
+        for invalid in ({**packet["payload"], "taskId": "wrong", "assignments": assignments},
+                        {**packet["payload"], "assignments": assignments}):
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "EXECUTION_PLAN", "payload": invalid}), ref))
+                db.commit()
+            with self.assertRaises(v2.Rejected):
+                self.call(self.desktop, "accept_desktop_a0_plan_response", {**request, "idempotencyKey": self.key()})
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM v2_rounds WHERE workflow_id=?", (wid,)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM v2_reservations WHERE workflow_id=? AND kind='ROUND'", (wid,)).fetchone()[0], 0)

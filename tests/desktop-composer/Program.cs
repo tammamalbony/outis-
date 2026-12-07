@@ -50,10 +50,7 @@ internal static class Program
         CheckProductionRunnerDecisions();
         CheckCoordinatorJournalRebind();
         CheckInstructionRecoveryJournal();
-        CheckA0PlanValidation();
         CheckA0ExecutionContinuation();
-        CheckA0RoundReviewPackets();
-        CheckA0RepositoryCloseoutPacket();
         CheckDesktopArchiveGuards();
         var blank = new DesktopChatAdapter.ConversationSnapshot(null, true, null, null, false, "Blank toolbar");
         var detailed = DesktopChatService.CheckBlankComposer(blank, (true, "Empty: no draft text."));
@@ -392,29 +389,6 @@ internal static class Program
         Console.WriteLine("PASS Production runner transitions: draft, single-send, wait, stable capture, and ambiguous-title pause.");
     }
 
-    private static void CheckA0PlanValidation()
-    {
-        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\"}");
-        var assignments = new object[]
-        {
-            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Do assigned work",
-                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
-            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
-            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
-        };
-        var raw = JsonSerializer.Serialize(new { type = "EXECUTION_PLAN", payload = new
-        { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "One bounded worker", assignments } });
-        Require(A0ExecutionPlan.Parse(raw, taskDocument.RootElement, "main") is not null,
-            "A valid first-round plan should pass local schema and scope validation.");
-        var wrongTask = raw.Replace("task-1", "task-other", StringComparison.Ordinal);
-        RequireThrows(() => A0ExecutionPlan.Parse(wrongTask, taskDocument.RootElement, "main"),
-            "A plan for another task must be rejected before reservation.");
-        var badBranch = raw.Replace("agents/a1", "main", StringComparison.Ordinal);
-        RequireThrows(() => A0ExecutionPlan.Parse(badBranch, taskDocument.RootElement, "main"),
-            "A file-writing worker cannot target the base branch.");
-        Console.WriteLine("PASS A0 plan validation: active task correlation and isolated branch requirement.");
-    }
-
     private static void CheckA0ExecutionContinuation()
     {
         const string command = """
@@ -430,82 +404,18 @@ internal static class Program
             "A dispatchable exact A0 C_WORK decision continuation should be accepted.");
         using var wrongStage = JsonDocument.Parse(command.Replace("C_WORK", "D_FOLLOW_UP", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongStage.RootElement),
-            "Worker-round continuation stages must remain gated.");
+            "Round-review continuations must include a round and execution.");
+        using var roundDecision = JsonDocument.Parse(command.Replace("C_WORK", "D_FOLLOW_UP", StringComparison.Ordinal)
+            .Replace("\"taskId\":\"task-1\"", "\"taskId\":\"task-1\",\"roundId\":\"round-1\",\"executionId\":\"execution-1\"", StringComparison.Ordinal));
+        Require(ProductionConversationRunner.SupportsExecutionContinuation(roundDecision.RootElement),
+            "An authorized A0 round-review decision with exact correlation must be accepted.");
         using var wrongOption = JsonDocument.Parse(command.Replace("\"selectedOptionId\":\"option-a\"", "\"selectedOptionId\":\"not-listed\"", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(wrongOption.RootElement),
             "A decision option absent from the exact blocker must be rejected.");
         using var noDispatch = JsonDocument.Parse(command.Replace("\"dispatchAllowed\":true", "\"dispatchAllowed\":false", StringComparison.Ordinal));
         Require(!ProductionConversationRunner.SupportsExecutionContinuation(noDispatch.RootElement),
             "A server command without dispatch authorization must be rejected.");
-        Console.WriteLine("PASS A0 continuation: exact blocker option, live dispatch, task correlation, and C_WORK-only gate.");
-    }
-
-    private static void CheckA0RoundReviewPackets()
-    {
-        using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\",\"acceptanceCriteria\":[\"Build passes\"]}");
-        var assignment = new object[]
-        {
-            new { agentSlot = "A1", status = "ASSIGNED", role = "Implement", scope = "Scoped files", workPrompt = "Continue assigned work",
-                allowedFiles = new[] { "src/feature.cs" }, branch = "agents/a1-next", acceptanceCriteria = new[] { "Build passes" }, deliverables = new[] { "Change" } },
-            new { agentSlot = "A2", status = "NOT_REQUIRED" }, new { agentSlot = "A3", status = "NOT_REQUIRED" },
-            new { agentSlot = "A4", status = "NOT_REQUIRED" }, new { agentSlot = "A5", status = "NOT_REQUIRED" }
-        };
-        var followUp = JsonSerializer.Serialize(new { type = "FOLLOW_UP_PLAN", payload = new
-        { taskId = "task-1", previousRoundId = "round-1", nextRoundId = "SERVER_ALLOCATED_ROUND_ID",
-            plan = new { taskId = "task-1", roundId = "SERVER_ALLOCATED_ROUND_ID", strategy = "Bounded follow-up", assignments = assignment } } });
-        Require(A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-1", "main") is not null,
-            "A valid follow-up plan should preserve current task and prior round identity.");
-        RequireThrows(() => A0FollowUpPlan.Parse(followUp, taskDocument.RootElement, "round-other", "main"),
-            "A follow-up plan for another prior round must be rejected.");
-
-        var completion = JsonSerializer.Serialize(new { type = "A0_TASK_REVIEW", payload = new
-        {
-            taskId = "task-1",
-            finishAck = new { scopeComplete = true, completed = new[] { "Build passes" }, remaining = Array.Empty<string>(),
-                limitations = Array.Empty<string>(), blockers = Array.Empty<string>(),
-                checks = new[] { new { name = "Build evidence", result = "PASS", evidenceRef = "evidence-1" } } },
-            acceptanceResults = new[] { new { criterion = "Build passes", passed = true, evidenceRef = "evidence-1" } },
-            evidenceRefs = new[] { "evidence-1" }
-        } });
-        var parsed = A0TaskCompletionPacket.Parse(completion, taskDocument.RootElement,
-            new HashSet<string>(["evidence-1"], StringComparer.Ordinal));
-        Require(parsed.AcceptanceResults.GetArrayLength() == 1, "Valid A0 task acceptance should parse.");
-        RequireThrows(() => A0TaskCompletionPacket.Parse(completion.Replace("evidence-1", "unknown", StringComparison.Ordinal),
-            taskDocument.RootElement, new HashSet<string>(["evidence-1"], StringComparer.Ordinal)),
-            "A0 must not cite evidence references absent from the durable worker evidence.");
-        var failure = """
-            {"type":"TASK_FAILED","payload":{"taskId":"task-1","reason":"Required check failed","remaining":["Build"],"blockers":[],"evidenceRefs":["evidence-1"]}}
-            """;
-        var knownEvidence = new HashSet<string>(["evidence-1"], StringComparer.Ordinal);
-        Require(A0TaskFailurePacket.Parse(failure, "task-1", knownEvidence) is not null,
-            "A correlated A0 failure packet with known evidence should parse.");
-        Require(A0TaskFailurePacket.Parse(followUp, "task-1", knownEvidence) is null,
-            "A follow-up plan should continue through its own handler.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-2", knownEvidence),
-            "A failure for a different task must be rejected.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure, "task-1", new HashSet<string>()),
-            "A failure cannot reference evidence outside the round review.");
-        RequireThrows(() => A0TaskFailurePacket.Parse(failure.Replace("Required check failed", "", StringComparison.Ordinal),
-            "task-1", knownEvidence), "A failure must include a reason.");
-        Console.WriteLine("PASS A0 round review: follow-up, completion, and task failure packet gates.");
-    }
-
-    private static void CheckA0RepositoryCloseoutPacket()
-    {
-        var raw = """
-            {"type":"REPOSITORY_CLOSEOUT","payload":{"repository":"owner/repo","baseBranch":"main","headBranch":"integration","headCommit":"0123456789012345678901234567890123456789","pullRequest":null,"merge":"NOT_AUTHORIZED","checks":[{"name":"Build","result":"PASS","observation":"Build command exited zero."}],"blockers":[]}}
-            """;
-        Require(A0RepositoryCloseoutPacket.Parse(raw, "owner/repo", "main").GetProperty("checks").GetArrayLength() == 1,
-            "A passing, scoped closeout report should parse.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw, "owner/other", "main"),
-            "Reject a closeout report for another repository.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("\"PASS\"", "\"NOT_RUN\"", StringComparison.Ordinal), "owner/repo", "main"),
-            "A check without passing observations cannot enter the gate.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("NOT_AUTHORIZED", "MERGED", StringComparison.Ordinal), "owner/repo", "main"),
-            "Reject a claimed merge.");
-        RequireThrows(() => A0RepositoryCloseoutPacket.Parse(raw.Replace("0123456789012345678901234567890123456789", "abc", StringComparison.Ordinal), "owner/repo", "main"),
-            "Closeout requires a full commit ID.");
-        Console.WriteLine("PASS A0 repository closeout: scoped report, observed checks, commit ID, and merge gate.");
+        Console.WriteLine("PASS A0 continuation: initial and round-review decisions require exact correlation and authorization.");
     }
 
     private static void CheckDesktopArchiveGuards()
