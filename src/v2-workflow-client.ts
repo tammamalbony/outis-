@@ -75,12 +75,10 @@ export class ExtensionWorkflowClient {
       const timing=await loadTimingSettings();
       this.executor=new WorkerExecutor(this.server,v2ChromeWorkerPort,v2Journal,Math.max(1000,timing.assistantStableMs));
     }
-    const pending=(await v2Journal.list()).filter(j=>j.phase!=='ACKED');
-    const activeConversationIds=[...new Set(pending.map(j=>j.command.conversationId))].slice(0,5);
-    const commands=await this.server.poll(client,activeConversationIds);
+    const commands=await this.server.poll(client,[]);
     // The server applies capacity, ownership, pause and recovery priority before
-    // returning this queue. The extension executes grants in order and does not
-    // choose, reorder, or drop workflow commands locally.
+    // returning this queue. The extension does not choose which conversations
+    // are eligible by consulting its local execution checkpoints.
     for(const command of commands){
       try{await this.executor.step(client,command);}
       catch(error){

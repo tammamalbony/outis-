@@ -12,7 +12,7 @@ public partial class MainWindow : Window
     private static readonly Brush Line = ColorBrush("#404040");
     private static readonly Brush Accent = ColorBrush("#4791FF");
     private readonly Dictionary<string, Button> navigation = [];
-    private string current = "Dashboard";
+    private string current = "Executor";
     private string serverEndpoint = "http://127.0.0.1:8765";
     private bool openingChat;
 
@@ -24,9 +24,8 @@ public partial class MainWindow : Window
         InitializeLiveStatus();
         InitializeQuickSearch();
         InitializeWorkflowDashboard();
-        AddNavigation(("Dashboard", "\uE80F"), ("Chat queue", "\uE8FD"), ("ChatGPT test", "\uE9D9"),
-            ("Server", "\uE968"), ("Settings", "\uE713"), ("Help", "\uE897"));
-        Show("Dashboard");
+        AddNavigation(("Executor", "\uE768"), ("Server", "\uE968"), ("Settings", "\uE713"));
+        Show("Executor");
     }
 
     private void AddNavigation(params (string Name, string Icon)[] entries)
@@ -68,15 +67,12 @@ public partial class MainWindow : Window
             button.Background = label == name ? ColorBrush("#242424") : Brushes.Transparent;
             if (button.Content is TextBlock icon) icon.Foreground = label == name ? Accent : Muted;
         }
-        if (name is not ("Dashboard" or "Help")) Page.Children.Add(Text(name, 22, Ink, true));
+        if (name != "Executor") Page.Children.Add(Text(name, 22, Ink, true));
         switch (name)
         {
-            case "Dashboard": ShowWorkflowDashboard(); break;
-            case "ChatGPT test": ShowChatGptTest(); break;
-            case "Chat queue": ShowChatQueue(); break;
+            case "Executor": ShowExecutionTool(); break;
             case "Server": ServerPage(); break;
             case "Settings": Settings(); break;
-            case "Help": ShowWorkflowHelp(); break;
         }
         if (scrollToTop) PageScroll.ScrollToTop();
     }
@@ -97,8 +93,20 @@ public partial class MainWindow : Window
             Feedback.Text = "Local server address updated.";
             RefreshLiveStatus();
         }, true));
-        Section("Clear AgentSync data", Text("Clear local Desktop records, server workflows and history, and extension data on its next sync.", 13, Muted),
-            Action("Clear all data", async () => await ClearAgentSyncDataAsync()));
+    }
+
+    private void ShowExecutionTool()
+    {
+        var card = Stack(
+            Text("Server-directed chat execution", 20, Ink, true),
+            Text("This app supplies ChatGPT Desktop access to the server: it opens or finds assigned chats, checks chat and composer state, submits server-provided prompts, reads responses, and reports detector signals. Workflow decisions and duplicate-send authorization stay on the server.", 14, Muted));
+        card.Margin = new Thickness(0, 18, 0, 0);
+        Page.Children.Add(Card(card, 17));
+        var status = Stack(
+            Text("Executor connection", 16, Ink, true),
+            Text("Connection, execution results, and live Desktop detectors are shown in the status area. The executor continues to poll and act only on server-issued commands.", 13, Muted));
+        status.Margin = new Thickness(0, 14, 0, 0);
+        Page.Children.Add(Card(status, 15));
     }
 
     private async void OpenNewChat()

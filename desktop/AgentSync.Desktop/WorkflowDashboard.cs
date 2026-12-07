@@ -18,7 +18,7 @@ public partial class MainWindow
     private bool workflowBusy;
     private readonly HashSet<string> automaticPlanningAttempts = [];
     private readonly HashSet<string> chatGptLaunchAttempts = [];
-    private bool WorkflowDashboardVisible => current == "Dashboard";
+    private bool WorkflowDashboardVisible => false;
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;
@@ -39,7 +39,7 @@ public partial class MainWindow
     {
         workflowTimer.Tick += async (_, _) =>
         {
-            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest());
+            await RefreshWorkflowsAsync(false);
         };
         detectorTimer.Tick += async (_, _) => await ReportDesktopDetectorsAsync();
         Loaded += async (_, _) =>
@@ -71,52 +71,6 @@ public partial class MainWindow
         workflowClient = new WorkflowV2Client(uri);
         workflowClientOrigin = uri.AbsoluteUri;
         return workflowClient;
-    }
-
-    private void ShowWorkflowDashboard(Panel? target = null)
-    {
-        target ??= Page;
-        workflowState = Text("Connecting to the server…", 13, Ink, true);
-        var connection = new WrapPanel { Margin = new Thickness(0, 10, 0, 6) };
-        connection.Children.Add(DashboardStatus("\uE968", "Server", workflowState));
-        connection.Children.Add(Text("Workflow decisions and recovery are managed from the server dashboard.", 12, Muted));
-        DashboardSection(target, "\uE80F", "Workflow dashboard", connection,
-            DashboardAction("Refresh", "\uE72C", async () => await RefreshWorkflowsAsync(true)));
-
-        workflowOverview = new StackPanel();
-        workflowOverview.Children.Add(Text("Waiting for workflow status…", 13, Muted));
-        workflowOverviewCount = Text("", 12, Muted);
-        DashboardSection(target, "\uE8A7", "All workflows and agents", Stack(workflowOverviewCount, workflowOverview));
-
-        workflowSelector = new ComboBox { MinHeight = 32, DisplayMemberPath = "Label" };
-        workflowSelector.SelectionChanged += async (_, _) =>
-        {
-            if (updatingWorkflowSelector) return;
-            selectedWorkflowId = (workflowSelector.SelectedItem as WorkflowChoice)?.Id;
-            selectedWorkflowVersion = null;
-            await RefreshWorkflowsAsync(true);
-        };
-        workflowDetail = Input("", "Server workflow status", true);
-        workflowDetail.IsReadOnly = true;
-        workflowDetail.MaxHeight = 400;
-        workflowTracking = Text("", 13, Ink);
-        workflowTracking.LineHeight = 23;
-        workflowTracking.Margin = new Thickness(0, 10, 0, 0);
-        workflowStepDetails = new StackPanel();
-        workflowStepDetails.Children.Add(Text("Waiting for a workflow snapshot…", 13, Muted));
-        workflowRunnerStatus = Text("Runner update: none yet.", 13, Muted);
-        var details = new WrapPanel();
-        details.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
-        DashboardSection(target, "\uE8A9", "Selected workflow",
-            Stack(workflowSelector, workflowTracking, DashboardExpander("Current step details", Stack(workflowRunnerStatus, workflowStepDetails)),
-                DashboardExpander("Server details", Stack(details, workflowDetail))));
-
-        workflowCommands = Input("", "Pending command metadata", true);
-        workflowCommands.IsReadOnly = true;
-        workflowCommands.MaxHeight = 200;
-        DashboardSection(target, "\uE8EF", "Command queue",
-            DashboardExpander("Show pending commands", workflowCommands));
-        _ = RefreshWorkflowsAsync(true);
     }
 
     private sealed record WorkflowChoice(string Id, string Label);
@@ -166,7 +120,6 @@ public partial class MainWindow
             if (!WorkflowDashboardVisible) return;
             if (!result.TryGetProperty("workflows", out var rows) || rows.ValueKind != JsonValueKind.Array)
                 throw new IOException("Workflow list contract unavailable.");
-            SetQuickSearchWorkflowTitles(rows.EnumerateArray());
             var choices = new List<WorkflowChoice>();
             foreach (var row in rows.EnumerateArray())
             {
@@ -445,7 +398,7 @@ public partial class MainWindow
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             if (!workflowShutdown.IsCancellationRequested)
-                Feedback.Text = $"Workflow paused: {error.Message}";
+                Feedback.Text = $"Server command needs reconciliation: {error.Message}";
         }
         finally { openingChat = false; }
     }

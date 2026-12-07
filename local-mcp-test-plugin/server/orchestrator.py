@@ -1065,6 +1065,14 @@ def chat_action_operation(db, client, body):
              existing["prompt_id"] == p["id"] and existing["request_fingerprint"] == request_fingerprint,
              "idempotencyKey", "Key reused with another chat action request", "CONFLICT", 409)
         action = existing["action"]
+        # CREATE_CHAT and SUBMIT_PROMPT are one-use authorizations. Their
+        # decision row is committed before the client performs the side effect,
+        # so a replay after a lost response must reconcile instead of repeating
+        # the create/send operation.
+        if action == "CREATE_CHAT":
+            action = "FIND_CHAT"
+        elif action == "SUBMIT_PROMPT":
+            action = "RECONCILE_SUBMISSION"
         need(p["state"] == "PREPARED" or action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
              "promptId", "Prompt state no longer permits this recorded chat action", "CONFLICT", 409)
         need(w["state"] not in ("PAUSED", "RECOVERING", "CANCELLED", "FAILED", "COMPLETED") or
@@ -1080,19 +1088,23 @@ def chat_action_operation(db, client, body):
     expected(w, body)
     identity = observation.get("identityMatched") is True
     idle = observation.get("idle") is True
+    prior_create = db.execute("SELECT 1 FROM v2_chat_actions WHERE prompt_id=? AND action='CREATE_CHAT' LIMIT 1",
+                              (p["id"],)).fetchone()
+    prior_submit = db.execute("SELECT 1 FROM v2_chat_actions WHERE prompt_id=? AND action='SUBMIT_PROMPT' LIMIT 1",
+                              (p["id"],)).fetchone()
     if p["state"] == "PREPARED":
         if c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is not True:
-            action = "CREATE_CHAT"
+            action = "FIND_CHAT" if prior_create else "CREATE_CHAT"
         elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("freshChat") is True and identity is False and idle and observation.get("composerEmpty") is True:
             action = "PREPARE_DRAFT"
         elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("freshChat") is True and idle and observation.get("draftFingerprint") == prompt_fp:
-            action = "SUBMIT_PROMPT"
+            action = "RECONCILE_SUBMISSION" if prior_submit else "SUBMIT_PROMPT"
         elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is True and not identity:
             action = "FIND_CHAT"
         elif c["provider_ref"] is not None and not identity:
             action = "FIND_CHAT"
         elif identity and idle and observation.get("draftFingerprint") == prompt_fp:
-            action = "SUBMIT_PROMPT"
+            action = "RECONCILE_SUBMISSION" if prior_submit else "SUBMIT_PROMPT"
         elif identity and idle and observation.get("composerEmpty") is True:
             action = "PREPARE_DRAFT"
         else:
