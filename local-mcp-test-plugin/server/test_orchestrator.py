@@ -1089,6 +1089,14 @@ class FoundationTests(unittest.TestCase):
         v2.verify_preflight(self.path, wid, ready["messageId"], ready["version"])
         active = self.call(self.desktop, "active_task", {"workflowId": wid})["task"]
         self.assertEqual(active["taskId"], accepted["taskIds"][0])
+        plan_request = {"workflowId": wid, "taskId": active["taskId"]}
+        prompt = self.call(self.desktop, "desktop_a0_plan_prompt", plan_request)["prompt"]
+        self.assertIn('"type":"EXECUTION_PLAN"', prompt)
+        self.assertIn(active["taskId"], prompt)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "desktop_a0_plan_prompt", plan_request)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_plan_prompt", {**plan_request, "taskId": "wrong"})
         a0["taskId"] = active["taskId"]
         first_c = self.capture(wid, a0, "C_WORK")
         blocker = {"question": "Which scope?", "why": "A product choice is needed.",
@@ -1104,6 +1112,9 @@ class FoundationTests(unittest.TestCase):
         decision = next(c for c in self.call(self.desktop, "commands", {})["commands"]
                         if c["kind"] == "EXECUTION_DECISION")
         self.assertEqual(decision["payload"]["continuationStage"], "C_WORK")
+        continuation_prompt = self.call(self.desktop, "desktop_a0_plan_prompt", {**plan_request, "decisionCommandId": decision["commandId"]})["prompt"]
+        self.assertIn('"selectedOptionId":"narrow"', continuation_prompt)
+        self.assertIn("If resolved, return EXECUTION_PLAN", continuation_prompt)
         self.assertNotIn("roundId", self.status(wid))
         a0["blockerMessageId"] = raised["blockerMessageId"]
         continuation = self.capture(wid, a0, "C_WORK")

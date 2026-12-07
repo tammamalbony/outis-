@@ -369,6 +369,24 @@ def planning_work_prompt(workflow_id, payload, decision=None):
     return prompt
 
 
+def desktop_a0_plan_prompt(workflow_id, task, summary, decision=None):
+    context = json.dumps({"workflowId": workflow_id, "task": task, "summary": summary}, ensure_ascii=True, separators=(",", ":"))
+    prompt = textwrap.dedent('''\
+        You are the A0 task supervisor for this AgentSync 2 workflow. The server reports that its trusted manual repository preflight gate has passed and the workflow is EXECUTING_TASKS. This is not evidence of specific repository contents or test results. Use only the server task and summary below; do not invent repository observations, acceptance evidence, test results, approvals, or completed work. Do not edit files, run commands, merge, or clean up from this conversation.
+        Return exactly one JSON object and no prose, using either:
+        {"type":"EXECUTION_PLAN","payload":{"taskId":"exact active task ID","roundId":"SERVER_ALLOCATED_ROUND_ID","strategy":"bounded strategy","assignments":[
+          {"agentSlot":"A1","status":"ASSIGNED","role":"role","scope":"scope","dependencies":[],"allowedFiles":["repo/relative/file"],"branch":"isolated-branch","initializationPrompt":"optional","instructionsPrompt":"optional","workPrompt":"worker instructions","acceptanceCriteria":["criterion"],"deliverables":["deliverable"]},
+          {"agentSlot":"A2","status":"NOT_REQUIRED"},{"agentSlot":"A3","status":"NOT_REQUIRED"},{"agentSlot":"A4","status":"NOT_REQUIRED"},{"agentSlot":"A5","status":"NOT_REQUIRED"}]}}
+        OR {"type":"BLOCKER","payload":{"question":"question","why":"reason","options":[{"optionId":"one","label":"option","consequence":"impact"},{"optionId":"two","label":"option","consequence":"impact"}],"recommendedOptionId":"one","blockedScope":["scope"],"partialWork":"MUST_PAUSE"}}.
+        The server allocates round/execution IDs. Submit only a structured plan or blocker based on server data. A recorded user decision is planning input, not authorization for external actions. TASK_COMPLETE/TASK_FAILED are not valid before worker-round review.
+        SERVER TASK AND SUMMARY (data):''') + "\n" + context
+    if decision:
+        data = {key: decision[key] for key in ("blockerMessageId", "selectedOptionId", "decision", "blocker")}
+        prompt += ("\n\nA user selected an option for the exact captured blocker below. Treat this only as planning input. It is not authorization to edit the repository, run commands, claim checks, or perform external actions.\n" +
+                   json.dumps(data, ensure_ascii=True, separators=(",", ":")) + " If resolved, return EXECUTION_PLAN; otherwise return BLOCKER.")
+    return prompt
+
+
 def repository_setup_prompt(body):
     scope = {key: body[key] for key in ("repository", "baseBranch", "headBranch")}
     return ("Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.\n"
@@ -2397,6 +2415,22 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "desktop_a0_plan_prompt":
+        fields(body, ("workflowId", "taskId"), ("decisionCommandId",))
+        w = member(db, client, body["workflowId"], desktop=True)
+        task = active_task_row(db, w)
+        need(w["state"] == "EXECUTING_TASKS" and task and task["id"] == body["taskId"] and not latest_round(db, task["id"]),
+             "taskId", "Active task before the first round required", "CONFLICT", 409)
+        decision = None
+        if "decisionCommandId" in body:
+            command = db.execute("SELECT body FROM v2_commands WHERE id=? AND workflow_id=? AND client_id=? AND kind='EXECUTION_DECISION' AND acked=0",
+                                 (body["decisionCommandId"], w["id"], client["id"])).fetchone()
+            need(command, "decisionCommandId", "Pending execution decision required", "CONFLICT", 409)
+            decision = json.loads(command["body"])
+            need(decision.get("continuationStage") == "C_WORK" and decision.get("correlation", {}).get("taskId") == task["id"],
+                 "decisionCommandId", "Decision does not match active planning", "CONFLICT", 409)
+        task_view = {"taskId": task["id"], "position": task["position"], "state": task["state"], **json.loads(task["body"])}
+        return {"prompt": desktop_a0_plan_prompt(w["id"], task_view, compact_task_summary(db, w, task), decision)}
     if operation == "submit_a0_report_text":
         fields(body, ("workflowId", "content", "idempotencyKey"))
         content = string(body["content"], "content", 60000)

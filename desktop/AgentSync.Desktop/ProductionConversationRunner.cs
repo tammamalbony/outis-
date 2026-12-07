@@ -332,7 +332,7 @@ internal sealed class ProductionConversationRunner
         var previousResponse = await ReadWholeRecordAsync(workflowId, "RESPONSE", WorkflowV2Client.RequiredString(previous, "responseRef"));
         var commandId = "a0-first-round-" + taskId;
         var syntheticCommand = JsonSerializer.SerializeToElement(new { commandId, workflowId });
-        var body = BuildA0PlanPrompt(workflowId, task, summary);
+        var body = await DesktopA0PlanPromptAsync(workflowId, taskId, commandId, null);
         await report("A0 is reviewing the server active task and summary. No repository claims are inferred from these records.");
         var checkpoint = await RunPromptAsync(syntheticCommand, owned, title, DesktopPromptStage.C_WORK,
             body, null, previousPrompt, previousResponse, createChat: false, taskId: taskId);
@@ -547,8 +547,8 @@ internal sealed class ProductionConversationRunner
         DesktopPromptCheckpoint checkpoint;
         if (stage == DesktopPromptStage.C_WORK)
         {
-            var body = BuildA0PlanPrompt(workflowId, task, summary) + continuationContext +
-                " If resolved, return EXECUTION_PLAN; otherwise return BLOCKER.";
+            var body = await DesktopA0PlanPromptAsync(workflowId, taskId, WorkflowV2Client.RequiredString(command, "commandId"),
+                WorkflowV2Client.RequiredString(command, "commandId"));
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
                 previousPrompt, previousResponse, createChat: false, taskId: taskId, blockerMessageId: blockerId);
             await ProcessA0PlanResponseAsync(checkpoint, owned, task, status, WorkflowV2Client.RequiredString(command, "commandId"), taskId, blockerId);
@@ -1532,19 +1532,14 @@ internal sealed class ProductionConversationRunner
         return title;
     }
 
-    private static string BuildA0PlanPrompt(string workflowId, JsonElement task, JsonElement summary)
+    private async Task<string> DesktopA0PlanPromptAsync(string workflowId, string taskId, string commandId, string? decisionCommandId)
     {
-        var context = JsonSerializer.Serialize(new { workflowId, task, summary });
-        return """
-            You are the A0 task supervisor for this AgentSync 2 workflow. The server reports that its trusted manual repository preflight gate has passed and the workflow is EXECUTING_TASKS. This is not evidence of specific repository contents or test results. Use only the server task and summary below; do not invent repository observations, acceptance evidence, test results, approvals, or completed work. Do not edit files, run commands, merge, or clean up from this conversation.
-            Return exactly one JSON object and no prose, using either:
-            {"type":"EXECUTION_PLAN","payload":{"taskId":"exact active task ID","roundId":"SERVER_ALLOCATED_ROUND_ID","strategy":"bounded strategy","assignments":[
-              {"agentSlot":"A1","status":"ASSIGNED","role":"role","scope":"scope","dependencies":[],"allowedFiles":["repo/relative/file"],"branch":"isolated-branch","initializationPrompt":"optional","instructionsPrompt":"optional","workPrompt":"worker instructions","acceptanceCriteria":["criterion"],"deliverables":["deliverable"]},
-              {"agentSlot":"A2","status":"NOT_REQUIRED"},{"agentSlot":"A3","status":"NOT_REQUIRED"},{"agentSlot":"A4","status":"NOT_REQUIRED"},{"agentSlot":"A5","status":"NOT_REQUIRED"}]}}
-            OR {"type":"BLOCKER","payload":{"question":"question","why":"reason","options":[{"optionId":"one","label":"option","consequence":"impact"},{"optionId":"two","label":"option","consequence":"impact"}],"recommendedOptionId":"one","blockedScope":["scope"],"partialWork":"MUST_PAUSE"}}.
-            The server allocates round/execution IDs. Submit only a structured plan or blocker based on server data. A recorded user decision is planning input, not authorization for external actions. TASK_COMPLETE/TASK_FAILED are not valid before worker-round review.
-            SERVER TASK AND SUMMARY (data):
-            """ + "\n" + context;
+        var saved = await protocol.SavedPromptAsync(commandId, DesktopPromptStage.C_WORK, cancellationToken);
+        if (saved is not null) return saved;
+        var request = new Dictionary<string, object> { ["workflowId"] = workflowId, ["taskId"] = taskId };
+        if (decisionCommandId is not null) request["decisionCommandId"] = decisionCommandId;
+        var result = await client.CallAsync("desktop_a0_plan_prompt", request, cancellationToken);
+        return WorkflowV2Client.RequiredString(result, "prompt");
     }
 
     private static (string Body, string Expected) IdentityPrompt(JsonElement command)
