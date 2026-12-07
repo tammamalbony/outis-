@@ -658,12 +658,14 @@ class FoundationTests(unittest.TestCase):
         self.call(self.desktop, "dispatch_pause", {"paused": True})
         self.assertTrue(self.call(self.desktop, "workflows", {})["dispatchPaused"])
         self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["automaticDispatch"])
         with self.assertRaises(v2.Rejected):
             self.call(self.extension, "dispatch_pause", {"paused": False})
         with self.assertRaises(v2.Rejected):
             self.prepare(workflow, chat, "A_INITIALIZE")
         self.call(self.desktop, "dispatch_pause", {"paused": False})
         self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+        self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["automaticDispatch"])
 
         pc = self.capture(workflow, chat, "A_INITIALIZE")
         self.message(workflow, "INITIALIZATION_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],

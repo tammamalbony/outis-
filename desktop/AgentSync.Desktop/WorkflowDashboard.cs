@@ -631,9 +631,7 @@ public partial class MainWindow
     private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
     {
         var command = commands.EnumerateArray().FirstOrDefault(item =>
-            (ReadText(item, "kind") is ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT") ||
-             ReadText(item, "kind") == "CLEANUP_CONVERSATION" && item.TryGetProperty("payload", out var cleanup) &&
-             ReadText(cleanup, "taskId") is not null && ReadText(cleanup, "operation") == "ARCHIVE") &&
+            IsTrue(item, "automaticDispatch") &&
             ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
             (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
         if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)

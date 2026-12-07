@@ -2799,8 +2799,12 @@ def run(db, client, operation, body):
             reclaimable = (not paused and not history and eligible and not lease_valid and
                            (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
                             or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
+            automatic = (client["kind"] == "DESKTOP" and
+                         (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT") or
+                          kind == "CLEANUP_CONVERSATION" and bool(payload.get("taskId")) and payload.get("operation") == "ARCHIVE"))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "nextStage": chrome_command_stage(db, kind, payload),
+                             "automaticDispatch": bool(automatic and not paused and not history and eligible and not c["acked"] and (lease_valid or reclaimable or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped)),
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
