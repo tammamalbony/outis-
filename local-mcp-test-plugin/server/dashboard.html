@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" href="/agentsync-logo.png">
   <style>
     :root{color-scheme:dark;--accent:#43defd;--blue:#587dff;--bg:#070b1b;--bg2:#101831;--card:#151f3d;--ink:#edf5ff;--muted:#a8b8d7;--line:#304365;--green:#47d6a0;--red:#ff877d;--amber:#ffc967;--shadow:0 24px 70px #0005;--radius:22px;font-family:"Cairo","Segoe UI",Tahoma,sans-serif}
-    *{box-sizing:border-box}body{margin:0;min-height:100vh;color:var(--ink);background:radial-gradient(850px 480px at 88% -6%,#587dff33,transparent 68%),radial-gradient(720px 460px at -10% 88%,#a75cff25,transparent 70%),var(--bg);font:15px/1.65 "Cairo","Segoe UI",Tahoma,sans-serif}button,input{font:inherit}.shell{width:min(1220px,100% - 40px);margin:0 auto;padding:34px 0 42px}.topbar{display:flex;justify-content:space-between;align-items:center;gap:18px;margin-bottom:30px}.top-actions{display:flex;align-items:center;gap:10px}.btn.danger{border:1px solid #ff877d55;background:#351f21;color:#ffd4d0}.btn.danger:hover{background:#482527}.brand{display:flex;align-items:center;gap:14px}.brand-mark{width:48px;height:48px;object-fit:contain;flex:none}.eyebrow{color:var(--accent);font-size:11px;font-weight:800;letter-spacing:.17em;text-transform:uppercase}.brand h1{margin:2px 0 0;font-size:clamp(21px,3vw,29px);line-height:1.2;font-weight:850;letter-spacing:-.035em}.live-pill{display:flex;align-items:center;gap:9px;padding:9px 14px;border:1px solid var(--line);border-radius:999px;background:#151f3dc9;color:var(--muted);font-size:13px;white-space:nowrap}.pulse{width:9px;height:9px;border-radius:50%;background:#8b9bbb}.online .pulse{background:var(--green);box-shadow:0 0 0 5px #47d6a01f;animation:pulse 2s ease-in-out infinite}@keyframes pulse{50%{box-shadow:0 0 0 8px #47d6a00a}}
+    *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;min-height:100vh;color:var(--ink);background:radial-gradient(850px 480px at 88% -6%,#587dff33,transparent 68%),radial-gradient(720px 460px at -10% 88%,#a75cff25,transparent 70%),var(--bg);font:15px/1.65 "Cairo","Segoe UI",Tahoma,sans-serif}button,input{font:inherit}.shell{width:min(1220px,100% - 40px);margin:0 auto;padding:34px 0 42px}.topbar{display:flex;justify-content:space-between;align-items:center;gap:18px;margin-bottom:30px}.top-actions{display:flex;align-items:center;gap:10px}.btn.danger{border:1px solid #ff877d55;background:#351f21;color:#ffd4d0}.btn.danger:hover{background:#482527}.brand{display:flex;align-items:center;gap:14px}.brand-mark{width:48px;height:48px;object-fit:contain;flex:none}.eyebrow{color:var(--accent);font-size:11px;font-weight:800;letter-spacing:.17em;text-transform:uppercase}.brand h1{margin:2px 0 0;font-size:clamp(21px,3vw,29px);line-height:1.2;font-weight:850;letter-spacing:-.035em}.live-pill{display:flex;align-items:center;gap:9px;padding:9px 14px;border:1px solid var(--line);border-radius:999px;background:#151f3dc9;color:var(--muted);font-size:13px;white-space:nowrap}.pulse{width:9px;height:9px;border-radius:50%;background:#8b9bbb}.online .pulse{background:var(--green);box-shadow:0 0 0 5px #47d6a01f;animation:pulse 2s ease-in-out infinite}@keyframes pulse{50%{box-shadow:0 0 0 8px #47d6a00a}}
     .hero{position:relative;overflow:hidden;padding:28px 30px;margin-bottom:18px;border:1px solid var(--line);border-radius:28px;background:linear-gradient(110deg,#151f3df2,#101831eb);box-shadow:var(--shadow)}.hero:after{content:"";position:absolute;width:300px;height:300px;right:-95px;top:-190px;border-radius:50%;background:radial-gradient(circle,#a75cff48,transparent 69%);pointer-events:none}.hero-row{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:28px}.hero-copy{max-width:690px}.hero h2{font-size:clamp(24px,4vw,38px);line-height:1.2;margin:8px 0 9px;letter-spacing:-.04em}.hero p{margin:0;color:var(--muted);max-width:62ch}.hero-chip{display:flex;align-items:center;gap:10px;flex-shrink:0;padding:12px 16px;border:1px solid #587dff55;border-radius:15px;background:#587dff17;color:#d3efff;font-weight:750}.hero-chip svg{width:22px;height:22px;color:var(--blue)}
     .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.card{min-width:0;border:1px solid var(--line);border-radius:var(--radius);background:linear-gradient(150deg,#182345f5,#111a35f5);box-shadow:0 14px 36px #0002}.stat{position:relative;overflow:hidden;padding:20px}.stat:after{content:"";position:absolute;right:-28px;bottom:-52px;width:118px;height:118px;border-radius:50%;background:var(--tone,#587dff);opacity:.08}.stat-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.icon-tile{width:46px;height:46px;display:grid;place-items:center;border:1px solid color-mix(in srgb,var(--tone,#587dff) 36%,transparent);border-radius:15px;background:color-mix(in srgb,var(--tone,#587dff) 15%,transparent);color:var(--tone,#587dff)}.icon-tile svg{width:23px;height:23px}.stat-label{color:var(--muted);font-size:12px;font-weight:700}.stat-value{position:relative;z-index:1;margin-top:14px;font-size:20px;font-weight:800;line-height:1.35;overflow-wrap:anywhere}.stat-sub{position:relative;z-index:1;color:var(--muted);font-size:12px;margin-top:4px;min-height:22px}.badge{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border:1px solid #47d6a044;border-radius:999px;background:#47d6a014;color:#a8f3d7;font-size:12px;font-weight:800}.badge.off{border-color:#a8b8d733;background:#a8b8d70d;color:#a8b8d7}.badge.warn{border-color:#ffc96755;background:#ffc96712;color:#ffd98f}.hidden{display:none!important}
     .flow{display:grid;grid-template-columns:1fr 24px 1fr 24px 1fr 24px 1fr;align-items:center;gap:10px;padding:17px 20px;margin-top:14px}.flow-node{display:flex;align-items:center;gap:11px;min-width:0}.flow-node .icon-tile{width:38px;height:38px;border-radius:12px;flex:0 0 auto}.flow-node .icon-tile svg{width:20px;height:20px}.flow-name{font-size:13px;font-weight:800}.flow-state{color:var(--muted);font-size:11px}.flow-link{display:grid;place-items:center;color:var(--accent);font-size:22px;line-height:1;opacity:.9}.flow-link:before{content:"↔"}.route-note{grid-column:1/-1;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px 20px;margin-top:6px;padding-top:12px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}.route-note strong{color:var(--ink)}
@@ -30,6 +30,7 @@
     .registration-card dl{margin:12px 0 0;display:grid;grid-template-columns:1fr 1.5fr;gap:6px 9px;font-size:13px}
     .registration-card dt{color:#a9bfd8}
     .registration-card dd{margin:0;overflow-wrap:anywhere}
+    .test-form{display:grid;gap:12px;max-width:760px}.test-form label{display:grid;gap:4px;color:var(--muted);font-weight:700}.test-form input,.test-form select{width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:#0e1730;color:var(--ink)}.test-progress{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}
   </style>
 </head>
 <body>
@@ -47,6 +48,7 @@
         <a href="#overview" aria-current="page">Overview</a>
         <a href="#pairing">Chrome pairing</a>
         <a href="#workflows">Workflows</a>
+        <a href="#workflow-test">Workflow test</a>
         <a href="#extensions">Registered extensions</a>
         <a href="#activity-log">Activity</a>
         <a href="#data">Server data</a>
@@ -92,6 +94,22 @@
       <div id="workflowList" class="registration-list"></div>
     </section>
 
+    <section id="workflow-test" class="card panel view" hidden aria-labelledby="workflow-test-title">
+      <div class="panel-head"><h3 class="panel-title" id="workflow-test-title">Workflow test</h3><button type="button" class="btn secondary" id="testRefreshOptions">Refresh connections</button></div>
+      <p>Start a TODO workflow using the selected Desktop and paired Chrome installation. The workflow retains conversations and never merges; repository actions depend on the TODO.</p>
+      <form class="test-form" id="testForm">
+        <label>Desktop connection<select id="testDesktop" required></select></label>
+        <label>Paired Chrome installation<select id="testInstallation" required></select></label>
+        <label>Chrome profile name<input id="testProfile" maxlength="120" required></label>
+        <label>Repository (owner/name)<input id="testRepository" maxlength="500" required></label>
+        <label>Base branch<input id="testBranch" value="main" maxlength="200" required></label>
+        <label>TODO file<input id="testTodo" type="file" accept=".md,.txt,text/plain,text/markdown" required></label>
+        <div class="button-row"><button type="submit" class="btn" id="testStart">Start workflow test</button><button type="button" class="btn secondary" id="testRetry" hidden>Retry pending start</button></div>
+      </form>
+      <p id="testStatus" role="status">Choose a Desktop, paired installation and TODO.</p>
+      <h4>Test progress</h4><p class="test-progress" id="testProgress">No test started from this dashboard.</p>
+    </section>
+
     <section id="extensions" class="card panel view" hidden aria-labelledby="extensions-title">
       <div class="panel-head">
         <h3 class="panel-title" id="extensions-title">Registered extensions</h3>
@@ -114,6 +132,73 @@
     <footer class="footer"><span>AgentSync Desktop MCP · Monitor refreshes every 2 seconds</span><span>Bound to <strong>127.0.0.1</strong> on this computer</span></footer>
   </div>
   <script>
+    const testPendingKey="agentsync.server-test.pending.v1",testLatestKey="agentsync.server-test.latest.v1";
+    const testStatus=document.getElementById("testStatus"),testProgress=document.getElementById("testProgress");
+    const testStart=document.getElementById("testStart"),testRetry=document.getElementById("testRetry");
+    function testPendingButtons(){const pending=!!localStorage.getItem(testPendingKey);testStart.disabled=pending;testRetry.hidden=!pending;}
+    async function testOptions(){
+      try{
+        const response=await fetch("/api/workflow-test/options",{cache:"no-store"});
+        if(!response.ok)throw new Error("Could not load connections.");
+        const options=await response.json();
+        for(const [id,rows,key,label] of [["testDesktop",options.desktops,"clientId",x=>`${x.clientId} · ${x.online?"online":"offline"}`],["testInstallation",options.installations,"installationId",x=>`${x.installationId} · last seen ${x.lastSeen||"unknown"}`]]){
+          const select=document.getElementById(id),old=select.value;
+          select.replaceChildren(...rows.map(row=>{const option=document.createElement("option");option.value=row[key];option.textContent=label(row);return option;}));
+          if(rows.some(row=>row[key]===old))select.value=old;
+        }
+        testStatus.textContent=options.desktops.length&&options.installations.length?"Choose the intended connections and TODO.":"Start Desktop and pair the Chrome workflow installation first.";
+      }catch(error){testStatus.textContent=error.message;}
+    }
+    async function testSendPending(){
+      const raw=localStorage.getItem(testPendingKey);if(!raw)return;
+      testRetry.disabled=true;
+      try{
+        const response=await fetch("/api/workflow-test/start",{method:"POST",headers:{"Content-Type":"application/json"},body:raw});
+        const result=await response.json();if(!response.ok)throw new Error(result.error||"Start failed.");
+        if(typeof result.workflowId!=="string"||!result.workflowId)throw new Error("Server did not return a workflow ID.");
+        localStorage.setItem(testLatestKey,result.workflowId);localStorage.removeItem(testPendingKey);
+        testStatus.textContent="Workflow started or queued. Its current status is shown below.";
+        await testRefreshProgress();
+      }catch(error){testStatus.textContent=`Start not confirmed: ${error.message} Retry uses the same request.`;}
+      finally{testRetry.disabled=false;testPendingButtons();}
+    }
+    async function testRefreshProgress(){
+      const id=localStorage.getItem(testLatestKey);
+      if(!id){testProgress.textContent="No test started from this dashboard.";return;}
+      try{
+        const response=await fetch("/api/local-workflows",{cache:"no-store"});if(!response.ok)throw new Error("Status unavailable.");
+        const {workflows}=await response.json(),workflow=workflows.find(item=>item.workflowId===id);
+        if(!workflow){testProgress.textContent="The selected test is not available in the server's current workflow list.";return;}
+        const agents=(workflow.agentTracking??[]).map(agent=>`${agent.slot}: ${agent.state??"Unknown"} · prompt ${agent.promptState??"Unknown"}`);
+        testProgress.textContent=[`Workflow: ${workflow.name}`,`Status: ${workflow.state}`,`Tasks: ${workflow.completedTaskCount}/${workflow.taskCount} completed`,
+          `Repository: ${workflow.repository} · ${workflow.baseBranch}`,`Chrome profile: ${workflow.chromeProfile??"Unknown"}`,`Workflow ID: ${id}`,...agents].join("\n");
+      }catch(error){testProgress.textContent=`Test status unavailable: ${error.message}`;}
+    }
+    document.getElementById("testRefreshOptions").addEventListener("click",testOptions);
+    document.getElementById("testRetry").addEventListener("click",testSendPending);
+    document.getElementById("testForm").addEventListener("submit",async event=>{
+      event.preventDefault();if(localStorage.getItem(testPendingKey))return;
+      const file=document.getElementById("testTodo").files?.[0];
+      if(!file||file.size===0||file.size>250*1024){testStatus.textContent="Choose a nonempty TODO no larger than 250 KiB.";return;}
+      const previousTest=localStorage.getItem(testLatestKey);
+      testStart.disabled=true;
+      try{
+        const content=await file.text();if(!content.trim())throw new Error("TODO is empty.");
+        const request={idempotencyKey:crypto.randomUUID(),desktopClientId:document.getElementById("testDesktop").value,
+          installationId:document.getElementById("testInstallation").value,todo:{name:file.name,content},
+          repository:document.getElementById("testRepository").value.trim(),baseBranch:document.getElementById("testBranch").value.trim(),
+          chromeProfile:document.getElementById("testProfile").value.trim()};
+        if(!request.desktopClientId||!request.installationId||!request.repository||!request.baseBranch||!request.chromeProfile)throw new Error("Complete every field.");
+        const raw=JSON.stringify(request);if(new TextEncoder().encode(raw).length>300*1024)throw new Error("Encoded request exceeds the server limit.");
+        const submit=async()=>{if(localStorage.getItem(testPendingKey))throw new Error("A start request is already pending; retry it first.");
+          if(localStorage.getItem(testLatestKey)!==previousTest)throw new Error("Another test start completed; review its status before starting another.");
+          localStorage.setItem(testPendingKey,raw);testPendingButtons();await testSendPending();};
+        if(navigator.locks)await navigator.locks.request("agentsync-server-test-start",submit);else await submit();
+      }catch(error){testStatus.textContent=error.message;}finally{testPendingButtons();}
+    });
+    window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();}});
+    setInterval(()=>{if(location.hash==="#workflow-test")void testRefreshProgress();},5000);
+    testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();}
     async function refreshWorkflows() {
       const status = document.getElementById("workflowStatus");
       const list = document.getElementById("workflowList");

@@ -307,6 +307,16 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 self.send_json(503, {"error": "Workflow state unavailable"})
             return
+        if path == "/api/workflow-test/options":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "Local dashboard only"})
+                return
+            try:
+                self.send_json(200, orchestrator.dashboard_test_options(DB))
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Test options unavailable"})
+            return
         if path == "/api/extension-registrations":
             origin = self.headers.get("Origin", "")
             if not self.local_host() or (origin and origin != f"http://{self.headers.get('Host')}"):
@@ -434,6 +444,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self.rfile.read(length)
             payload = json.loads(raw) if raw else {}
+            if path == "/api/workflow-test/start":
+                origin = self.headers.get("Origin", "")
+                if origin != f"http://{self.headers.get('Host')}" or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin" or self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                    self.send_json(403, {"error": "Start tests from this local dashboard"})
+                    return
+                try:
+                    self.send_json(200, orchestrator.start_dashboard_test(DB, payload))
+                except orchestrator.Rejected as error:
+                    self.send_json(error.status, {"error": error.error.get("message", "Test start rejected")})
+                return
             if path == "/api/extension-registrations/remove":
                 if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
                     self.send_json(403, {"error": "pairing removal requires a local application"})

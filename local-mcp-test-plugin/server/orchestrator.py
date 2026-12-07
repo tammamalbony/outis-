@@ -919,6 +919,36 @@ def start_server_test(db, client, body):
     return result
 
 
+def dashboard_test_options(path):
+    with transaction(path) as db:
+        desktops = db.execute("SELECT id,seen FROM v2_clients WHERE kind='DESKTOP' AND revoked=0 ORDER BY id").fetchall()
+        installations = db.execute("""SELECT p.pairing_installation,s.last_seen FROM v2_paired_extensions p
+            JOIN v2_clients c ON c.id=p.client_id AND c.kind='EXTENSION' AND c.revoked=0
+            JOIN extension_sessions s ON s.installation_id=p.pairing_installation AND s.token_hash=p.pairing_hash
+            ORDER BY p.pairing_installation""").fetchall()
+        return {"desktops": [{"clientId": row["id"], "online": row["seen"] >= time.time() - limit("STALE_SECONDS", 60)} for row in desktops],
+                "installations": [{"installationId": row["pairing_installation"], "lastSeen": row["last_seen"]} for row in installations]}
+
+
+def start_dashboard_test(path, body):
+    fields(body, ("idempotencyKey", "desktopClientId", "installationId", "todo", "repository", "baseBranch", "chromeProfile"))
+    key = string(body["idempotencyKey"], "idempotencyKey")
+    desktop_id = string(body["desktopClientId"], "desktopClientId")
+    with transaction(path) as db:
+        desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (desktop_id,)).fetchone()
+        need(desktop, "desktopClientId", "Select a registered Desktop", "FORBIDDEN", 403)
+        operation, fingerprint = "dashboard_start_server_test", digest(encoded(body))
+        prior = db.execute("SELECT * FROM v2_requests WHERE client_id=? AND operation=? AND key=?",
+                           (desktop_id, operation, key)).fetchone()
+        if prior:
+            need(prior["fingerprint"] == fingerprint, "idempotencyKey", "Key reused for different request", "CONFLICT", 409)
+            return json.loads(prior["result"])
+        request = {k: v for k, v in body.items() if k != "desktopClientId"}
+        result = {"ok": True, **start_server_test(db, desktop, request)}
+        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop_id, operation, key, fingerprint, encoded(result)))
+        return result
+
+
 def validate_message(message):
     # Fail closed if dependency/schema is unavailable, especially packaged legacy builds.
     try:

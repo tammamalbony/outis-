@@ -27,7 +27,7 @@ public partial class MainWindow
     {
         extensionConnections = null;
         var tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
-        foreach (var name in new[] { "Overview", "Connections", "Workflow test", "Reports" })
+        foreach (var name in new[] { "Overview", "Connections", "Reports" })
         {
             var tab = Action(name, () => { serverTab = name; Show("Server"); }, name == serverTab);
             tab.Margin = new Thickness(0, 0, 8, 0);
@@ -89,9 +89,6 @@ public partial class MainWindow
                         chromeProfilesScanned = true;
                         Feedback.Text = $"Chrome profile scan complete · {chromeProfiles.Count(profile => profile.HasAgentSync)} AgentSync profile(s) found.";
                     }));
-                break;
-            case "Workflow test":
-                ShowServerWorkflowTest();
                 break;
             case "Reports":
                 Section("Connection report", serverReport.Count == 0

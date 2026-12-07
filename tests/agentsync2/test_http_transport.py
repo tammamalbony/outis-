@@ -67,6 +67,18 @@ class HttpTransportTests(unittest.TestCase):
         except HTTPError as error:
             return error.code, json.load(error)
 
+    def dashboard_start(self, body, origin):
+        headers = {"Content-Type": "application/json"}
+        if origin is not None:
+            headers["Origin"] = origin
+        request = Request(f"http://127.0.0.1:{self.port}/api/workflow-test/start",
+                          data=json.dumps(body).encode(), headers=headers, method="POST")
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            return error.code, json.load(error)
+
     def register(self, kind, installation):
         code = orchestrator.issue_enrollment(self.db, kind)
         status, result = self.call("register", {"kind": kind, "installationId": installation, "code": code})
@@ -112,6 +124,19 @@ class HttpTransportTests(unittest.TestCase):
         self.start_server()
         self.assertEqual(self.call("start_server_test", body, desktop), (status, created))
         self.assertEqual(self.call("status", {"workflowId": created["workflowId"]}, paired["token"])[0], 200)
+        with closing(sqlite3.connect(self.db)) as db:
+            desktop_id = db.execute("SELECT id FROM v2_clients WHERE kind='DESKTOP' AND installation=?", ("desktop-server-test",)).fetchone()[0]
+        request = {**body, "idempotencyKey": "dashboard-http", "desktopClientId": desktop_id, "repository": "example/other"}
+        self.assertEqual(self.dashboard_start(request, None)[0], 403)
+        self.assertEqual(self.dashboard_start(request, "https://example.com")[0], 403)
+        origin = f"http://127.0.0.1:{self.port}"
+        status, created = self.dashboard_start(request, origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.dashboard_start(request, origin), (status, created))
+        self.assertEqual(self.dashboard_start({**request, "repository": "example/changed"}, origin)[0], 409)
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.dashboard_start(request, origin), (status, created))
 
 
 if __name__ == "__main__":

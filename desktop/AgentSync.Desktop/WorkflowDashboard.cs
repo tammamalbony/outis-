@@ -52,7 +52,7 @@ public partial class MainWindow
     {
         workflowTimer.Tick += async (_, _) =>
         {
-            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest(), RefreshServerTestStatusAsync());
+            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest());
         };
         Loaded += async (_, _) =>
         {
