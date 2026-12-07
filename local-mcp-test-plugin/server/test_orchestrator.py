@@ -310,8 +310,17 @@ class FoundationTests(unittest.TestCase):
         self.message(wid, "AGENT_RESPONSE", {"promptId": prompt["promptId"], "agentId": owned["agentId"],
                      "conversationId": owned["conversationId"], "responseRef": recorded["ref"],
                      "responseFingerprint": recorded["fingerprint"], "complete": True, "capturedAt": v2.now()}, prompt)
-        request = {"workflowId": wid, "promptId": prompt["promptId"], "pullRequestNumber": 42,
-                   "idempotencyKey": self.key()}
+        request = {"workflowId": wid, "promptId": prompt["promptId"], "idempotencyKey": self.key()}
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", ('{"type":"BLOCKED","reason":"no access"}', recorded["ref"]))
+        with patch.object(v2, "verify_coordinator_pull_request") as verify:
+            with self.assertRaisesRegex(v2.Rejected, "valid PR number"):
+                self.call(self.desktop, "coordinator_repository_setup", request)
+            verify.assert_not_called()
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", ('{"type":"REPOSITORY_SETUP","pullRequestNumber":42}', recorded["ref"]))
+        with self.assertRaisesRegex(v2.Rejected, "must match"):
+            self.call(self.desktop, "coordinator_repository_setup", {**request, "pullRequestNumber": 43, "idempotencyKey": self.key()})
         with patch.object(v2, "verify_coordinator_pull_request", side_effect=v2.Rejected("CONFLICT", "pullRequest", "Mismatch")):
             with self.assertRaises(v2.Rejected):
                 self.call(self.desktop, "coordinator_repository_setup", request)
@@ -320,6 +329,7 @@ class FoundationTests(unittest.TestCase):
         with patch.object(v2, "verify_coordinator_pull_request", return_value=verified) as verify:
             self.call(self.desktop, "coordinator_repository_setup", request)
             self.call(self.desktop, "coordinator_repository_setup", request)
+            self.call(self.desktop, "coordinator_repository_setup", {**request, "pullRequestNumber": 42, "idempotencyKey": self.key()})
             verify.assert_called_once_with("owner/repo", "main", f"agentsync/{wid}", 42)
         def pending(actor, kind):
             return next(row for row in self.call(actor, "commands", {})["commands"] if row["kind"] == kind)

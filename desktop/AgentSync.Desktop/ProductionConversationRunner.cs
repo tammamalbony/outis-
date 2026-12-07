@@ -214,21 +214,10 @@ internal sealed class ProductionConversationRunner
         await report("Coordinator is preparing the repository and pull request.");
         var checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), DesktopPromptStage.C_WORK,
             prompt, null, previousPrompt, previousResponse, createChat: false);
-        var raw = checkpoint.Response?.Trim() ?? "";
-        if (raw.StartsWith("```", StringComparison.Ordinal) && raw.EndsWith("```", StringComparison.Ordinal))
-        {
-            var newline = raw.IndexOf('\n');
-            if (newline >= 0) raw = raw[(newline + 1)..^3].Trim();
-        }
-        using var response = JsonDocument.Parse(raw);
-        var packet = response.RootElement;
-        if (WorkflowV2Client.RequiredString(packet, "type") != "REPOSITORY_SETUP" ||
-            !packet.TryGetProperty("pullRequestNumber", out var pr) || !pr.TryGetInt32(out var number) || number < 1)
-            throw new IOException("Coordinator setup is blocked or missing the pull request number. Review its saved response.");
         await client.CallAsync("coordinator_repository_setup", new
         {
-            workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId, pullRequestNumber = number,
-            idempotencyKey = WorkflowV2Client.RequiredString(command, "commandId") + ":verify-setup"
+            workflowId = owned.WorkflowId, promptId = checkpoint.Command.PromptId,
+            idempotencyKey = commandId + ":verify-setup-server-decision"
         }, cancellationToken);
         await Acknowledge(command);
         await report("Repository and pull request verified. The first task is queued for Chrome A0.");

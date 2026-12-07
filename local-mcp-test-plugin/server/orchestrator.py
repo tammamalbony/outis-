@@ -1826,12 +1826,12 @@ def verify_coordinator_pull_request(repository, base_branch, head_branch, number
 
 
 def complete_coordinator_setup(db, client, body):
-    fields(body, ("workflowId", "promptId", "pullRequestNumber", "idempotencyKey"))
+    fields(body, ("workflowId", "promptId", "idempotencyKey"), ("pullRequestNumber",))
     w = member(db, client, body["workflowId"], desktop=True)
     prior = db.execute("SELECT body FROM v2_verified_repository_setup WHERE workflow_id=?", (w["id"],)).fetchone()
     if prior:
         saved = json.loads(prior["body"])
-        need(saved["pullRequestNumber"] == body["pullRequestNumber"], "pullRequestNumber", "A different PR was already verified",
+        need("pullRequestNumber" not in body or type(body["pullRequestNumber"]) is int and saved["pullRequestNumber"] == body["pullRequestNumber"], "pullRequestNumber", "A different PR was already verified",
              "CONFLICT", 409)
         return saved
     need(not dispatch_paused(db) and w["state"] == "REPOSITORY_PREFLIGHT", "workflowId", "Repository setup is not active",
@@ -1844,8 +1844,6 @@ def complete_coordinator_setup(db, client, body):
         AND stage='C_WORK' AND state='RESPONSE_CAPTURED'""", (body["promptId"], command["conversationId"])).fetchone()
     need(prompt and prompt["id"] != command["priorPromptId"] and no_active_prompts(db, w["id"]),
          "promptId", "Captured coordinator setup response required", "CONFLICT", 409)
-    number = body["pullRequestNumber"]
-    need(type(number) is int and 0 < number <= 2147483647, "pullRequestNumber", "Invalid PR number")
     captured = db.execute("SELECT body FROM v2_responses WHERE id=? AND prompt_id=?", (prompt["response_ref"], prompt["id"])).fetchone()
     try:
         raw = captured["body"].strip() if captured else ""
@@ -1854,8 +1852,11 @@ def complete_coordinator_setup(db, client, body):
     except ValueError:
         report = None
     need(isinstance(report, dict) and report.get("type") == "REPOSITORY_SETUP" and
-         type(report.get("pullRequestNumber")) is int and report["pullRequestNumber"] == number,
-         "promptId", "PR number must match the captured coordinator report", "CONFLICT", 409)
+         type(report.get("pullRequestNumber")) is int and 0 < report["pullRequestNumber"] <= 2147483647,
+         "promptId", "Captured coordinator report must contain a valid PR number", "CONFLICT", 409)
+    number = report["pullRequestNumber"]
+    need("pullRequestNumber" not in body or type(body["pullRequestNumber"]) is int and body["pullRequestNumber"] == number,
+         "pullRequestNumber", "PR number must match the captured coordinator report", "CONFLICT", 409)
     result = verify_coordinator_pull_request(w["repository"], w["base_branch"], command["headBranch"], number)
     db.execute("INSERT INTO v2_verified_repository_setup VALUES(?,?)", (w["id"], encoded(result)))
     w = activate_cursor(db, w, client["id"])
