@@ -322,10 +322,19 @@ def planning_work_prompt(workflow_id, payload, decision=None):
     return prompt
 
 
+def repository_setup_prompt(body):
+    scope = {key: body[key] for key in ("repository", "baseBranch", "headBranch")}
+    return ("Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.\n"
+            'Return one JSON object {"type":"REPOSITORY_SETUP","pullRequestNumber":123} or {"type":"BLOCKED","reason":"concrete blocker"}. Repository scope:\n' +
+            json.dumps(scope, ensure_ascii=True, separators=(",", ":")))
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
         body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
                 "readinessPrompt": readiness_prompt(workflow_id, kind, body)}
+    elif kind == "COORDINATOR_REPOSITORY_SETUP":
+        body = {**body, "setupPrompt": repository_setup_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2246,6 +2255,8 @@ def run(db, client, operation, body):
                 payload["initializationPrompt"] = initialization_prompt(c["workflow_id"], kind, payload)
             if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0") and "readinessPrompt" not in payload:
                 payload["readinessPrompt"] = readiness_prompt(c["workflow_id"], kind, payload)
+            if kind == "COORDINATOR_REPOSITORY_SETUP" and "setupPrompt" not in payload:
+                payload["setupPrompt"] = repository_setup_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

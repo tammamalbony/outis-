@@ -208,16 +208,9 @@ internal sealed class ProductionConversationRunner
             WorkflowV2Client.RequiredString(row, "conversationId") == owned.ConversationId);
         var previousPrompt = await ReadWholeRecordAsync(owned.WorkflowId, "PROMPT", WorkflowV2Client.RequiredString(payload, "priorPromptId"));
         var previousResponse = await ReadWholeRecordAsync(owned.WorkflowId, "RESPONSE", WorkflowV2Client.RequiredString(payload, "priorResponseRef"));
-        var scope = JsonSerializer.Serialize(new
-        {
-            repository = WorkflowV2Client.RequiredString(payload, "repository"),
-            baseBranch = WorkflowV2Client.RequiredString(payload, "baseBranch"),
-            headBranch = WorkflowV2Client.RequiredString(payload, "headBranch")
-        });
-        var prompt = """
-            Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.
-            Return one JSON object {"type":"REPOSITORY_SETUP","pullRequestNumber":123} or {"type":"BLOCKED","reason":"concrete blocker"}. Repository scope:
-            """ + "\n" + scope;
+        var commandId = WorkflowV2Client.RequiredString(command, "commandId");
+        var prompt = await protocol.SavedPromptAsync(commandId, DesktopPromptStage.C_WORK, cancellationToken)
+            ?? WorkflowV2Client.RequiredString(payload, "setupPrompt");
         await report("Coordinator is preparing the repository and pull request.");
         var checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), DesktopPromptStage.C_WORK,
             prompt, null, previousPrompt, previousResponse, createChat: false);

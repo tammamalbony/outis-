@@ -290,6 +290,17 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(self.status(wid)["state"], "REPOSITORY_PREFLIGHT")
         self.assertEqual(self.call(paired, "commands", {})["commands"], [])
         self.assertEqual(self.status(wid)["agents"][0]["slot"], "PLANNING")
+        setup = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["kind"] == "COORDINATOR_REPOSITORY_SETUP")
+        setup_prompt = setup["payload"]["setupPrompt"]
+        self.assertIn('"repository":"owner/repo"', setup_prompt)
+        self.assertIn(f'"headBranch":"agentsync/{wid}"', setup_prompt)
+        self.assertIn("Never invent a PR", setup_prompt)
+        with v2.transaction(self.path) as db:
+            old = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (setup["commandId"],)).fetchone()[0])
+            self.assertEqual(old.pop("setupPrompt"), setup_prompt)
+            db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(old), setup["commandId"]))
+        restored = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["commandId"] == setup["commandId"])
+        self.assertEqual(restored["payload"]["setupPrompt"], setup_prompt)
         owned = {key: planning[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
         prompt, packet = self.prepare(wid, owned, "C_WORK")
         self.message(wid, "PROMPT_SUBMISSION", packet, prompt)
