@@ -70,15 +70,15 @@ class FoundationTests(unittest.TestCase):
         self.mutate(wid, "conversation", **corr, verifiedProviderReference="fixture:" + wid, evidenceRef=evidence["ref"])
         return corr
 
-    def prepare(self, wid, corr, stage, actor=None):
-        prompt = self.mutate(wid, "record", actor, kind="PROMPT", content="Prompt " + stage, stage=stage, correlation=corr)
+    def prepare(self, wid, corr, stage, actor=None, prompt_content=None):
+        prompt = self.mutate(wid, "record", actor, kind="PROMPT", content=prompt_content or "Prompt " + stage, stage=stage, correlation=corr)
         pc = {**corr, "promptId": prompt["ref"]}
         payload = {"promptId": prompt["ref"], "agentId": corr["agentId"], "conversationId": corr["conversationId"],
                    "stage": stage, "promptFingerprint": prompt["fingerprint"], "submissionState": "INTENDED"}
         return pc, payload
 
-    def capture(self, wid, corr, stage, actor=None, content=None):
-        pc, payload = self.prepare(wid, corr, stage, actor)
+    def capture(self, wid, corr, stage, actor=None, content=None, prompt_content=None):
+        pc, payload = self.prepare(wid, corr, stage, actor, prompt_content)
         self.message(wid, "PROMPT_SUBMISSION", payload, pc, actor)
         self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc, actor)
         response = self.mutate(wid, "record", actor, kind="RESPONSE", content=content if content is not None else "Captured " + stage, correlation=pc)
@@ -1340,6 +1340,58 @@ class FoundationTests(unittest.TestCase):
                              for command in self.call(self.desktop, "commands", {})["commands"]))
         self.assertEqual(v2.authorize_cleanup(self.path, wid, result["messageId"], result["version"])["state"],
                          "COMPLETED")
+
+    def test_server_accepts_closeout_response_and_preserves_approval(self):
+        wid, _, a0, _ = self.prepare_two_tasks()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
+            db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
+            db.commit()
+        a0.pop("taskId")
+        closeout = self.call(self.desktop, "desktop_a0_closeout_prompt", {"workflowId": wid})["prompt"]
+        payload = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
+                   "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
+                   "checks": [{"name": "Build", "result": "PASS", "observation": "Build output observed"}]}
+        invalid = {**payload, "checks": [{"name": "Build", "result": "NOT_RUN", "observation": "Not observed"}]}
+        prior = self.capture(wid, a0, "C_WORK", content=v2.encoded({"type": "REPOSITORY_CLOSEOUT", "payload": invalid}), prompt_content=closeout)
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (prior["promptId"],)).fetchone()[0]
+        scope = {"workflowId": wid, "promptId": prior["promptId"], "responseRef": ref}
+        self.assertEqual(self.call(self.desktop, "desktop_a0_closeout_response_status", scope)["valid"], False)
+        invalid_request = {**scope, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_desktop_a0_closeout_response", invalid_request)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM v2_repository_closeout WHERE workflow_id=?", (wid,)).fetchone()[0], 0)
+        prompt = self.capture(wid, a0, "C_WORK", content=v2.encoded({"type": "REPOSITORY_CLOSEOUT", "payload": payload}), prompt_content=closeout)
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (prompt["promptId"],)).fetchone()[0]
+        scope = {"workflowId": wid, "promptId": prompt["promptId"], "responseRef": ref}
+        self.assertTrue(self.call(self.desktop, "desktop_a0_closeout_response_status", scope)["valid"])
+        request = {**scope, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "accept_desktop_a0_closeout_response", request)
+        result = self.call(self.desktop, "accept_desktop_a0_closeout_response", request)
+        self.assertEqual(result["state"], "WAITING_FOR_APPROVAL")
+        self.assertFalse(result["cleanupAuthorized"])
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_closeout_response", request), result)
+        replay = self.call(self.desktop, "accept_desktop_a0_closeout_response", {**request, "idempotencyKey": self.key()})
+        self.assertTrue(replay["alreadyAccepted"])
+        self.assertEqual(replay["messageId"], result["messageId"])
+        self.assertEqual(self.status(wid)["pendingVerification"], {"kind": "CLOSEOUT", "messageId": result["messageId"]})
+        self.assertEqual(v2.authorize_cleanup(self.path, wid, result["messageId"], result["version"])["state"], "COMPLETED")
+
+    def test_server_closeout_packet_rejects_unverified_claims(self):
+        payload = {"repository": "owner/repo", "baseBranch": "main", "headBranch": "integration",
+                   "headCommit": "a" * 40, "pullRequest": None, "merge": "NOT_AUTHORIZED", "blockers": [],
+                   "checks": [{"name": "Build", "result": "PASS", "observation": "Build observed"}]}
+        for invalid in ({**payload, "repository": "other/repo"}, {**payload, "headCommit": "abc"},
+                        {**payload, "merge": "MERGED"}, {**payload, "blockers": ["unresolved"]},
+                        {**payload, "checks": [{"name": "Build", "result": "NOT_RUN", "observation": "none"}]}):
+            with self.assertRaises(v2.Rejected):
+                v2.desktop_a0_closeout_packet(v2.encoded({"type": "REPOSITORY_CLOSEOUT", "payload": invalid}), "owner/repo", "main")
+        with self.assertRaises(v2.Rejected):
+            v2.desktop_a0_closeout_packet('{"type":"REPOSITORY_CLOSEOUT","type":"OTHER","payload":{}}', "owner/repo", "main")
 
     def test_task_failure_requires_review_and_does_not_advance_cursor(self):
         wid, accepted, a0, task = self.prepare_two_tasks()

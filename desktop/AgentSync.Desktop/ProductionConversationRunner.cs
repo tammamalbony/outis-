@@ -378,15 +378,11 @@ internal sealed class ProductionConversationRunner
             await SubmitA0FollowUpResponseAsync(checkpoint, owned);
     }
 
-    private const string CloseoutPromptHeader = "AgentSync 2 repository closeout review";
-
     internal async Task RunA0RepositoryCloseoutAsync(string workflowId)
     {
         var status = await StatusAsync(workflowId);
         if (WorkflowV2Client.RequiredString(status, "state") != "REPOSITORY_CLOSEOUT")
             throw new IOException("Repository closeout requires all tasks to be verified by the server.");
-        var repository = WorkflowV2Client.RequiredString(status, "repository");
-        var baseBranch = WorkflowV2Client.RequiredString(status, "baseBranch");
         var (owned, conversation) = RequireA0Owner(status, workflowId);
         var prior = conversation.GetProperty("prompts").EnumerateArray().FirstOrDefault(item =>
             WorkflowV2Client.RequiredString(item, "state") == "RESPONSE_CAPTURED");
@@ -399,19 +395,16 @@ internal sealed class ProductionConversationRunner
         if (string.IsNullOrWhiteSpace(priorResponse))
             throw new IOException("The preceding A0 response is unavailable.");
 
-        if (priorPrompt.StartsWith(CloseoutPromptHeader + "\n", StringComparison.Ordinal))
+        var priorStatus = await client.CallAsync("desktop_a0_closeout_response_status",
+            new { workflowId, promptId = priorId, responseRef = priorRef }, cancellationToken);
+        if (priorStatus.GetProperty("isCloseout").GetBoolean())
         {
-            JsonElement? captured = null;
-            try { captured = A0RepositoryCloseoutPacket.Parse(priorResponse, repository, baseBranch); }
-            catch (Exception error) when (error is IOException or JsonException)
+            if (priorStatus.GetProperty("valid").GetBoolean())
             {
-                await report("The previous closeout response was incomplete or invalid. Requesting an updated review in the same A0 conversation.");
-            }
-            if (captured is { } accepted)
-            {
-                await SubmitA0RepositoryCloseoutAsync(owned, priorId, priorRef, priorResponse, accepted);
+                await SubmitA0RepositoryCloseoutAsync(owned, priorId, priorRef);
                 return;
             }
+            await report("The previous closeout response was incomplete or invalid. Requesting an updated review in the same A0 conversation.");
         }
 
         var commandId = $"a0-closeout-{workflowId}-{priorId}";
@@ -426,30 +419,18 @@ internal sealed class ProductionConversationRunner
             body, null, priorPrompt, priorResponse, createChat: false);
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
             throw new IOException("A0 closeout response was not durably captured.");
-        var payload = A0RepositoryCloseoutPacket.Parse(checkpoint.Response!, repository, baseBranch);
-        await SubmitA0RepositoryCloseoutAsync(owned, checkpoint.Command.PromptId, checkpoint.ResponseRef, checkpoint.Response!, payload);
+        await SubmitA0RepositoryCloseoutAsync(owned, checkpoint.Command.PromptId, checkpoint.ResponseRef);
     }
 
-    private async Task SubmitA0RepositoryCloseoutAsync(OwnedDesktopConversation owned,
-        string promptId, string responseRef, string response, JsonElement payload)
+    private async Task SubmitA0RepositoryCloseoutAsync(OwnedDesktopConversation owned, string promptId, string responseRef)
     {
         var workflowId = owned.WorkflowId;
-        var record = await protocol.RecordEvidenceAsync(promptId + ":closeout-report", workflowId,
-            $"Source: captured A0 closeout response {responseRef}. Operator verification is pending.\n{response}",
+        var result = await protocol.SubmitA0CloseoutResponseAsync(owned, promptId, responseRef,
             CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        var packet = JsonNode.Parse(payload.GetRawText())!.AsObject();
-        foreach (var check in packet["checks"]!.AsArray())
-        {
-            var item = check!.AsObject();
-            item.Remove("observation");
-            item["evidenceRef"] = record.Reference;
-        }
-        var result = await protocol.MessageAsync(promptId + ":repository-closeout", workflowId,
-            "REPOSITORY_CLOSEOUT", packet, owned.Correlation(promptId),
-            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        if (WorkflowV2Client.RequiredString(result, "state") != "WAITING_FOR_APPROVAL")
+        if ((!result.TryGetProperty("alreadyAccepted", out var replay) || !replay.GetBoolean()) &&
+            WorkflowV2Client.RequiredString(result, "state") != "WAITING_FOR_APPROVAL")
             throw new IOException("Server did not confirm the closeout approval gate.");
-        await report($"A0 closeout report {WorkflowV2Client.RequiredString(result, "messageId")} is waiting for independent operator approval.");
+        await report($"A0 closeout report {WorkflowV2Client.RequiredString(result, "messageId")} was recorded for independent operator approval.");
     }
 
     private async Task RunExecutionDecisionAsync(JsonElement command)

@@ -395,6 +395,53 @@ def desktop_a0_closeout_prompt(repository, base_branch):
             "Repository scope: " + scope)
 
 
+def desktop_a0_closeout_packet(raw, repository, base_branch):
+    need(len(raw.encode("utf-8")) <= 64 * 1024, "responseRef", "Closeout response exceeds 64 KiB")
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate field")
+            result[key] = value
+        return result
+    try:
+        packet = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (ValueError, RecursionError):
+        raise Rejected("INVALID", "responseRef", "Closeout response must be a single valid JSON object") from None
+    fields(packet, ("type", "payload"))
+    need(packet["type"] == "REPOSITORY_CLOSEOUT", "responseRef", "Closeout response required")
+    payload = packet["payload"]
+    fields(payload, ("repository", "baseBranch", "headBranch", "headCommit", "pullRequest", "merge", "checks", "blockers"))
+    need(string(payload["repository"], "repository", 500) == repository and
+         string(payload["baseBranch"], "baseBranch", 200) == base_branch, "responseRef", "Repository scope mismatch")
+    string(payload["headBranch"], "headBranch", 200)
+    need(re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", string(payload["headCommit"], "headCommit", 100)),
+         "responseRef", "Full Git commit ID required")
+    if payload["pullRequest"] is not None:
+        string(payload["pullRequest"], "pullRequest", 500)
+    need(payload["merge"] in ("NOT_AUTHORIZED", "NOT_MERGED"), "responseRef", "Merge is not authorized")
+    need(isinstance(payload["blockers"], list) and not payload["blockers"], "responseRef", "Unresolved closeout blockers")
+    checks = payload["checks"]
+    need(isinstance(checks, list) and 1 <= len(checks) <= 200, "responseRef", "Observed checks required")
+    for check in checks:
+        fields(check, ("name", "result", "observation"))
+        string(check["name"], "check.name", 200)
+        string(check["observation"], "check.observation", 20000)
+        need(check["result"] == "PASS", "responseRef", "All closeout checks must pass")
+    return payload
+
+
+def desktop_a0_closeout_capture(db, client, w, body):
+    row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body
+        FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+        JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+        WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+        (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+    need(row and row["slot"] == "A0" and row["state"] == "RESPONSE_CAPTURED",
+         "responseRef", "Captured A0 conversation response required", "CONFLICT", 409)
+    return row
+
+
 def desktop_a0_review_prompt(workflow_id, task, summary, workers, stage, decision=None):
     if stage == "E_FINISH":
         purpose = ("Review only the exact active task, current round, and captured worker result/finish packets below. "
@@ -2516,6 +2563,46 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation in ("desktop_a0_closeout_response_status", "accept_desktop_a0_closeout_response"):
+        mutation = operation == "accept_desktop_a0_closeout_response"
+        fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey") if mutation else
+                     ("workflowId", "promptId", "responseRef"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        row = desktop_a0_closeout_capture(db, client, w, body)
+        is_closeout = row["task_id"] is None and row["stage"] == "C_WORK" and row["body"].startswith("AgentSync 2 repository closeout review\n")
+        if not mutation:
+            if not is_closeout:
+                return {"isCloseout": False, "valid": False}
+            try:
+                desktop_a0_closeout_packet(row["response_body"], w["repository"], w["base_branch"])
+                return {"isCloseout": True, "valid": True}
+            except Rejected:
+                return {"isCloseout": True, "valid": False}
+        need(is_closeout, "promptId", "Captured closeout prompt required", "CONFLICT", 409)
+        payload = desktop_a0_closeout_packet(row["response_body"], w["repository"], w["base_branch"])
+        for saved in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(saved["body"])
+            if message.get("type") == "REPOSITORY_CLOSEOUT" and message.get("correlation", {}).get("promptId") == row["id"]:
+                prior = dict(message["payload"])
+                refs = {check["evidenceRef"] for check in prior["checks"]}
+                need(len(refs) == 1, "responseRef", "Prior closeout evidence differs", "CONFLICT", 409)
+                expected_checks = [{"name": check["name"], "result": check["result"], "evidenceRef": next(iter(refs))} for check in payload["checks"]]
+                need(prior == {**payload, "checks": expected_checks}, "responseRef", "Prior closeout report differs", "CONFLICT", 409)
+                return {"messageId": saved["id"], "state": w["state"], "alreadyAccepted": True}
+        expected(w, body)
+        evidence_body = f"Source: captured A0 closeout response {row['response_ref']}. Operator verification is pending.\n{row['response_body']}"
+        evidence_ref = uid()
+        db.execute("INSERT INTO v2_records VALUES(?,?,?,?,?,?)", (evidence_ref, w["id"], client["id"], "EVIDENCE", evidence_body, digest(evidence_body)))
+        output = {**payload, "checks": [{"name": check["name"], "result": check["result"], "evidenceRef": evidence_ref} for check in payload["checks"]]}
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": "REPOSITORY_CLOSEOUT",
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": output,
+                   "correlation": {"agentId": row["agent_id"], "conversationId": row["conversation_id"],
+                                   "ownershipEpoch": row["epoch"], "promptId": row["id"]}}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "alreadyAccepted": False}
     if operation == "desktop_a0_review_workers":
         fields(body, ("workflowId", "taskId", "roundId"))
         run(db, client, "desktop_a0_review_stage", body)
@@ -3372,7 +3459,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "accept_desktop_a0_closeout_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

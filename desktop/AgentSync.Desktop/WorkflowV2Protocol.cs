@@ -332,6 +332,16 @@ internal sealed class WorkflowV2Protocol
                 responseRef = checkpoint.ResponseRef, expectedVersion, idempotencyKey = key }, ct);
     }
 
+    internal Task<JsonElement> SubmitA0CloseoutResponseAsync(OwnedDesktopConversation owned, string promptId,
+        string responseRef, long expectedVersion, CancellationToken ct)
+    {
+        if (owned.Slot != "A0" || string.IsNullOrWhiteSpace(promptId) || string.IsNullOrWhiteSpace(responseRef))
+            throw new IOException("Captured A0 closeout response required.");
+        return journal.InvokeAsync(promptId + ":server-a0-closeout", "accept_desktop_a0_closeout_response",
+            new { owned.WorkflowId, promptId, responseRef },
+            key => new { workflowId = owned.WorkflowId, promptId, responseRef, expectedVersion, idempotencyKey = key }, ct);
+    }
+
     internal Task<JsonElement> AcknowledgeCommandAsync(string commandId, string workflowId, CancellationToken ct)
         => journal.InvokeAsync(commandId + ":delivery-ack", "ack", new { commandId, workflowId },
             key => new { commandId, idempotencyKey = key }, ct);
