@@ -2273,8 +2273,125 @@ def dashboard_workflows(path):
             blocker = db.execute("SELECT * FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1", (w["id"],)).fetchone()
             if blocker:
                 item["pendingBlocker"] = blocker_view(db, blocker)
+            item["diagnostics"] = workflow_diagnostics(db, w, item)
             result.append(item)
         return result
+
+
+def workflow_diagnostics(db, workflow, item):
+    """Build a compact, content-free explanation of the current server workflow state."""
+    state = workflow["state"]
+    resume_state = workflow["resume_state"]
+    task = active_task_row(db, workflow)
+    prompt = db.execute("""SELECT stage,state FROM v2_prompts WHERE workflow_id=?
+        AND state IN ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING','RESPONSE_CAPTURED')
+        ORDER BY rowid DESC LIMIT 1""", (workflow["id"],)).fetchone()
+    latest_event = db.execute("SELECT kind,created FROM v2_events WHERE workflow_id=? ORDER BY rowid DESC LIMIT 1",
+                              (workflow["id"],)).fetchone()
+
+    phases = ("Setup", "Plan", "Repository", "Work", "Review", "Closeout")
+    index_by_state = {
+        "QUEUED": 0, "PREPARING_TASK_LIST": 1, "TASK_LIST_READY": 2,
+        "INITIALIZING_A0": 2, "REPOSITORY_PREFLIGHT": 2, "EXECUTING_TASKS": 3,
+        "WAITING_FOR_APPROVAL": 5 if resume_state == "REPOSITORY_CLOSEOUT" else 4,
+        "REPOSITORY_CLOSEOUT": 5, "COMPLETED": 5,
+    }
+    progress_state = resume_state if state in ("PAUSED", "RECOVERING", "WAITING_FOR_USER") and resume_state else state
+    phase_index = index_by_state.get(progress_state, 0)
+
+    if state == "QUEUED":
+        current_step = "Waiting for a workflow slot"
+        expected = "The server will dispatch this workflow when its repository slot is available."
+    elif state == "PREPARING_TASK_LIST":
+        current_step = "Initialize the Planning chat"
+        expected = "Desktop should register a fresh Planning chat, submit the server prompt once, then report the response."
+    elif state == "TASK_LIST_READY":
+        current_step = "Prepare A0"
+        expected = "Desktop should initialize A0 and confirm the repository preflight before work is assigned."
+    elif state in ("INITIALIZING_A0", "REPOSITORY_PREFLIGHT"):
+        current_step = "A0 repository preflight"
+        expected = "A0 should inspect the requested repository and record verified readiness or a concrete blocker."
+    elif state == "EXECUTING_TASKS":
+        current_step = "Execute the active task"
+        expected = "A0 should coordinate the current round; the server waits for client reports and verified evidence."
+    elif state == "WAITING_FOR_USER":
+        current_step = "Waiting for your decision"
+        expected = "Choose one of the server-recorded blocker options to resume the dependent work."
+    elif state == "WAITING_FOR_APPROVAL":
+        current_step = "Waiting for approval"
+        expected = "Review the server's recorded closeout evidence before approving the next transition."
+    elif state == "REPOSITORY_CLOSEOUT":
+        current_step = "Repository closeout"
+        expected = "A0 should review the final diff and checks; merge remains controlled by the repository policy."
+    elif state == "PAUSED":
+        current_step = "Paused"
+        expected = "Resume from the server after reviewing the reason and any in-flight prompt."
+    elif state == "RECOVERING":
+        current_step = "Recover workflow state"
+        expected = "Assigned clients must reconnect and active prompts must be reconciled before the server resumes work."
+    elif state == "COMPLETED":
+        current_step = "Complete"
+        expected = "All server-recorded tasks and closeout steps are complete."
+    elif state == "CANCELLED":
+        current_step = "Stopped"
+        expected = "This workflow was cancelled by a server control."
+    elif state == "FAILED":
+        current_step = "Failed"
+        expected = "Inspect the latest server event and blocker before starting another workflow."
+    else:
+        current_step = state.replace("_", " ").title()
+        expected = "Inspect the latest event and client detections for the next server-authorized action."
+
+    detector_rows = db.execute("""SELECT c.id,c.kind,c.seen,c.revoked,d.observed,d.body
+        FROM v2_clients c LEFT JOIN v2_detector_status d ON d.client_id=c.id
+        WHERE c.id IN (?,?) ORDER BY c.kind,c.id""", (workflow["desktop"], workflow["uploader"])).fetchall()
+    now_value = time.time()
+    detectors = []
+    for row in detector_rows:
+        raw = json.loads(row["body"]) if row["body"] else {}
+        controls = raw.get("controls") if isinstance(raw.get("controls"), dict) else {}
+        checks = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), dict) else {}
+        detectors.append({
+            "clientId": row["id"], "kind": row["kind"],
+            "online": not row["revoked"] and row["seen"] >= now_value - limit("STALE_SECONDS", 60),
+            "observedAt": row["observed"],
+            "activity": raw.get("activity", "UNKNOWN"), "composer": raw.get("composer", "UNKNOWN"),
+            "prompt": raw.get("prompt", "UNKNOWN"), "chatType": raw.get("chatType", "UNKNOWN"),
+            "workspace": raw.get("workspace", "UNKNOWN"), "promptType": raw.get("promptType", "UNKNOWN"),
+            "chat": raw.get("chat", "UNKNOWN"),
+            "signals": raw.get("detectors") if isinstance(raw.get("detectors"), dict) else {},
+            "lastMessageDetected": bool(raw.get("lastMessage")),
+            "lastResponseDetected": bool(raw.get("lastResponse")),
+            "controls": controls, "diagnostics": checks,
+        })
+
+    waiting_reason = None
+    blocker = item.get("pendingBlocker")
+    if blocker:
+        waiting_reason = blocker.get("why") or blocker.get("question")
+    elif state == "PREPARING_TASK_LIST" and prompt and prompt["state"] == "PREPARED" and not item.get("coordinatorChat"):
+        waiting_reason = "The initialization prompt is prepared, but the Planning conversation is not registered yet."
+    elif prompt and prompt["state"] == "RECONCILING":
+        waiting_reason = "Prompt submission is uncertain. Inspect the existing chat; the server will not authorize a resend until it is reconciled."
+    elif state == "PAUSED":
+        waiting_reason = "Workflow dispatch is paused on the server."
+    elif state == "RECOVERING":
+        waiting_reason = "Recovery is waiting for fresh client heartbeats and reconciled prompts."
+    elif state not in ("COMPLETED", "CANCELLED", "FAILED"):
+        desktop = next((entry for entry in detectors if entry["kind"] == "DESKTOP"), None)
+        if not desktop or not desktop["online"]:
+            waiting_reason = "Desktop is offline or its heartbeat is stale; reconnect it before expecting chat actions."
+        elif prompt and prompt["state"] == "PREPARED":
+            waiting_reason = f"Waiting for Desktop to execute the prepared {prompt['stage']} prompt."
+
+    return {
+        "currentStep": current_step, "phaseIndex": phase_index, "phaseCount": len(phases), "phases": phases,
+        "expectedNext": expected, "waitingReason": waiting_reason,
+        "taskTitle": json.loads(task["body"]).get("title") if task else None,
+        "activePrompt": {"stage": prompt["stage"], "state": prompt["state"]} if prompt else None,
+        "latestEvent": {"kind": latest_event["kind"], "createdAt": latest_event["created"]} if latest_event else None,
+        "detectors": detectors,
+    }
 
 
 def dashboard_blocker_decision(path, body):
