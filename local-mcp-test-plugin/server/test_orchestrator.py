@@ -181,6 +181,8 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(create["nextAction"], "CREATE_CHAT")
         self.assertEqual(request({"chatPresent": False}, create_key)["actionId"], create["actionId"])
 
+        find = request({"chatPresent": True, "identityMatched": False, "idle": True, "composerEmpty": True}, self.key())
+        self.assertEqual(find["nextAction"], "FIND_CHAT")
         prepare = request({"chatPresent": True, "freshChat": True, "idle": True, "composerEmpty": True}, self.key())
         self.assertEqual(prepare["nextAction"], "PREPARE_DRAFT")
         submit_key = self.key()

@@ -891,9 +891,10 @@ internal sealed class ProductionConversationRunner
                     target = await ObserveExactAsync(checkpoint, initial: false);
                 }
             }
+            var currentSignals = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
             var chatObservation = new Dictionary<string, object>
             {
-                ["chatPresent"] = target.Readable,
+                ["chatPresent"] = currentSignals.Conversation is not null || target.Readable || target.NewEmptyChat,
                 ["identityMatched"] = target.ExactUniqueTitle,
                 ["freshChat"] = target.NewEmptyChat,
                 ["idle"] = target.Idle && !target.Generating,
@@ -901,6 +902,24 @@ internal sealed class ProductionConversationRunner
             };
             if (!string.IsNullOrEmpty(target.Draft)) chatObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
             var serverAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, chatObservation, cancellationToken);
+            if (serverAction == "FIND_CHAT")
+            {
+                if (!target.Idle || target.Generating || target.Draft is not "")
+                    throw new IOException("Server directed exact-chat recovery, but the active chat is busy or has a draft. Keep it intact and retry when it is idle.");
+                var searchResult = await Task.Run(() => DesktopChatAdapter.Search(title, verifyAbsence: false, requireUnique: true), cancellationToken);
+                if (!searchResult.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+                    throw new IOException("Server directed exact-chat recovery, but the title could not be verified in ChatGPT search. " + searchResult);
+                target = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
+                if (!target.Readable || !target.ExactUniqueTitle || !target.Idle || target.Generating || target.Draft is null)
+                    throw new IOException("The server-selected chat was found, but its identity or composer is not ready.");
+                var foundObservation = new Dictionary<string, object>
+                {
+                    ["chatPresent"] = true, ["identityMatched"] = true, ["idle"] = true,
+                    ["composerEmpty"] = target.Draft == ""
+                };
+                if (!string.IsNullOrEmpty(target.Draft)) foundObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
+                serverAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, foundObservation, cancellationToken);
+            }
             if (serverAction == "PREPARE_DRAFT")
             {
                 var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
