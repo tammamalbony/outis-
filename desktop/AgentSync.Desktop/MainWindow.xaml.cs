@@ -20,9 +20,10 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyDarkCaption();
+        Closed += (_, _) => chatAutoRun?.Cancel();
         InitializeLiveStatus();
         InitializeServerExecutor();
-        AddNavigation(("Executor", "\uE768"), ("Server", "\uE968"), ("Settings", "\uE713"));
+        AddNavigation(("Executor", "\uE768"), ("ChatGPT", "\uE8BD"), ("Server", "\uE968"), ("Settings", "\uE713"));
         Show("Executor");
     }
 
@@ -54,6 +55,9 @@ public partial class MainWindow : Window
 
     private void Show(string name, bool scrollToTop = true)
     {
+        chatAutoRun?.Cancel();
+        updateTestStatus = null;
+        updateTestOptions = null;
         current = name;
         Page.Children.Clear();
         foreach (var (label, button) in navigation)
@@ -65,6 +69,7 @@ public partial class MainWindow : Window
         switch (name)
         {
             case "Executor": ShowExecutionTool(); break;
+            case "ChatGPT": ShowChatGptTest(); break;
             case "Server": ServerPage(); break;
             case "Settings": Settings(); break;
         }

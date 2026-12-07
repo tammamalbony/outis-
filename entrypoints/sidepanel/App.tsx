@@ -3,8 +3,9 @@ import {browser} from 'wxt/browser';
 import GuideTab from './GuideTab';
 import PermissionsTab from './PermissionsTab';
 import LocalMcpPanel from './LocalMcpPanel';
+import ChatGPTTestWizard from './ChatGPTTestWizard';
 
-type Tab='guide'|'bridge'|'permissions';
+type Tab='guide'|'chatgpt'|'bridge'|'permissions';
 const themeKey='agentsync.appearance.v1';
 
 export default function App(){
@@ -29,12 +30,13 @@ export default function App(){
       </button>
     </header>
     <nav className="app-tabs" role="tablist" aria-label="AgentSync tools">
-      {([['guide','?','Server workflow'],['bridge','⌘','Local MCP bridge'],['permissions','◇','Chat permissions']] as const).map(([id,icon,label])=><button
+      {([['guide','?','Server workflow'],['chatgpt','✧','ChatGPT test'],['bridge','⌘','Local MCP bridge'],['permissions','◇','Chat permissions']] as const).map(([id,icon,label])=><button
         key={id} type="button" role="tab" id={`tab-${id}`} aria-label={label} title={label} data-tooltip={label}
         aria-selected={activeTab===id} aria-controls={`panel-${id}`} onClick={()=>setActiveTab(id)}><span aria-hidden="true">{icon}</span>
       </button>)}
     </nav>
     {activeTab==='guide'?<section role="tabpanel" id="panel-guide" aria-labelledby="tab-guide"><GuideTab/></section>:
+      activeTab==='chatgpt'?<section role="tabpanel" id="panel-chatgpt" aria-labelledby="tab-chatgpt"><ChatGPTTestWizard/></section>:
       activeTab==='bridge'?<section role="tabpanel" id="panel-bridge" aria-labelledby="tab-bridge"><LocalMcpPanel/></section>:
       <section role="tabpanel" id="panel-permissions" aria-labelledby="tab-permissions"><PermissionsTab onError={setPermissionError}/>
         {permissionError&&<p role="alert" className="error">{permissionError}</p>}
