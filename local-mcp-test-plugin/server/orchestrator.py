@@ -38,6 +38,53 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def normalize_copied_json(raw):
+    output, index, in_string, escaped = [], 0, False, False
+    while index < len(raw):
+        char = raw[index]
+        if in_string:
+            output.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            output.append(char)
+            in_string = True
+            index += 1
+            continue
+        entity = re.match(r"(?:&#x20;|&#32;|&nbsp;)", raw[index:index + 8], re.I)
+        if entity:
+            output.append(" ")
+            index += len(entity.group())
+            continue
+        if char == "\\":
+            end = index
+            while end < len(raw) and raw[end] == "\\":
+                end += 1
+            next_index = end
+            while next_index < len(raw) and raw[next_index] in " \t\r":
+                next_index += 1
+            if next_index < len(raw) and raw[next_index] == "\n":
+                output.append(raw[end:next_index] + "\n")
+                index = next_index + 1
+                continue
+            following = re.match(r"(?:&#x20;|&#32;|&nbsp;)", raw[next_index:next_index + 8], re.I)
+            if following:
+                output.append(raw[end:next_index] + " ")
+                index = next_index + len(following.group())
+                continue
+        output.append(char)
+        index += 1
+    cleaned = "".join(output).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+    return re.sub(r"\s*```$", "", cleaned).strip()
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -2330,6 +2377,106 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "accept_worker_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "ownershipEpoch", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"])
+        need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body,l.round_id,l.execution_id
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            JOIN v2_prompt_links l ON l.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] in WORKER_SLOTS and row["stage"] in ("C_WORK", "D_FOLLOW_UP", "E_FINISH") and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured worker response required", "CONFLICT", 409)
+        need(type(body["ownershipEpoch"]) is int and body["ownershipEpoch"] == row["epoch"], "ownershipEpoch", "Stale conversation owner", "STALE_EPOCH", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(normalize_copied_json(row["response_body"]), object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "Worker response must contain valid JSON", 400) from None
+        kinds = ("WORKER_RESULT", "BLOCKER") if row["stage"] in ("C_WORK", "D_FOLLOW_UP") else ("FINISH_ACK",)
+        need(isinstance(packet, dict) and packet.get("type") in kinds and isinstance(packet.get("payload"), dict),
+             "responseRef", "Worker response does not match the stage")
+        kind, payload = packet["type"], packet["payload"]
+        for previous in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(previous["body"])
+            if message.get("type") in ("WORKER_RESULT", "BLOCKER", "FINISH_ACK") and message.get("correlation", {}).get("promptId") == row["id"]:
+                need(message["type"] == kind and message["payload"] == payload, "responseRef", "Previously accepted worker response differs", "CONFLICT", 409)
+                return {"messageId": previous["id"], "type": kind, "alreadyAccepted": True}
+        corr = {"agentId": row["agent_id"], "conversationId": row["conversation_id"], "ownershipEpoch": row["epoch"],
+                "promptId": row["id"], "taskId": row["task_id"], "roundId": row["round_id"], "executionId": row["execution_id"]}
+        if kind != "BLOCKER":
+            blocker = db.execute("SELECT blocker_id FROM v2_prompt_blocker WHERE prompt_id=?", (row["id"],)).fetchone()
+            if blocker:
+                corr["blockerMessageId"] = blocker["blocker_id"]
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": kind,
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": payload, "correlation": corr}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "type": kind, "alreadyAccepted": False}
+    if operation == "accept_chrome_ack":
+        fields(body, ("workflowId", "promptId", "responseRef", "ownershipEpoch", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"])
+        need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] in WORKER_SLOTS | {"A0"} and row["stage"] in ("A_INITIALIZE", "B_INSTRUCTIONS") and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured Chrome initialization or readiness response required", "CONFLICT", 409)
+        need(type(body["ownershipEpoch"]) is int and body["ownershipEpoch"] == row["epoch"], "ownershipEpoch", "Stale conversation owner", "STALE_EPOCH", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(normalize_copied_json(row["response_body"]), object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "Response must contain a valid acknowledgment", 400) from None
+        expected_type = "INITIALIZATION_ACK" if row["stage"] == "A_INITIALIZE" else "INSTRUCTIONS_ACK"
+        need(isinstance(packet, dict) and packet.get("type") == expected_type and isinstance(packet.get("payload"), dict),
+             "responseRef", "Response acknowledgment does not match the stage")
+        reply = packet["payload"]
+        result_payload = {"agentId": row["agent_id"], "conversationId": row["conversation_id"]}
+        if expected_type == "INITIALIZATION_ACK":
+            need(reply.get("acknowledgedIdentity") is True and reply.get("waitConfirmed") is True,
+                 "responseRef", "Initialization acknowledgment is incomplete")
+            result_payload.update(acknowledgedIdentity=True, waitConfirmed=True)
+        else:
+            need(reply.get("ready") is True, "responseRef", "Readiness acknowledgment is incomplete")
+            result_payload.update(instructionVersion=string(reply.get("instructionVersion"), "instructionVersion", 100), ready=True)
+        for previous in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(previous["body"])
+            if message.get("type") == expected_type and message.get("correlation", {}).get("promptId") == row["id"]:
+                need(message["payload"] == result_payload, "responseRef", "Previously accepted acknowledgment differs", "CONFLICT", 409)
+                return {"messageId": previous["id"], "type": expected_type, "alreadyAccepted": True}
+        corr = {"agentId": row["agent_id"], "conversationId": row["conversation_id"], "ownershipEpoch": row["epoch"], "promptId": row["id"]}
+        if row["task_id"]:
+            corr["taskId"] = row["task_id"]
+        if row["slot"] != "A0":
+            link = db.execute("SELECT round_id,execution_id FROM v2_prompt_links WHERE prompt_id=?", (row["id"],)).fetchone()
+            need(link, "promptId", "Worker execution correlation unavailable", "CONFLICT", 409)
+            corr.update(roundId=link["round_id"], executionId=link["execution_id"])
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": expected_type,
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": result_payload, "correlation": corr}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "type": expected_type, "alreadyAccepted": False}
     if operation == "accept_planning_response":
         fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -2721,7 +2868,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

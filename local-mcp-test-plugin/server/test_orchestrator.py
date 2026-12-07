@@ -77,16 +77,40 @@ class FoundationTests(unittest.TestCase):
                    "stage": stage, "promptFingerprint": prompt["fingerprint"], "submissionState": "INTENDED"}
         return pc, payload
 
-    def capture(self, wid, corr, stage, actor=None):
+    def capture(self, wid, corr, stage, actor=None, content=None):
         pc, payload = self.prepare(wid, corr, stage, actor)
         self.message(wid, "PROMPT_SUBMISSION", payload, pc, actor)
         self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc, actor)
-        response = self.mutate(wid, "record", actor, kind="RESPONSE", content="Captured " + stage, correlation=pc)
+        response = self.mutate(wid, "record", actor, kind="RESPONSE", content=content if content is not None else "Captured " + stage, correlation=pc)
         self.message(wid, "AGENT_RESPONSE",
                      {"promptId": pc["promptId"], "agentId": pc["agentId"], "conversationId": pc["conversationId"],
                       "responseRef": response["ref"], "responseFingerprint": response["fingerprint"],
                       "complete": True, "capturedAt": v2.now()}, pc, actor)
         return pc
+
+    def accept_chrome_ack(self, wid, corr, actor):
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": corr["promptId"], "responseRef": ref,
+                   "ownershipEpoch": corr["ownershipEpoch"], "expectedVersion": self.status(wid, actor)["version"], "idempotencyKey": self.key()}
+        with self.assertRaisesRegex(v2.Rejected, "Stale conversation owner"):
+            self.call(actor, "accept_chrome_ack", {**request, "ownershipEpoch": corr["ownershipEpoch"] + 1, "idempotencyKey": self.key()})
+        result = self.call(actor, "accept_chrome_ack", request)
+        self.assertEqual(self.call(actor, "accept_chrome_ack", request), result)
+        self.assertTrue(self.call(actor, "accept_chrome_ack", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
+        return result
+
+    def accept_worker_response(self, wid, corr, actor):
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": corr["promptId"], "responseRef": ref,
+                   "ownershipEpoch": corr["ownershipEpoch"], "expectedVersion": self.status(wid, actor)["version"], "idempotencyKey": self.key()}
+        with self.assertRaisesRegex(v2.Rejected, "Stale conversation owner"):
+            self.call(actor, "accept_worker_response", {**request, "ownershipEpoch": corr["ownershipEpoch"] + 1, "idempotencyKey": self.key()})
+        result = self.call(actor, "accept_worker_response", request)
+        self.assertEqual(self.call(actor, "accept_worker_response", request), result)
+        self.assertTrue(self.call(actor, "accept_worker_response", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
+        return result
 
     def ready_planning(self, wid):
         corr = self.planning(wid)
@@ -109,6 +133,10 @@ class FoundationTests(unittest.TestCase):
             self.call(self.other, "heartbeat", {})
         self.assertEqual(caught.exception.status, 401)
         self.assertTrue(self.call(self.extension, "heartbeat", {})["ok"])
+
+    def test_normalize_copied_json_preserves_text_inside_strings(self):
+        raw = '```json\n{&#x20;"type":"ACK",\\\n"payload":{"text":"&nbsp;\\\\value"}}\n```'
+        self.assertEqual(json.loads(v2.normalize_copied_json(raw)), {"type": "ACK", "payload": {"text": "&nbsp;\\value"}})
 
     def test_server_supplies_initialization_prompt_and_recovers_legacy_commands(self):
         workflow = self.upload()["workflowId"]
@@ -454,13 +482,30 @@ class FoundationTests(unittest.TestCase):
             place = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Verified Chrome A0 URL")
             self.mutate(wid, "conversation", paired, **{k:v for k,v in chrome.items() if k != "taskId"},
                         verifiedProviderReference=f"https://chatgpt.com/c/verified-a0-{pass_number}", evidenceRef=place["ref"])
-            init = self.capture(wid, chrome, "A_INITIALIZE", paired)
-            self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
-                         "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+            init = self.capture(wid, chrome, "A_INITIALIZE", paired,
+                content='```json\n{"type":"INITIALIZATION_ACK",&#x20;"payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}\n```')
+            if pass_number == 1:
+                with v2.transaction(self.path) as db:
+                    ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (init["promptId"],)).fetchone()[0]
+                    original = db.execute("SELECT body FROM v2_responses WHERE id=?", (ref,)).fetchone()[0]
+                    db.execute("UPDATE v2_responses SET body=? WHERE id=?", ('{"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":false}}', ref))
+                bad = {"workflowId": wid, "promptId": init["promptId"], "responseRef": ref,
+                       "ownershipEpoch": chrome["ownershipEpoch"], "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+                with self.assertRaisesRegex(v2.Rejected, "incomplete"):
+                    self.call(paired, "accept_chrome_ack", bad)
+                with self.assertRaises(v2.Rejected):
+                    self.call(self.desktop, "accept_chrome_ack", bad)
+                with v2.transaction(self.path) as db:
+                    db.execute("UPDATE v2_responses SET body=? WHERE id=?", (original, ref))
+            if pass_number == 2:
+                # An older extension may already have applied this exact acknowledgment.
+                self.message(wid, "INITIALIZATION_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
+                             "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
+            self.assertEqual(self.accept_chrome_ack(wid, init, paired)["type"], "INITIALIZATION_ACK")
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "B_INSTRUCTIONS")
-            instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired)
-            self.message(wid, "INSTRUCTIONS_ACK", {"agentId": chrome["agentId"], "conversationId": chrome["conversationId"],
-                         "instructionVersion": "supervisor-1", "ready": True}, instructions, paired)
+            instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired,
+                content='{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"supervisor-1","ready":true}}')
+            self.assertEqual(self.accept_chrome_ack(wid, instructions, paired)["type"], "INSTRUCTIONS_ACK")
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "C_WORK")
             self.capture(wid, chrome, "C_WORK", paired)
             self.call(paired, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
@@ -882,16 +927,16 @@ class FoundationTests(unittest.TestCase):
         with v2.transaction(self.path) as db:
             db.execute("DELETE FROM v2_executions WHERE id='prior-execution'")
         self.call(self.extension, "ack", {"commandId": command["commandId"], "idempotencyKey": self.key()})
-        captured = self.capture(wid, wc, "C_WORK", self.extension)
         blocker = {"question": "Use which implementation?", "why": "Two approaches remain.",
                    "options": [{"optionId": "use-a", "label": "Approach A", "consequence": "Add one adapter."},
                                {"optionId": "use-b", "label": "Approach B", "consequence": "Requires a migration."}],
                    "recommendedOptionId": "use-a", "blockedScope": ["A1 implementation"], "partialWork": "MUST_PAUSE"}
+        captured = self.capture(wid, wc, "C_WORK", self.extension, content=v2.encoded({"type": "BLOCKER", "payload": blocker}))
         rejected = dict(captured)
         rejected["ownershipEpoch"] += 1
         with self.assertRaises(v2.Rejected):
             self.message(wid, "BLOCKER", blocker, rejected, self.extension)
-        raised = self.message(wid, "BLOCKER", blocker, captured, self.extension)
+        raised = self.accept_worker_response(wid, captured, self.extension)
         waiting = self.status(wid)
         self.assertEqual(waiting["state"], "WAITING_FOR_USER")
         self.assertEqual(waiting["pendingBlocker"]["scope"], "EXECUTION")
@@ -934,7 +979,22 @@ class FoundationTests(unittest.TestCase):
         self.assertIn('"selectedOptionId":"use-a"', restored["payload"]["continuationPrompt"])
         self.assertTrue(restored["dispatchAllowed"])
         wc["blockerMessageId"] = raised["blockerMessageId"]
-        followup = self.capture(wid, wc, "D_FOLLOW_UP", self.extension)
+        worker_result = {"agentSlot": "A1", "agentId": wc["agentId"], "executionId": wc["executionId"],
+                         "outcome": "WORK_COMPLETE", "completed": ["resolved fixture"], "remaining": [], "artifacts": [], "checks": [], "blockers": []}
+        followup = self.capture(wid, wc, "D_FOLLOW_UP", self.extension, content=v2.encoded({"type": "WORKER_RESULT", "payload": worker_result}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (followup["promptId"],)).fetchone()[0]
+            original_response = db.execute("SELECT body FROM v2_responses WHERE id=?", (ref,)).fetchone()[0]
+            wrong = {**worker_result, "executionId": "other-execution"}
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (v2.encoded({"type": "WORKER_RESULT", "payload": wrong}), ref))
+        wrong_request = {"workflowId": wid, "promptId": followup["promptId"], "responseRef": ref,
+                         "ownershipEpoch": wc["ownershipEpoch"], "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaisesRegex(v2.Rejected, "Execution mismatch"):
+            self.call(self.extension, "accept_worker_response", wrong_request)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_worker_response", wrong_request)
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_responses SET body=? WHERE id=?", (original_response, ref))
         owner_status = self.status(wid, self.extension)
         worker_conversation = next(item for item in owner_status["ownedConversations"]
                                    if item["conversationId"] == wc["conversationId"])
@@ -945,9 +1005,7 @@ class FoundationTests(unittest.TestCase):
         self.assertFalse(historical_decision["dispatchAllowed"])
         self.assertEqual(historical_decision["currentOwnershipEpoch"], wc["ownershipEpoch"])
         self.assertEqual(historical_decision["payload"]["blockerMessageId"], raised["blockerMessageId"])
-        result = self.message(wid, "WORKER_RESULT", {"agentSlot": "A1", "agentId": wc["agentId"],
-            "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["resolved fixture"],
-            "remaining": [], "artifacts": [], "checks": [], "blockers": []}, followup, self.extension)
+        result = self.accept_worker_response(wid, followup, self.extension)
         self.assertTrue(result["finishCommandQueued"])
         finish = next(c for c in self.call(self.extension, "commands", {})["commands"] if c["kind"] == "WORKER_FINISH")
         self.assertEqual(finish["nextStage"], "E_FINISH")
@@ -1115,22 +1173,28 @@ class FoundationTests(unittest.TestCase):
                     evidenceRef=ev["ref"])
         if execution:
             corr.update({k: execution[k] for k in ("taskId", "roundId", "executionId")})
-        pc = self.capture(wid, corr, "A_INITIALIZE", actor)
-        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
-                     "acknowledgedIdentity": True, "waitConfirmed": True}, pc, actor)
+        pc = self.capture(wid, corr, "A_INITIALIZE", actor, content=('{"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}' if verify_stages else None))
+        if verify_stages:
+            self.accept_chrome_ack(wid, pc, actor)
+        else:
+            self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                         "acknowledgedIdentity": True, "waitConfirmed": True}, pc, actor)
         if verify_stages:
             command = next(c for c in self.call(actor, "commands", {})["commands"] if c["kind"] == "WORKER_ASSIGNMENT" and c["payload"]["agentId"] == corr["agentId"])
             self.assertEqual(command["nextStage"], "B_INSTRUCTIONS")
-        pc = self.capture(wid, corr, "B_INSTRUCTIONS", actor)
-        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
-                     "instructionVersion": "1", "ready": True}, pc, actor)
+        pc = self.capture(wid, corr, "B_INSTRUCTIONS", actor, content=('{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"1","ready":true}}' if verify_stages else None))
+        if verify_stages:
+            self.accept_chrome_ack(wid, pc, actor)
+        else:
+            self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                         "instructionVersion": "1", "ready": True}, pc, actor)
         return corr
 
-    def finish(self, wid, corr, actor):
-        pc = self.capture(wid, corr, "E_FINISH", actor)
-        result = self.message(wid, "FINISH_ACK", {"agentId": corr["agentId"], "executionId": corr["executionId"],
-            "scopeComplete": True, "completed": ["fixture work"], "remaining": [], "limitations": [], "blockers": []},
-            pc, actor)
+    def finish(self, wid, corr, actor, server=False):
+        payload = {"agentId": corr["agentId"], "executionId": corr["executionId"], "scopeComplete": True,
+                   "completed": ["fixture work"], "remaining": [], "limitations": [], "blockers": []}
+        pc = self.capture(wid, corr, "E_FINISH", actor, content=v2.encoded({"type": "FINISH_ACK", "payload": payload}) if server else None)
+        result = self.accept_worker_response(wid, pc, actor) if server else self.message(wid, "FINISH_ACK", payload, pc, actor)
         return pc, result["messageId"]
 
     def prepare_two_tasks(self):
@@ -1263,7 +1327,7 @@ class FoundationTests(unittest.TestCase):
             "executionId": wc["executionId"], "outcome": "WORK_COMPLETE", "completed": ["fixture follow-up"],
             "remaining": [], "artifacts": [], "checks": [], "blockers": []}, pc, self.extension)
         self.assertTrue(result["finishCommandQueued"])
-        _, ack = self.finish(wid, wc, self.extension)
+        _, ack = self.finish(wid, wc, self.extension, server=True)
         finish_ids.append(ack)
         summary = self.call(self.desktop, "summary", {"workflowId": wid})
         self.assertEqual(summary["round"]["state"], "REVIEW")

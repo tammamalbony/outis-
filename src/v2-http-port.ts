@@ -101,10 +101,6 @@ async function recordPrompt(c:Credential,command:PromptCommand):Promise<PromptCo
   await requireMatchingPrompt(content,promptFingerprint,fingerprint);
   return {...command,prompt:content,promptId:string(result.ref),promptFingerprint,stateVersion:version(result.version)};
 }
-function parsePacket(body:string,expected:string):Json{
-  let parsed:unknown;try{parsed=JSON.parse(normalizeCopiedJson(body));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
-  const packet=object(parsed);if(packet.type!==expected)throw new Error('Worker response packet type does not match the server transition.');return object(packet.payload);
-}
 function commandFrom(payload:Json,commandId:string,ownerClientId:string,stateVersion:number,stage:PromptCommand['stage'],promptId:string,prompt:string,promptFingerprint:string,dispatchAllowed:boolean):PromptCommand{
   const assignment=object(payload.assignment);
   return {commandId,ownerClientId,stateVersion,workflowId:string(payload.workflowId),taskId:string(payload.taskId),roundId:string(payload.roundId),
@@ -315,29 +311,13 @@ export const v2HttpPort:WorkerServerPort={
       if(command.assignment?.finishApproved!==true)await relayA0Reply(command.workflowId,capture.body);
       return;
     }
-    let type:string,payload:Json;
-    if(command.stage==='A_INITIALIZE'){
-      const p=parsePacket(capture.body,'INITIALIZATION_ACK');if(p.acknowledgedIdentity!==true||p.waitConfirmed!==true)throw new Error('Initialization acknowledgment is incomplete.');
-      type='INITIALIZATION_ACK';payload={agentId:command.agentId,conversationId:command.conversationId,acknowledgedIdentity:true,waitConfirmed:true};
-    }else if(command.stage==='B_INSTRUCTIONS'){
-      const p=parsePacket(capture.body,'INSTRUCTIONS_ACK');if(p.ready!==true||typeof p.instructionVersion!=='string'||!p.instructionVersion.trim())throw new Error('Instructions acknowledgment is incomplete.');
-      type='INSTRUCTIONS_ACK';payload={agentId:command.agentId,conversationId:command.conversationId,instructionVersion:p.instructionVersion,ready:true};
-    }else if(command.stage==='C_WORK'||command.stage==='D_FOLLOW_UP'){
-      let parsed:Json;try{parsed=object(JSON.parse(normalizeCopiedJson(capture.body)));}catch{throw new Error('Worker response is not the required structured protocol packet.');}
-      if(parsed.type==='BLOCKER'){
-        payload=object(parsed.payload);type='BLOCKER';
-      }else{
-        if(parsed.type!=='WORKER_RESULT')throw new Error('Worker response packet type does not match the server transition.');
-        payload=object(parsed.payload);if(payload.agentSlot!==command.agentSlot||payload.agentId!==command.agentId||payload.executionId!==command.executionId)
-          throw new Error('Worker result correlation does not match this assignment.');type='WORKER_RESULT';
-      }
-    }else{
-      payload=parsePacket(capture.body,'FINISH_ACK');if(payload.agentId!==command.agentId||payload.executionId!==command.executionId)
-        throw new Error('Finish acknowledgment correlation does not match this assignment.');type='FINISH_ACK';
+    if(command.stage==='A_INITIALIZE'||command.stage==='B_INSTRUCTIONS'){
+      await mutate(c,'accept_chrome_ack',key+':server-ack',{workflowId:command.workflowId,promptId:command.promptId,
+        responseRef:receipt.responseRef,ownershipEpoch:command.ownershipEpoch,idempotencyKey:key+':server-ack'});
+      return;
     }
-    const transitionCorrelation=type==='BLOCKER'?{...correlation(command),blockerMessageId:undefined}:correlation(command);
-    if(type==='BLOCKER')delete transitionCorrelation.blockerMessageId;
-    await sendMessage(c,command.workflowId,type,payload,transitionCorrelation,key+':transition');
+    await mutate(c,'accept_worker_response',key+':server-result',{workflowId:command.workflowId,promptId:command.promptId,
+      responseRef:receipt.responseRef,ownershipEpoch:command.ownershipEpoch,idempotencyKey:key+':server-result'});
   },
   async reportRecovery(client,command,observation:RecoveryObservation,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({action:observation.action,outcome:observation.outcome,
