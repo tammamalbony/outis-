@@ -26,7 +26,7 @@ public partial class MainWindow
             ("MCP", "\uE774"), ("Chrome extension", "\uE756"));
         openChatGptButton = AddStatusAction(Action("Open ChatGPT", OpenChatGpt));
         startLocalServerButton = AddStatusAction(ServerAction("Start server", StartLocalServer));
-        AddStatusGroup("ChatGPT detectors", ("Workspace", "\uE8AB"), ("Chat", "\uE8BD"), ("Activity", "\uE768"), ("Prompt", "\uE724"),
+        AddStatusGroup("ChatGPT detectors", ("Workspace switcher", "\uE8AB"), ("Workspace", "\uE8AB"), ("Chat", "\uE8BD"), ("Activity", "\uE768"), ("Prompt", "\uE724"),
             ("Last message", "\uE724"), ("Last response", "\uE8F2"), ("Composer", "\uE8A5"),
             ("Voice", "\uE720"), ("Send arrow", "\uE724"), ("Stop", "\uE73B"), ("Attachments", "\uE723"));
 
@@ -161,6 +161,8 @@ public partial class MainWindow
             openChatGptButton.Visibility = (snapshot.Window == "Not found" || snapshot.Window.StartsWith("Codex detected", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
             var found = snapshot.Window == "Detected";
             SetSignal("ChatGPT Desktop", snapshot.Window, found ? SignalTone.Positive : SignalTone.Warning);
+            SetSignal("Workspace switcher", snapshot.Controls.GetValueOrDefault("Workspace switcher", "Unavailable"),
+                snapshot.Controls.GetValueOrDefault("Workspace switcher") == "Visible" ? SignalTone.Positive : SignalTone.Warning);
             SetSignal("Workspace", snapshot.Workspace, snapshot.Workspace == "Unknown" ? SignalTone.Warning : SignalTone.Positive);
             var conversation = snapshot.Conversation;
             var common = DesktopChatObservation.FromSignals(snapshot, await Task.Run(DesktopChatAdapter.ReadCurrentComposer));

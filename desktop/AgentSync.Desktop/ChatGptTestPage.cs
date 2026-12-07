@@ -57,6 +57,7 @@ public partial class MainWindow
             ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Window", "\uE770", snapshot => snapshot.Window),
+            ("Workspace switcher", "\uE8AB", snapshot => snapshot.Controls.GetValueOrDefault("Workspace switcher", "Unavailable")),
             ("Workspace", "\uE8AB", snapshot => snapshot.Workspace),
             ("Mode", "\uE713", snapshot => snapshot.Mode),
             ("Composer", "\uE8A5", snapshot => snapshot.Controls.GetValueOrDefault("Composer", "Unavailable")),

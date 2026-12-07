@@ -135,6 +135,23 @@ internal static partial class DesktopChatAdapter
         return true;
     }
 
+    private static bool ClickWorkspaceOption(AutomationElement option, IntPtr handle)
+    {
+        if (!SetForegroundWindow(handle)) return false;
+        Thread.Sleep(100);
+        if (GetForegroundWindow() != handle) return false;
+        // UIA Invoke/Select can report success while only highlighting a workspace menu item.
+        // Click the verified visible option so the app commits the navigation.
+        return ClickVisibleControl(option, handle);
+    }
+
+    private static string ReadWorkspace(IntPtr handle)
+    {
+        try { return FindWorkspaceSwitcher(AutomationElement.FromHandle(handle)).Workspace; }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
+        { return "Unknown"; }
+    }
+
     internal static string SwitchWorkspace(string target)
     {
         if (target is not ("ChatGPT" or "Codex")) return "Unknown workspace.";
@@ -142,17 +159,21 @@ internal static partial class DesktopChatAdapter
         {
             var windows = FindWindows();
             if (windows.Count != 1) return "Open exactly one ChatGPT Windows app window.";
-            var window = AutomationElement.FromHandle(windows[0]);
+            var handle = windows[0];
+            var window = AutomationElement.FromHandle(handle);
             var (switcher, current) = FindWorkspaceSwitcher(window);
             if (current == target) return $"{target} is already active.";
             if (switcher is null) return "The workspace switcher was not found. Show the ChatGPT sidebar.";
+            if (!SetForegroundWindow(handle)) return "Bring ChatGPT Desktop forward, then try switching workspace again.";
+            Thread.Sleep(100);
+            if (GetForegroundWindow() != handle) return "ChatGPT Desktop could not be brought forward; no workspace change was attempted.";
             if (switcher.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand))
             {
                 var dropdown = (ExpandCollapsePattern)expand;
                 if (dropdown.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
                     dropdown.Expand();
             }
-            else if (!SelectWorkspaceControl(switcher, windows[0]))
+            else if (!SelectWorkspaceControl(switcher, handle))
                 return "The workspace switcher could not be opened.";
 
             var description = target == "ChatGPT" ? "Create, learn, and explore" : "Build, debug, and ship";
@@ -164,8 +185,10 @@ internal static partial class DesktopChatAdapter
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)));
-            for (var attempt = 0; attempt < 12; attempt++)
+            AutomationElement? targetOption = null;
+            for (var attempt = 0; attempt < 30; attempt++)
             {
+                window = AutomationElement.FromHandle(handle);
                 var matches = window.FindAll(TreeScope.Descendants, option).Cast<AutomationElement>()
                     .Where(control =>
                     {
@@ -176,16 +199,17 @@ internal static partial class DesktopChatAdapter
                     }).ToArray();
                 if (matches.Length == 1)
                 {
-                    if (!SelectWorkspaceControl(matches[0], windows[0]))
+                    targetOption = matches[0];
+                    if (!ClickWorkspaceOption(targetOption, handle))
                         return $"{target} is visible but could not be selected.";
-                    for (var verify = 0; verify < 12; verify++)
+                    for (var verify = 0; verify < 50; verify++)
                     {
-                        if (FindWorkspaceSwitcher(window).Workspace == target) return $"Switched to {target}.";
+                        if (ReadWorkspace(handle) == target) return $"Switched to {target}; active workspace verified.";
                         Thread.Sleep(100);
                     }
-                    return $"{target} was selected, but the active workspace could not be verified.";
+                    return $"Clicked {target}, but the active workspace still reports {ReadWorkspace(handle)}. No further action was taken.";
                 }
-                Thread.Sleep(100);
+                Thread.Sleep(200);
             }
             return $"The open menu did not expose a unique {target} option.";
         }

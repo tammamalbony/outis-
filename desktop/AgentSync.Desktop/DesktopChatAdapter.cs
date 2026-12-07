@@ -69,7 +69,9 @@ internal static partial class DesktopChatAdapter
             }
             if (controls["Send arrow"] is "Visible" or "Disabled" or "Multiple matches")
                 controls["Voice"] = "Hidden while Send is visible";
-            var workspace = FindWorkspaceSwitcher(window).Workspace;
+            var workspaceState = FindWorkspaceSwitcher(window);
+            controls["Workspace switcher"] = workspaceState.Button is null ? "Not detected" : "Visible";
+            var workspace = workspaceState.Workspace;
             var conversation = ReadConversation(window);
             return new("Detected", controls, workspace == "Codex" ? "Unknown" : DetectChatMode(window),
                 workspace, conversation);
