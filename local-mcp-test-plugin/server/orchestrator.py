@@ -2365,6 +2365,58 @@ def workflow_diagnostics(db, workflow, item):
             "controls": controls, "diagnostics": checks,
         })
 
+    def report_value(value):
+        """Keep diagnostic exports useful while excluding credentials and replay keys."""
+        sensitive = ("token", "secret", "authorization", "password", "credential", "idempotencykey",
+                     "apikey", "cookie", "pairingcode")
+        if isinstance(value, dict):
+            return {key: ("[redacted]" if any(part in key.lower().replace("_", "") for part in sensitive)
+                          else report_value(child)) for key, child in value.items()}
+        if isinstance(value, list):
+            return [report_value(child) for child in value]
+        return value
+
+    workflow_clients = (workflow["desktop"], workflow["uploader"])
+    placeholders = ",".join("?" for _ in workflow_clients)
+    requests = []
+    for row in db.execute(f"""SELECT r.rowid,r.operation,r.request_body,r.result,c.kind,c.id AS client_id
+        FROM v2_requests r JOIN v2_clients c ON c.id=r.client_id
+        WHERE r.client_id IN ({placeholders}) ORDER BY r.rowid DESC LIMIT 40""", workflow_clients):
+        requests.append({"sequence": row["rowid"], "operation": row["operation"], "type": row["operation"],
+                         "client": row["kind"], "clientId": row["client_id"],
+                         "request": report_value(json.loads(row["request_body"] or "{}")),
+                         "result": report_value(json.loads(row["result"] or "{}"))})
+    commands = [{"commandId": row["id"], "client": row["client_kind"], "type": row["kind"],
+                 "acknowledged": bool(row["acked"]), "status": "ACKNOWLEDGED" if row["acked"] else "QUEUED",
+                 "payload": report_value(json.loads(row["body"]))}
+                for row in db.execute(f"""SELECT q.id,q.kind,q.body,q.acked,c.kind AS client_kind
+                    FROM v2_commands q JOIN v2_clients c ON c.id=q.client_id
+                    WHERE q.workflow_id=? ORDER BY q.rowid DESC LIMIT 40""", (workflow["id"],))]
+    prompts = []
+    for row in db.execute("""SELECT p.id,p.task_id,p.stage,p.state,p.body,p.fingerprint,p.response_ref,
+        c.kind AS client_kind,r.body AS response_body,r.id AS response_id,r.provider_message_id
+        FROM v2_prompts p JOIN v2_conversations v ON v.id=p.conversation_id
+        JOIN v2_clients c ON c.id=v.client_id LEFT JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+        WHERE p.workflow_id=? ORDER BY p.rowid DESC LIMIT 30""", (workflow["id"],)):
+        prompts.append({"promptId": row["id"], "taskId": row["task_id"], "client": row["client_kind"],
+                       "type": row["stage"], "stage": row["stage"], "state": row["state"],
+                       "prompt": row["body"][:12000], "promptTruncated": len(row["body"]) > 12000,
+                       "fingerprint": row["fingerprint"], "responseRef": row["response_id"],
+                       "response": row["response_body"][:12000] if row["response_body"] is not None else None,
+                       "responseTruncated": bool(row["response_body"] is not None and len(row["response_body"]) > 12000),
+                       "providerMessageId": row["provider_message_id"]})
+    events = [{"sequence": row["id"], "time": row["created"], "actor": row["actor"],
+               "type": row["kind"], "version": row["version"],
+               "details": report_value(json.loads(row["body"] or "{}"))}
+              for row in db.execute("SELECT id,actor,kind,version,created,body FROM v2_events WHERE workflow_id=? ORDER BY id DESC LIMIT 40",
+                                    (workflow["id"],))]
+    chat_actions = [{"actionId": row["id"], "promptId": row["prompt_id"], "client": row["client_kind"],
+                     "type": row["action"], "time": row["created"],
+                     "observation": report_value(json.loads(row["body"]).get("observation", {}))}
+                    for row in db.execute("""SELECT a.id,a.prompt_id,a.action,a.created,a.body,c.kind AS client_kind
+                        FROM v2_chat_actions a JOIN v2_clients c ON c.id=a.client_id
+                        WHERE a.workflow_id=? ORDER BY a.rowid DESC LIMIT 40""", (workflow["id"],))]
+
     waiting_reason = None
     blocker = item.get("pendingBlocker")
     if blocker:
@@ -2391,6 +2443,8 @@ def workflow_diagnostics(db, workflow, item):
         "activePrompt": {"stage": prompt["stage"], "state": prompt["state"]} if prompt else None,
         "latestEvent": {"kind": latest_event["kind"], "createdAt": latest_event["created"]} if latest_event else None,
         "detectors": detectors,
+        "activity": {"requests": requests, "commands": commands, "prompts": prompts,
+                     "events": events, "chatActions": chat_actions},
     }
 
 

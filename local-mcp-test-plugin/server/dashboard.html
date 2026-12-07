@@ -34,6 +34,7 @@
     .workflow-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}.workflow-info{min-width:0;padding:13px 14px;border:1px solid #304365;border-radius:13px;background:#0e173080}.workflow-info h5{display:flex;align-items:center;gap:7px;margin:0 0 6px;color:#a8b8d7;font-size:11px;letter-spacing:.07em;text-transform:uppercase}.workflow-info p{margin:0;color:#edf5ff;font-size:12px;line-height:1.55;overflow-wrap:anywhere}.workflow-info .subtle{margin-top:5px;color:#9cafce;font-size:11px}.workflow-info.expected{border-color:#587dff44}.workflow-info.blocker{border-color:#ffc96777;background:#ffc9670d}.workflow-info.blocker.clear{border-color:#47d6a044;background:#47d6a00a}.workflow-info.blocker strong{color:#ffd98f}.workflow-info.blocker.clear strong{color:#89ebc1}
     .workflow-task-progress{margin:14px 0}.workflow-progress-head{display:flex;justify-content:space-between;gap:10px;margin-bottom:6px;color:#a8b8d7;font-size:11px}.workflow-progress-head strong{color:#edf5ff}.workflow-progress-track{height:8px;overflow:hidden;border-radius:99px;background:#28395a}.workflow-progress-fill{height:100%;border-radius:inherit;background:linear-gradient(90deg,#43defd,#587dff);transition:width .25s ease}.workflow-card[data-tone="complete"] .workflow-progress-fill{background:linear-gradient(90deg,#47d6a0,#9cf2c7)}
     .workflow-section-title{display:flex;align-items:center;gap:8px;margin:18px 0 8px;color:#d7e4f7;font-size:12px;font-weight:850}.workflow-section-title small{margin-left:auto;color:#8fa4c6;font-size:10px;font-weight:600}.workflow-detectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.workflow-detector{min-width:0;padding:12px;border:1px solid #304365;border-radius:13px;background:#0e173080}.workflow-detector[data-online="false"]{border-color:#ff877d77}.workflow-detector-top{display:flex;align-items:center;justify-content:space-between;gap:8px}.workflow-detector-name{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:850}.workflow-detected-dot{width:8px;height:8px;border-radius:50%;background:#47d6a0;box-shadow:0 0 0 3px #47d6a01d}.workflow-detector[data-online="false"] .workflow-detected-dot{background:#ff877d;box-shadow:0 0 0 3px #ff877d20}.workflow-detector-age{color:#98abc9;font-size:10px;white-space:nowrap}.workflow-facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.workflow-fact{padding:6px 7px;border-radius:8px;background:#192747;color:#b9cae4;font-size:10px;overflow-wrap:anywhere}.workflow-fact b{display:block;margin-bottom:2px;color:#8298bc;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}.workflow-checks{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}.workflow-check{padding:3px 7px;border:1px solid #304365;border-radius:999px;color:#a8b8d7;font-size:9px}.workflow-check.pass{border-color:#47d6a044;color:#89ebc1}.workflow-check.fail{border-color:#ff877d66;color:#ffaaa3}.workflow-check.unknown{color:#8798b5}.workflow-event{display:flex;align-items:center;gap:8px;margin-top:13px;padding-top:11px;border-top:1px solid #304365;color:#a8b8d7;font-size:10px}.workflow-event strong{color:#d5e3f8}
+    .workflow-report{margin-top:16px;border:1px solid #3b5276;border-radius:14px;background:#0b1429a8;overflow:hidden}.workflow-report>summary{display:flex;align-items:center;gap:8px;padding:13px 15px;color:#d9eaff;font-size:12px;font-weight:850;cursor:pointer;list-style:none}.workflow-report>summary::-webkit-details-marker{display:none}.workflow-report>summary:after{content:"＋";margin-left:auto;color:#43defd}.workflow-report[open]>summary:after{content:"−"}.workflow-report-body{padding:0 14px 14px}.workflow-report-toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:0 0 10px}.workflow-report-toolbar small{color:#95a9cb;font-size:10px}.workflow-report-section{margin-top:8px;border:1px solid #304365;border-radius:10px;background:#111c34}.workflow-report-section>summary{padding:9px 11px;color:#bcd2f1;font-size:11px;font-weight:800;cursor:pointer}.workflow-report-section pre{max-height:330px;overflow:auto;margin:0;padding:10px 12px;border-top:1px solid #304365;color:#d2e1f5;font:10px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.workflow-report-prompt{margin-top:7px;border:1px solid #304365;border-radius:9px;overflow:hidden}.workflow-report-prompt summary{padding:8px 10px;background:#172442;color:#d2e1f5;font-size:10px;font-weight:800;cursor:pointer}.workflow-report-prompt pre{max-height:300px;padding:10px;border-top:1px solid #304365}.workflow-report-copy-status{min-height:16px;color:#9cafce;font-size:10px}
     @media(max-width:760px){.workflow-grid,.workflow-detectors{grid-template-columns:1fr}.workflow-phase{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px}.workflow-card{padding:16px}.workflow-meta{margin-left:0}.workflow-facts{grid-template-columns:repeat(2,minmax(0,1fr))}}
     .registration-card{background:#152139;border:1px solid #3c5a83;border-radius:14px;padding:14px}
     .registration-card h4{margin:0;font-size:15px}
@@ -344,6 +345,42 @@
       workflowDetectorStream.addEventListener("detectors",event=>{try{renderWorkflowDetectorsFromStream(JSON.parse(event.data).detectors);}catch{document.getElementById("workflowLive").textContent="Detector update invalid";}});
       workflowDetectorStream.onerror=()=>{document.getElementById("workflowLive").textContent="Reconnecting to detectors…";};
     }
+    function addReportSection(container,title,items,emptyText){
+      const section=makeNode("details","workflow-report-section");
+      const summary=makeNode("summary","",`${title} · ${items.length}`);section.append(summary);
+      if(!items.length)section.append(makeNode("p","subtle",emptyText));
+      else {const pre=makeNode("pre");pre.textContent=JSON.stringify(items,null,2);section.append(pre);}
+      container.append(section);
+    }
+    function appendWorkflowReport(card,workflow,info){
+      const activity=info.activity||{requests:[],commands:[],prompts:[],events:[],chatActions:[]};
+      const report=makeNode("details","workflow-report"),summary=makeNode("summary","","▤ Requests, commands, prompts & responses");
+      const count=(activity.requests||[]).length+(activity.commands||[]).length+(activity.prompts||[]).length+(activity.events||[]).length+(activity.chatActions||[]).length;
+      summary.textContent+=` · ${count} records`;report.append(summary);
+      const body=makeNode("div","workflow-report-body"),toolbar=makeNode("div","workflow-report-toolbar");
+      const copy=makeNode("button","btn secondary","▣ Copy detailed report");copy.type="button";
+      const status=makeNode("span","workflow-report-copy-status");
+      copy.addEventListener("click",async()=>{
+        const payload={reportType:"AgentSync workflow diagnostic",generatedAt:new Date().toISOString(),workflow:{workflowId:workflow.workflowId,name:workflow.name,repository:workflow.repository,baseBranch:workflow.baseBranch,state:workflow.state,version:workflow.version,progressPercent:workflow.progressPercent,activeTaskId:workflow.activeTaskId,pendingBlocker:workflow.pendingBlocker||null},diagnostics:info,activity};
+        try{await navigator.clipboard.writeText(JSON.stringify(payload,null,2));status.textContent="Report copied. Paste it into your message.";}
+        catch{const area=makeNode("textarea");area.value=JSON.stringify(payload,null,2);area.style.position="fixed";area.style.opacity="0";document.body.append(area);area.select();const copied=document.execCommand("copy");area.remove();status.textContent=copied?"Report copied. Paste it into your message.":"Copy unavailable; expand a section and select its details.";}
+      });
+      toolbar.append(copy,makeNode("small","","Includes request and response details; replay keys and credentials are redacted."),status);body.append(toolbar);
+      addReportSection(body,"Recorded client requests and replies",activity.requests||[],"No idempotency-recorded API requests for this workflow's Desktop or Chrome clients.");
+      addReportSection(body,"Commands sent to clients",activity.commands||[],"No client commands have been queued.");
+      const prompts=makeNode("details","workflow-report-section");prompts.append(makeNode("summary","",`Prompts and captured responses · ${(activity.prompts||[]).length}`));
+      for(const entry of activity.prompts||[]){
+        const item=makeNode("details","workflow-report-prompt"),label=`${prettyState(entry.type)} · ${prettyState(entry.state)} · ${entry.promptId}`;item.append(makeNode("summary","",label));
+        const prompt=makeNode("pre");prompt.textContent=`PROMPT${entry.promptTruncated?" (truncated to 12,000 characters)":""}\n${entry.prompt||"(empty)"}`;item.append(prompt);
+        if(entry.response!==null&&entry.response!==undefined){const response=makeNode("pre");response.textContent=`CAPTURED RESPONSE${entry.responseTruncated?" (truncated to 12,000 characters)":""}\n${entry.response}`;item.append(response);}
+        else item.append(makeNode("pre","","No response captured by the server yet."));prompts.append(item);
+      }
+      body.append(prompts);
+      addReportSection(body,"Server events",activity.events||[],"No server events recorded.");
+      addReportSection(body,"Chat actions and observations",activity.chatActions||[],"No client chat actions recorded.");
+      const note=makeNode("p","subtle","Requests are ordered by database sequence because request timestamps are not stored. Captured prompt/response text is limited to 12,000 characters per item.");body.append(note);
+      report.append(body);card.append(report);
+    }
     function buildWorkflowCard(workflow){
       const info=workflow.diagnostics||{}, tone=workflow.state==="COMPLETED"?"complete":["FAILED","CANCELLED"].includes(workflow.state)?"danger":["WAITING_FOR_USER","WAITING_FOR_APPROVAL","PAUSED","RECOVERING","PREPARING_TASK_LIST","QUEUED"].includes(workflow.state)?"waiting":"active";
       const card=makeNode("article","card workflow-card");card.dataset.tone=tone;card._workflow=workflow;
@@ -388,6 +425,7 @@
       const agentRows=(workflow.agentTracking||[]).map(agent=>`${agent.slot==="PLANNING"?"Planning":agent.slot}: ${agent.assignment==="NOT_REQUIRED"?"Skipped":agent.outcome??agent.promptState??agent.state}${agent.connected===false?" · offline":""}`);
       card.append(makeNode("p","subtle",`Desktop · ${workflow.coordinatorChat?"Planning chat registered":"Planning chat not registered"} · Chrome profile ${workflow.chromeProfile??"unknown"} · ${workflow.extensionInstallation??"no paired installation"}`));
       card.append(makeNode("p","subtle",agentRows.join("  |  ")||"No agents initialized yet."));
+      appendWorkflowReport(card,workflow,info);
       if (workflow.canQueueDesktopA0Plan) {
         const button=makeNode("button","btn secondary",workflow.a0SubmissionUncertain?"◌ Check A0 submission":"▤ Plan active task");button.type="button";button.addEventListener("click",()=>void queueA0Action(workflow,card,"plan"));card.append(button);
       }
@@ -415,7 +453,12 @@
         const response=await fetch("/api/local-workflows",{cache:"no-store"});
         if(!response.ok)throw new Error("Workflow state unavailable");
         const {workflows}=await response.json();
-        list.replaceChildren(...workflows.map(buildWorkflowCard));
+        const expanded=new Map([...list.querySelectorAll(".workflow-card")].map(card=>[card._workflow?.workflowId,[...card.querySelectorAll("details")].map(section=>section.open)]));
+        list.replaceChildren(...workflows.map(workflow=>{
+          const card=buildWorkflowCard(workflow), states=expanded.get(workflow.workflowId)||[];
+          [...card.querySelectorAll("details")].forEach((section,index)=>{if(states[index]!==undefined)section.open=states[index];});
+          return card;
+        }));
         status.textContent=workflows.length?"":"No workflows registered.";
       } catch {
         list.replaceChildren();status.textContent="Workflow state unavailable.";
