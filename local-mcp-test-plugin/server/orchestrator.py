@@ -1922,6 +1922,26 @@ def dashboard_blocker_decision(path, body):
         return result
 
 
+def dashboard_workflow_control(path, body):
+    fields(body, ("workflowId", "action", "expectedVersion", "idempotencyKey"))
+    key = string(body["idempotencyKey"], "idempotencyKey")
+    string(body["workflowId"], "workflowId")
+    need(body["action"] in ("PAUSE", "RESUME", "STOP", "RECOVER"), "action", "Unsupported action")
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (body["workflowId"],)).fetchone()
+        need(w, "workflowId", "Workflow not found", "NOT_FOUND", 404)
+        desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
+        need(desktop, "workflowId", "Assigned Desktop is unavailable", "CONFLICT", 409)
+        operation, fingerprint = "dashboard_workflow_control", digest(encoded(body))
+        prior = db.execute("SELECT * FROM v2_requests WHERE client_id=? AND operation=? AND key=?", (desktop["id"], operation, key)).fetchone()
+        if prior:
+            need(prior["fingerprint"] == fingerprint, "idempotencyKey", "Key reused for different request", "CONFLICT", 409)
+            return json.loads(prior["result"])
+        result = {"ok": True, **run(db, desktop, "control", body)}
+        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        return result
+
+
 def blocker_view(db, blocker):
     result = {"blockerMessageId": blocker["id"], **json.loads(blocker["body"])}
     context = db.execute("SELECT * FROM v2_blocker_context WHERE blocker_id=?", (blocker["id"],)).fetchone()

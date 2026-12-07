@@ -664,6 +664,7 @@ class FoundationTests(unittest.TestCase):
             self.prepare(workflow, chat, "A_INITIALIZE")
         self.call(self.desktop, "dispatch_pause", {"paused": False})
         self.assertTrue(self.call(self.desktop, "commands", {})["commands"][0]["dispatchAllowed"])
+
         pc = self.capture(workflow, chat, "A_INITIALIZE")
         self.message(workflow, "INITIALIZATION_ACK", {"agentId": chat["agentId"], "conversationId": chat["conversationId"],
                      "acknowledgedIdentity": True, "waitConfirmed": True}, pc)
@@ -685,6 +686,20 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(all(record["responseRef"] for record in recovery["records"]))
         with self.assertRaises(v2.Rejected):
             self.call(self.extension, "chat_recovery", body)
+
+    def test_dashboard_workflow_controls_are_idempotent_and_versioned(self):
+        workflow = self.upload()["workflowId"]
+        version = self.status(workflow)["version"]
+        request = {"workflowId": workflow, "action": "PAUSE", "expectedVersion": version, "idempotencyKey": self.key()}
+        result = v2.dashboard_workflow_control(self.path, request)
+        self.assertEqual(result["state"], "PAUSED")
+        self.assertEqual(v2.dashboard_workflow_control(self.path, request), result)
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_workflow_control(self.path, {**request, "action": "STOP"})
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_workflow_control(self.path, {**request, "action": "RESUME", "idempotencyKey": self.key()})
+        resumed = v2.dashboard_workflow_control(self.path, {**request, "action": "RESUME", "expectedVersion": result["version"], "idempotencyKey": self.key()})
+        self.assertEqual(resumed["state"], "PREPARING_TASK_LIST")
 
     def test_duplicate_upload_restart_and_cross_client(self):
         key = self.key()

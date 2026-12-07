@@ -214,6 +214,22 @@
     setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();void testRefreshDetectors();}},5000);
     testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}
     let decisionInFlight = false;
+    async function controlWorkflow(workflow, action, card) {
+      if (decisionInFlight) return;
+      decisionInFlight = true;
+      for (const button of card.querySelectorAll("button")) button.disabled = true;
+      const request = {workflowId:workflow.workflowId,action,expectedVersion:workflow.version,idempotencyKey:crypto.randomUUID()};
+      try {
+        const response = await fetch("/api/workflows/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(request)});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Control rejected.");
+        await refreshWorkflows();
+        document.getElementById("workflowStatus").textContent = `Workflow ${action.toLowerCase()} recorded.`;
+      } catch(error) {
+        document.getElementById("workflowStatus").textContent = `Control not confirmed: ${error.message}. Refresh the workflow before trying again.`;
+        for (const button of card.querySelectorAll("button")) button.disabled = false;
+      } finally { decisionInFlight = false; }
+    }
     async function submitBlockerDecision(workflow, blocker, option, card) {
       if (decisionInFlight) return;
       decisionInFlight = true;
@@ -262,6 +278,14 @@
             `${agent.slot === "PLANNING" ? "Coordinator" : agent.slot}: ${agent.assignment === "NOT_REQUIRED" ? "Skipped" : agent.outcome ?? agent.promptState ?? agent.state}${agent.connected === false ? " (offline)" : ""}`
           ).join(" · ");
           card.append(heading, metadata, source, coordinator, agents, tasks);
+          const controls = [];
+          if (["PREPARING_TASK_LIST","TASK_LIST_READY","INITIALIZING_A0","REPOSITORY_PREFLIGHT","EXECUTING_TASKS"].includes(workflow.state)) controls.push(["PAUSE","Pause"]);
+          if (["PAUSED","RECOVERING"].includes(workflow.state)) controls.push(["RESUME","Resume"]);
+          if (!["COMPLETED","FAILED","CANCELLED"].includes(workflow.state)) controls.push(["STOP","Stop"]);
+          for (const [action,label] of controls) {
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent=label;
+            button.addEventListener("click",()=>void controlWorkflow(workflow,action,card)); card.append(button);
+          }
           if (workflow.pendingBlocker && workflow.state === "WAITING_FOR_USER") {
             const blocker = workflow.pendingBlocker;
             const question = document.createElement("h5"); question.textContent = `Decision needed: ${blocker.question}`;
