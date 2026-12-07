@@ -3434,10 +3434,34 @@ def run(db, client, operation, body):
         need(original, "commandId", "Original planning input unavailable", "CONFLICT", 409)
         return {"prompt": planning_work_prompt(w["id"], json.loads(original["body"]), json.loads(command["body"]) if command["kind"] == "PLANNING_DECISION" else None)}
     if operation == "detector_status":
-        fields(body, ("activity", "composer", "prompt", "detectors"))
+        fields(body, ("activity", "composer", "prompt", "detectors"),
+               ("chat", "lastMessage", "lastResponse", "link", "name", "chatType", "promptType",
+                "workspace", "controls", "diagnostics"))
         need(body["activity"] in ("IDLE", "WORKING", "UNKNOWN") and body["composer"] in ("EMPTY", "NOT_EMPTY", "UNKNOWN") and body["prompt"] in ("READY", "SUBMITTED", "UNKNOWN"), "$", "Invalid detector state")
         fields(body["detectors"], ("voice", "arrow", "stop"))
         need(all(value is None or type(value) is bool for value in body["detectors"].values()), "detectors", "Invalid detector values")
+        if "chat" in body:
+            need(body["chat"] in ("NEW", "UNKNOWN"), "chat", "Unsupported chat state")
+        for key in ("lastMessage", "lastResponse", "link", "name"):
+            if key in body:
+                need(body[key] is None or isinstance(body[key], str) and len(body[key]) <= (250000 if key in ("lastMessage", "lastResponse") else 2000), key, "Invalid observation value")
+        if "chatType" in body:
+            need(body["chatType"] in ("CHATGPT_DESKTOP", "CODEX_DESKTOP", "CHATGPT_WEB", "UNKNOWN"), "chatType", "Unsupported chat type")
+        if "promptType" in body:
+            need(body["promptType"] in ("CHAT", "WORK", "UNKNOWN"), "promptType", "Unsupported prompt type")
+        if "workspace" in body:
+            need(body["workspace"] in ("CHATGPT", "CODEX", "UNKNOWN"), "workspace", "Unsupported workspace")
+        control_names = ("composerVisible", "voiceVisible", "sendVisible", "sendEnabled", "stopVisible",
+                         "newChatVisible", "chatMenuVisible", "attachmentsVisible", "archiveVisible", "deleteVisible",
+                         "chatModeVisible", "workModeVisible", "effortVisible", "copyReplyVisible")
+        if "controls" in body:
+            fields(body["controls"], control_names)
+            need(all(value is None or type(value) is bool for value in body["controls"].values()), "controls", "Invalid chat control values")
+        diagnostic_names = ("windowDetected", "workspaceDetected", "composerDetected", "conversationDetected",
+                            "lastMessageDetected", "lastResponseDetected")
+        if "diagnostics" in body:
+            fields(body["diagnostics"], diagnostic_names)
+            need(all(value is None or type(value) is bool for value in body["diagnostics"].values()), "diagnostics", "Invalid detailed test result")
         db.execute("INSERT INTO v2_detector_status VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET observed=excluded.observed,body=excluded.body", (client["id"], time.time(), encoded(body)))
         return {"recorded": True}
     if operation == "delete_workflow":

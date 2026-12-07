@@ -4,6 +4,7 @@ import {localMcpTokenKey} from './local-mcp-client';
 import {exactConversation} from './v2-worker-executor';
 import {promptContentForRecord,requireMatchingPrompt} from './v2-prompt-recovery';
 import type {CleanupCommand,CleanupOutcome,ClientIdentity,PromptCommand,RawCapture,RecoveryObservation,ResponseReceipt,SubmissionEvidence,WorkerServerPort} from './v2-worker-port';
+import type {CommonChatObservation} from './chat-observation';
 const base='http://127.0.0.1:8765/api/v2/';
 const credentialKey='agentsync.v2.credential';
 const mutationPrefix='agentsync.v2.mutation.';
@@ -37,7 +38,7 @@ async function credential(client?:ClientIdentity):Promise<Credential>{
   if(client&&(saved.clientId!==client.clientId||saved.installationId!==client.installationId))throw new Error('V2 client identity changed.');return saved;
 }
 
-export async function reportLiveDetectors(client:ClientIdentity, state:{activity:string;composer:string;prompt:string;detectors:{voice:boolean|null;arrow:boolean|null;stop:boolean|null}}):Promise<void>{
+export async function reportLiveDetectors(client:ClientIdentity, state:CommonChatObservation):Promise<void>{
   const c=await credential(client);
   await request('detector_status',state,c.token);
 }

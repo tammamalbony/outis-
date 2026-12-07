@@ -3,7 +3,7 @@
   "title": "AgentSync chat observation",
   "type": "object",
   "additionalProperties": false,
-  "required": ["chat", "activity", "prompt", "composer", "detectors", "lastMessage", "lastResponse", "link", "name"],
+  "required": ["chat", "activity", "prompt", "composer", "detectors", "lastMessage", "lastResponse", "link", "name", "chatType", "promptType", "workspace", "controls", "diagnostics"],
   "properties": {
     "chat": {"enum": ["NEW", "UNKNOWN"]},
     "activity": {"enum": ["IDLE", "WORKING", "UNKNOWN"]},
@@ -13,6 +13,41 @@
     "lastMessage": {"type": ["string", "null"]},
     "lastResponse": {"type": ["string", "null"]},
     "link": {"type": ["string", "null"]},
-    "name": {"type": ["string", "null"]}
+    "name": {"type": ["string", "null"]},
+    "chatType": {"enum": ["CHATGPT_DESKTOP", "CODEX_DESKTOP", "CHATGPT_WEB", "UNKNOWN"]},
+    "promptType": {"enum": ["CHAT", "WORK", "UNKNOWN"]},
+    "workspace": {"enum": ["CHATGPT", "CODEX", "UNKNOWN"]},
+    "controls": {
+      "type": "object", "additionalProperties": false,
+      "required": ["composerVisible", "voiceVisible", "sendVisible", "sendEnabled", "stopVisible", "newChatVisible", "chatMenuVisible", "attachmentsVisible", "archiveVisible", "deleteVisible", "chatModeVisible", "workModeVisible", "effortVisible", "copyReplyVisible"],
+      "properties": {
+        "composerVisible": {"type": ["boolean", "null"]},
+        "voiceVisible": {"type": ["boolean", "null"]},
+        "sendVisible": {"type": ["boolean", "null"]},
+        "sendEnabled": {"type": ["boolean", "null"]},
+        "stopVisible": {"type": ["boolean", "null"]},
+        "newChatVisible": {"type": ["boolean", "null"]},
+        "chatMenuVisible": {"type": ["boolean", "null"]},
+        "attachmentsVisible": {"type": ["boolean", "null"]},
+        "archiveVisible": {"type": ["boolean", "null"]},
+        "deleteVisible": {"type": ["boolean", "null"]},
+        "chatModeVisible": {"type": ["boolean", "null"]},
+        "workModeVisible": {"type": ["boolean", "null"]},
+        "effortVisible": {"type": ["boolean", "null"]},
+        "copyReplyVisible": {"type": ["boolean", "null"]}
+      }
+    },
+    "diagnostics": {
+      "type": "object", "additionalProperties": false,
+      "required": ["windowDetected", "workspaceDetected", "composerDetected", "conversationDetected", "lastMessageDetected", "lastResponseDetected"],
+      "properties": {
+        "windowDetected": {"type": ["boolean", "null"]},
+        "workspaceDetected": {"type": ["boolean", "null"]},
+        "composerDetected": {"type": ["boolean", "null"]},
+        "conversationDetected": {"type": ["boolean", "null"]},
+        "lastMessageDetected": {"type": ["boolean", "null"]},
+        "lastResponseDetected": {"type": ["boolean", "null"]}
+      }
+    }
   }
 }

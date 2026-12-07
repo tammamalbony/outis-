@@ -203,7 +203,10 @@
       target.textContent=detectors.length?detectors.map(item=>{
         const age=Math.max(0,Math.floor(Date.now()/1000-item.observedAt));
         const show=value=>value===null?"unknown":value?"visible":"not visible";
-        return `${item.kind} · ${item.clientId}\n${age>30?"STALE · ":""}observed ${age}s ago · ${item.state.activity} · composer ${item.state.composer} · prompt ${item.state.prompt}\nVoice: ${show(item.state.detectors.voice)} · Arrow: ${show(item.state.detectors.arrow)} · Stop: ${show(item.state.detectors.stop)}`;
+        const state=item.state,controls=state.controls||{},diagnostics=state.diagnostics||{};
+        const controlNames=[["Composer","composerVisible"],["Voice","voiceVisible"],["Send","sendVisible"],["Stop","stopVisible"],["New chat","newChatVisible"],["Chat menu","chatMenuVisible"],["Attachments","attachmentsVisible"],["Archive","archiveVisible"],["Delete","deleteVisible"],["Chat mode","chatModeVisible"],["Work mode","workModeVisible"],["Effort","effortVisible"],["Copy reply","copyReplyVisible"]];
+        const checks=Object.entries(diagnostics).map(([name,value])=>`${name}: ${value===null?"unknown":value?"pass":"fail"}`).join(" · ");
+        return `${item.kind} · ${item.clientId}\n${age>30?"STALE · ":""}observed ${age}s ago · ${state.chatType||"type unknown"} · ${state.workspace||"workspace unknown"} · ${state.promptType||"prompt type unknown"}\n${state.activity} · composer ${state.composer} · prompt ${state.prompt}\nControls: ${controlNames.map(([name,key])=>`${name} ${show(controls[key]??(key==="voiceVisible"?state.detectors.voice:key==="sendVisible"?state.detectors.arrow:key==="stopVisible"?state.detectors.stop:null))}`).join(" · ")}\nDetailed checks: ${checks||"unavailable"}`;
       }).join("\n\n"):"Waiting for detector observations from the updated Desktop and extension.";
     }
     let detectorStream;

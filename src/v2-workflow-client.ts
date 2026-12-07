@@ -66,8 +66,15 @@ export class ExtensionWorkflowClient {
       const tab=tabs[0];
       const observation=tab?.id!==undefined && tab.url?.startsWith('https://chatgpt.com/')
         ? await chatAdapter.readCommonObservation(tab.id) : undefined;
-      await reportLiveDetectors(client,observation ? {activity:observation.activity,composer:observation.composer,prompt:observation.prompt,detectors:observation.detectors} :
-        {activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null}});
+      await reportLiveDetectors(client,observation ?? {
+        activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null},
+        chatType:'UNKNOWN',promptType:'UNKNOWN',workspace:'UNKNOWN',
+        controls:{composerVisible:null,voiceVisible:null,sendVisible:null,sendEnabled:null,stopVisible:null,
+          newChatVisible:null,chatMenuVisible:null,attachmentsVisible:null,archiveVisible:null,deleteVisible:null,
+          chatModeVisible:null,workModeVisible:null,effortVisible:null,copyReplyVisible:null},
+        diagnostics:{windowDetected:null,workspaceDetected:null,composerDetected:null,conversationDetected:null,
+          lastMessageDetected:null,lastResponseDetected:null},
+      });
     }catch{/* Detector reporting must not interrupt workflow execution. */}
     if(!this.executor){
       const timing=await loadTimingSettings();

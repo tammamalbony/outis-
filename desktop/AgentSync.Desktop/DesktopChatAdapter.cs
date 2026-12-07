@@ -59,7 +59,8 @@ internal static partial class DesktopChatAdapter
 
             var window = AutomationElement.FromHandle(windows[0]);
             var controls = new Dictionary<string, string>();
-            foreach (var key in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments" })
+            foreach (var key in new[] { "Composer", "Voice", "Send arrow", "Stop", "Attachments", "New chat",
+                         "Chat mode", "Work mode", "Effort", "Chat menu", "Copy reply" })
             {
                 var matches = FindTestControls(window, key);
                 controls[key] = matches.Count == 0 ? "Not detected" :
