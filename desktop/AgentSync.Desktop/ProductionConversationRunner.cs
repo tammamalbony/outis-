@@ -323,7 +323,7 @@ internal sealed class ProductionConversationRunner
         await report("A0 is reviewing the server active task and summary. No repository claims are inferred from these records.");
         var checkpoint = await RunPromptAsync(syntheticCommand, owned, title, DesktopPromptStage.C_WORK,
             body, null, previousPrompt, previousResponse, createChat: false, taskId: taskId);
-        await ProcessA0PlanResponseAsync(checkpoint, owned, task, status, commandId, taskId, blockerMessageId: null);
+        await ProcessA0PlanResponseAsync(checkpoint, owned);
     }
 
     internal async Task RunA0RoundReviewAsync(string workflowId)
@@ -534,7 +534,7 @@ internal sealed class ProductionConversationRunner
                 WorkflowV2Client.RequiredString(command, "commandId"));
             checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), stage, body, null,
                 previousPrompt, previousResponse, createChat: false, taskId: taskId, blockerMessageId: blockerId);
-            await ProcessA0PlanResponseAsync(checkpoint, owned, task, status, WorkflowV2Client.RequiredString(command, "commandId"), taskId, blockerId);
+            await ProcessA0PlanResponseAsync(checkpoint, owned);
         }
         else
         {
@@ -550,44 +550,14 @@ internal sealed class ProductionConversationRunner
         await Acknowledge(command);
     }
 
-    private async Task ProcessA0PlanResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
-        JsonElement task, JsonElement status, string commandId, string taskId, string? blockerMessageId)
+    private async Task ProcessA0PlanResponseAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
-        var workflowId = owned.WorkflowId;
-        if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))
-            throw new IOException("A0 plan response was not durably recorded.");
-        using (var responseDocument = JsonDocument.Parse(checkpoint.Response!))
-        {
-            var responseType = responseDocument.RootElement.ValueKind == JsonValueKind.Object &&
-                responseDocument.RootElement.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
-                ? type.GetString() : null;
-            if (responseType is "TASK_COMPLETE" or "TASK_FAILED")
-                throw new IOException("A0 completion/failure packets are not valid before worker-round review. No state transition was submitted.");
-        }
-        var plan = A0ExecutionPlan.Parse(checkpoint.Response!, task, WorkflowV2Client.RequiredString(status, "baseBranch"));
-        if (plan is null)
-        {
-            var blocker = WorkflowPlanning.ParseBlocker(checkpoint.Response!);
-            if (blocker is not null)
-            {
-                await protocol.MessageAsync(commandId + ":execution-blocker", workflowId, "BLOCKER",
-                    blocker.Value, owned.Correlation(checkpoint.Command.PromptId, taskId,
-                        blockerMessageId: blockerMessageId),
-                    CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-                await report("A0 blocker was captured and recorded. Wait for the server's blocker decision action; no round was reserved.");
-                return;
-            }
-            throw new IOException("A0 response is not a valid EXECUTION_PLAN or supported BLOCKER. No worker round was reserved or dispatched.");
-        }
-        var reservation = await protocol.ReserveRoundAsync(commandId, workflowId, taskId,
-            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        var roundId = WorkflowV2Client.RequiredString(reservation, "id");
-        var payload = JsonNode.Parse(plan.Value.GetRawText())!.AsObject();
-        payload["roundId"] = roundId;
-        await protocol.MessageAsync(commandId + ":execution-plan", workflowId, "EXECUTION_PLAN",
-            payload, owned.Correlation(checkpoint.Command.PromptId, taskId, blockerMessageId: blockerMessageId),
-            CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
-        await report($"Validated A0 plan started server round {roundId}. Worker execution remains extension-owned.");
+        var result = await protocol.SubmitA0PlanResponseAsync(checkpoint, owned,
+            CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+        if (WorkflowV2Client.RequiredString(result, "type") == "BLOCKER")
+            await report("A0 blocker was recorded by the server. Wait for the user decision.");
+        else
+            await report($"Server accepted the A0 plan and started round {WorkflowV2Client.RequiredString(result, "roundId")}.");
     }
 
     private JsonElement RequireReviewRound(JsonElement summary, string taskId)

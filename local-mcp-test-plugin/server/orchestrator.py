@@ -2744,6 +2744,60 @@ def run(db, client, operation, body):
                    "idempotencyKey": body["idempotencyKey"], "payload": result_payload, "correlation": corr}
         result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
         return {**result, "type": expected_type, "alreadyAccepted": False}
+    if operation == "accept_desktop_a0_plan_response":
+        fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        row = db.execute("""SELECT p.*,c.agent_id,c.epoch,a.slot,r.body AS response_body
+            FROM v2_prompts p JOIN v2_conversations c ON c.id=p.conversation_id
+            JOIN v2_agents a ON a.id=c.agent_id JOIN v2_responses r ON r.id=p.response_ref AND r.prompt_id=p.id
+            WHERE p.id=? AND p.workflow_id=? AND p.response_ref=? AND c.client_id=? AND r.client_id=?""",
+            (body["promptId"], w["id"], body["responseRef"], client["id"], client["id"])).fetchone()
+        need(row and row["slot"] == "A0" and row["stage"] == "C_WORK" and row["task_id"] and row["state"] == "RESPONSE_CAPTURED",
+             "responseRef", "Captured A0 task planning response required", "CONFLICT", 409)
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate field")
+                result[key] = value
+            return result
+        try:
+            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "responseRef", "A0 response must be a single valid JSON object", 400) from None
+        need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and
+             packet["type"] in ("EXECUTION_PLAN", "BLOCKER") and isinstance(packet["payload"], dict),
+             "responseRef", "A0 response must be an execution plan or blocker")
+        kind, payload = packet["type"], packet["payload"]
+        if kind == "EXECUTION_PLAN":
+            need(payload.get("taskId") == row["task_id"] and payload.get("roundId") == "SERVER_ALLOCATED_ROUND_ID",
+                 "responseRef", "Plan task or round placeholder mismatch")
+        for previous in db.execute("SELECT id,body FROM v2_messages WHERE workflow_id=? AND client_id=?", (w["id"], client["id"])):
+            message = json.loads(previous["body"])
+            if message.get("type") in ("EXECUTION_PLAN", "BLOCKER") and message.get("correlation", {}).get("promptId") == row["id"]:
+                old_payload = dict(message["payload"])
+                round_id = old_payload.get("roundId")
+                if message["type"] == "EXECUTION_PLAN":
+                    old_payload["roundId"] = "SERVER_ALLOCATED_ROUND_ID"
+                need(message["type"] == kind and old_payload == payload, "responseRef", "Previously accepted A0 response differs", "CONFLICT", 409)
+                return {"messageId": previous["id"], "type": kind, "roundId": round_id, "alreadyAccepted": True}
+        corr = {"agentId": row["agent_id"], "conversationId": row["conversation_id"], "ownershipEpoch": row["epoch"],
+                "promptId": row["id"], "taskId": row["task_id"]}
+        blocker = db.execute("SELECT blocker_id FROM v2_prompt_blocker WHERE prompt_id=?", (row["id"],)).fetchone()
+        if blocker:
+            corr["blockerMessageId"] = blocker["blocker_id"]
+        if kind == "EXECUTION_PLAN":
+            round_id = uid()
+            db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (round_id, w["id"], client["id"], "ROUND"))
+            db.execute("INSERT INTO v2_round_reservations VALUES(?,?)", (round_id, row["task_id"]))
+            payload = {**payload, "roundId": round_id}
+        mid = uid()
+        db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], client["id"], "MESSAGE"))
+        message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": kind,
+                   "actor": {"kind": client["kind"], "clientId": client["id"]}, "sentAt": now(),
+                   "idempotencyKey": body["idempotencyKey"], "payload": payload, "correlation": corr}
+        result = apply_message(db, client, {"idempotencyKey": body["idempotencyKey"], "expectedVersion": body["expectedVersion"], "message": message})
+        return {**result, "type": kind, "alreadyAccepted": False}
     if operation == "accept_planning_response":
         fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey"))
         w = member(db, client, body["workflowId"], desktop=True)
@@ -3158,7 +3212,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

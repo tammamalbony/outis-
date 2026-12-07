@@ -1098,12 +1098,20 @@ class FoundationTests(unittest.TestCase):
         with self.assertRaises(v2.Rejected):
             self.call(self.desktop, "desktop_a0_plan_prompt", {**plan_request, "taskId": "wrong"})
         a0["taskId"] = active["taskId"]
-        first_c = self.capture(wid, a0, "C_WORK")
         blocker = {"question": "Which scope?", "why": "A product choice is needed.",
                    "options": [{"optionId": "narrow", "label": "Narrow", "consequence": "Less coverage."},
                                {"optionId": "broad", "label": "Broad", "consequence": "More work."}],
                    "recommendedOptionId": "narrow", "blockedScope": ["task"], "partialWork": "MUST_PAUSE"}
-        raised = self.message(wid, "BLOCKER", blocker, first_c)
+        first_c = self.capture(wid, a0, "C_WORK", content=v2.encoded({"type": "BLOCKER", "payload": blocker}))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (first_c["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": first_c["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "accept_desktop_a0_plan_response", request)
+        raised = self.call(self.desktop, "accept_desktop_a0_plan_response", request)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_plan_response", request), raised)
+        self.assertTrue(self.call(self.desktop, "accept_desktop_a0_plan_response", {**request, "idempotencyKey": self.key()})["alreadyAccepted"])
         waiting = self.status(wid)
         self.assertEqual(waiting["state"], "WAITING_FOR_USER")
         self.assertNotIn("roundId", waiting)
@@ -1117,14 +1125,35 @@ class FoundationTests(unittest.TestCase):
         self.assertIn("If resolved, return EXECUTION_PLAN", continuation_prompt)
         self.assertNotIn("roundId", self.status(wid))
         a0["blockerMessageId"] = raised["blockerMessageId"]
-        continuation = self.capture(wid, a0, "C_WORK")
-        self.assertNotIn("roundId", self.status(wid))
-        round_id = self.mutate(wid, "reserve", kind="ROUND", taskId=active["taskId"])["id"]
         assignments = [{"agentSlot": slot, "status": "NOT_REQUIRED"} for slot in ("A1", "A2", "A3", "A4", "A5")]
-        result = self.message(wid, "EXECUTION_PLAN", {"taskId": active["taskId"], "roundId": round_id,
-            "strategy": "No worker needed", "assignments": assignments}, continuation)
-        self.assertEqual(result["roundId"], round_id)
-        self.assertEqual(self.status(wid)["roundId"], round_id)
+        plan = {"taskId": active["taskId"], "roundId": "SERVER_ALLOCATED_ROUND_ID", "strategy": "No worker needed", "assignments": assignments}
+        continuation = self.capture(wid, a0, "C_WORK", content=v2.encoded({"type": "EXECUTION_PLAN", "payload": plan}))
+        self.assertNotIn("roundId", self.status(wid))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (continuation["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": continuation["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        result = self.call(self.desktop, "accept_desktop_a0_plan_response", request)
+        self.assertEqual(self.call(self.desktop, "accept_desktop_a0_plan_response", request), result)
+        repeated = self.call(self.desktop, "accept_desktop_a0_plan_response", {**request, "idempotencyKey": self.key()})
+        self.assertTrue(repeated["alreadyAccepted"])
+        self.assertEqual(repeated["roundId"], result["roundId"])
+        self.assertEqual(self.status(wid)["roundId"], result["roundId"])
+
+    def test_server_rejects_invalid_a0_plan_without_allocating_round(self):
+        wid, _, a0, task = self.prepare_two_tasks()
+        packet = {"type": "EXECUTION_PLAN", "payload": {"taskId": task["taskId"],
+                  "roundId": "SERVER_ALLOCATED_ROUND_ID", "strategy": "incomplete", "assignments": []}}
+        prompt = self.capture(wid, a0, "C_WORK", content=v2.encoded(packet))
+        with v2.transaction(self.path) as db:
+            ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (prompt["promptId"],)).fetchone()[0]
+        request = {"workflowId": wid, "promptId": prompt["promptId"], "responseRef": ref,
+                   "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "accept_desktop_a0_plan_response", request)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM v2_rounds WHERE workflow_id=?", (wid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM v2_reservations WHERE workflow_id=? AND kind='ROUND'", (wid,)).fetchone()[0], 0)
 
     def pending_closeout(self, wid):
         with closing(sqlite3.connect(self.path)) as db:
