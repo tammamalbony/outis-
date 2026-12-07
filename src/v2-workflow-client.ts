@@ -3,6 +3,8 @@ import {fingerprint,WorkerExecutor,type JournalPort,type WorkerJournal} from './
 import type {CleanupCommand,CleanupJournal,CleanupJournalPort,ClientIdentity,PromptCommand,TodoInput,WorkflowView,WorkerServerPort} from './v2-worker-port';
 import {v2ChromeCleanupPort,v2ChromeWorkerPort} from './v2-chrome-worker';
 import {loadTimingSettings} from './extension-settings';
+import {chatAdapter} from './chat-adapter';
+import {reportLiveDetectors} from './v2-http-port';
 
 const prefix='agentsync.v2.';
 export const v2InstallationKey=prefix+'installation';
@@ -108,6 +110,14 @@ export class ExtensionWorkflowClient {
   private async run():Promise<void>{
     const client=await this.register();
     try{await this.server.heartbeat(client);}catch(error){this.identity=undefined;throw error;}
+    try{
+      const tabs=await browser.tabs.query({active:true,lastFocusedWindow:true});
+      const tab=tabs[0];
+      const observation=tab?.id!==undefined && tab.url?.startsWith('https://chatgpt.com/')
+        ? await chatAdapter.readCommonObservation(tab.id) : undefined;
+      await reportLiveDetectors(client,observation ? {activity:observation.activity,composer:observation.composer,prompt:observation.prompt,detectors:observation.detectors} :
+        {activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null}});
+    }catch{/* Detector reporting must not interrupt workflow execution. */}
     const workflows=await this.server.listWorkflows(client);
     await browser.storage.local.set({[viewsKey]:{clientId:client.clientId,observedAt:new Date().toISOString(),workflows}});
     if(!this.executor){

@@ -232,6 +232,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host():
             self.send_json(403, {"error": "local requests only"})
             return
+        if path == "/api/workflow-test/detectors":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "local dashboard only"})
+                return
+            with orchestrator.transaction(DB) as db:
+                rows = db.execute("SELECT c.id,c.kind,d.observed,d.body FROM v2_clients c JOIN v2_detector_status d ON d.client_id=c.id WHERE c.revoked=0 ORDER BY c.kind,c.id").fetchall()
+                self.send_json(200, {"detectors": [{"clientId": row["id"], "kind": row["kind"], "observedAt": row["observed"], "state": json.loads(row["body"])} for row in rows]})
+            return
         if path == "/agentsync-logo.png":
             body = Path(__file__).with_name("agentsync-logo.png").read_bytes()
             self.send_response(200)

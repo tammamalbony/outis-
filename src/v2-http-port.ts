@@ -37,6 +37,11 @@ async function credential(client?:ClientIdentity):Promise<Credential>{
   if(!saved?.token||!saved.clientId||!saved.installationId)throw new Error('Pair this Chrome profile in Local MCP.');
   if(client&&(saved.clientId!==client.clientId||saved.installationId!==client.installationId))throw new Error('V2 client identity changed.');return saved;
 }
+
+export async function reportLiveDetectors(client:ClientIdentity, state:{activity:string;composer:string;prompt:string;detectors:{voice:boolean|null;arrow:boolean|null;stop:boolean|null}}):Promise<void>{
+  const c=await credential(client);
+  await request('detector_status',state,c.token);
+}
 async function status(c:Credential,workflowId:string):Promise<Json>{return request('status',{workflowId},c.token);}
 async function readRecord(c:Credential,workflowId:string,kind:'PROMPT'|'RESPONSE',ref:string):Promise<Json>{
   let offset=0,content='',fingerprintValue='';

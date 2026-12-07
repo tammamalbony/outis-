@@ -107,6 +107,7 @@
         <div class="button-row"><button type="submit" class="btn" id="testStart">Start workflow test</button><button type="button" class="btn secondary" id="testRetry" hidden>Retry pending start</button></div>
       </form>
       <p id="testStatus" role="status">Choose a Desktop, paired installation and TODO.</p>
+      <h4>Chat detectors</h4><p>Desktop shows its current ChatGPT window. Chrome shows the active ChatGPT tab when the extension checks in. Observations may be delayed.</p><pre class="test-progress" id="testDetectors">Waiting for detector observations.</pre>
       <h4>Test progress</h4><p class="test-progress" id="testProgress">No test started from this dashboard.</p>
     </section>
 
@@ -196,9 +197,21 @@
         if(navigator.locks)await navigator.locks.request("agentsync-server-test-start",submit);else await submit();
       }catch(error){testStatus.textContent=error.message;}finally{testPendingButtons();}
     });
-    window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();}});
-    setInterval(()=>{if(location.hash==="#workflow-test")void testRefreshProgress();},5000);
-    testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();}
+    async function testRefreshDetectors(){
+      const target=document.getElementById("testDetectors");
+      try{
+        const response=await fetch("/api/workflow-test/detectors",{cache:"no-store"});if(!response.ok)throw new Error("Unavailable");
+        const {detectors}=await response.json();
+        target.textContent=detectors.length?detectors.map(item=>{
+          const age=Math.max(0,Math.floor(Date.now()/1000-item.observedAt));
+          const show=value=>value===null?"unknown":value?"visible":"not visible";
+          return `${item.kind} · ${item.clientId}\n${age>30?"STALE · ":""}observed ${age}s ago · ${item.state.activity} · composer ${item.state.composer} · prompt ${item.state.prompt}\nVoice: ${show(item.state.detectors.voice)} · Arrow: ${show(item.state.detectors.arrow)} · Stop: ${show(item.state.detectors.stop)}`;
+        }).join("\n\n"):"Waiting for detector observations from the updated Desktop and extension.";
+      }catch{target.textContent="Detector status unavailable.";}
+    }
+    window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}});
+    setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();void testRefreshDetectors();}},5000);
+    testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}
     async function refreshWorkflows() {
       const status = document.getElementById("workflowStatus");
       const list = document.getElementById("workflowList");

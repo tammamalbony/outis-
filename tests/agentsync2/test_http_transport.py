@@ -102,6 +102,20 @@ class HttpTransportTests(unittest.TestCase):
         self.assertEqual(self.call("upload", payload, first), (status, created))
         self.assertEqual(self.call("status", {"workflowId": created["workflowId"]}, desktop)[0], 200)
 
+    def test_detector_reports_are_authenticated_validated_and_visible(self):
+        desktop = self.register("DESKTOP", "detector-desktop")
+        chrome = self.register("EXTENSION", "detector-chrome")
+        state = {"activity": "IDLE", "composer": "EMPTY", "prompt": "UNKNOWN",
+                 "detectors": {"voice": True, "arrow": False, "stop": False}}
+        self.assertEqual(self.call("detector_status", state)[0], 401)
+        self.assertEqual(self.call("detector_status", {**state, "detectors": {"voice": "yes", "arrow": False, "stop": False}}, desktop)[0], 400)
+        self.assertEqual(self.call("detector_status", state, desktop)[0], 200)
+        self.assertEqual(self.call("detector_status", {**state, "activity": "WORKING"}, chrome)[0], 200)
+        with urlopen(f"http://127.0.0.1:{self.port}/api/workflow-test/detectors") as response:
+            reports = json.load(response)["detectors"]
+        self.assertEqual({row["kind"] for row in reports}, {"DESKTOP", "EXTENSION"})
+        self.assertEqual(next(row for row in reports if row["kind"] == "DESKTOP")["state"], state)
+
     def test_desktop_starts_server_test_once_for_a_paired_profile(self):
         desktop = self.register("DESKTOP", "desktop-server-test")
         token, extension_id, installation = "fixture-pairing", "a" * 32, "profile-server-test"

@@ -65,6 +65,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_paired_extensions (client_id TEXT PRIMARY KEY, pairing_installation TEXT NOT NULL UNIQUE, pairing_hash TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_enrollment (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, expires REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_clients (id TEXT PRIMARY KEY, kind TEXT NOT NULL, installation TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, seen REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, UNIQUE(kind,installation))",
+    "CREATE TABLE IF NOT EXISTS v2_detector_status (client_id TEXT PRIMARY KEY, observed REAL NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_workflows (id TEXT PRIMARY KEY, uploader TEXT NOT NULL, desktop TEXT NOT NULL, input_ref TEXT NOT NULL UNIQUE, repository TEXT NOT NULL, base_branch TEXT NOT NULL, context TEXT NOT NULL, state TEXT NOT NULL, resume_state TEXT, version INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS v2_inputs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_tasks (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, position INTEGER NOT NULL, source_key TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(workflow_id,position), UNIQUE(workflow_id,source_key))",
@@ -2061,6 +2062,13 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "detector_status":
+        fields(body, ("activity", "composer", "prompt", "detectors"))
+        need(body["activity"] in ("IDLE", "WORKING", "UNKNOWN") and body["composer"] in ("EMPTY", "NOT_EMPTY", "UNKNOWN") and body["prompt"] in ("READY", "SUBMITTED", "UNKNOWN"), "$", "Invalid detector state")
+        fields(body["detectors"], ("voice", "arrow", "stop"))
+        need(all(value is None or type(value) is bool for value in body["detectors"].values()), "detectors", "Invalid detector values")
+        db.execute("INSERT INTO v2_detector_status VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET observed=excluded.observed,body=excluded.body", (client["id"], time.time(), encoded(body)))
+        return {"recorded": True}
     if operation == "delete_workflow":
         return delete_workflow(db, client, body)
     if operation == "coordinator_review":

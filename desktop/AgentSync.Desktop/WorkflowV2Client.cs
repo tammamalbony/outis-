@@ -95,6 +95,8 @@ internal sealed class WorkflowV2Client : IDisposable
     }
 
     internal Task<JsonElement> HeartbeatAsync(CancellationToken ct) => CallAsync("heartbeat", new { }, ct);
+    internal Task<JsonElement> ReportDetectorsAsync(CommonChatObservation observation, CancellationToken ct) =>
+        CallAsync("detector_status", new { observation.activity, observation.composer, observation.prompt, observation.detectors }, ct);
     internal Task<JsonElement> WorkflowsAsync(CancellationToken ct) => CallAsync("workflows", new { }, ct);
     internal Task<JsonElement> StatusAsync(string workflowId, CancellationToken ct) =>
         CallAsync("status", new { workflowId }, ct);

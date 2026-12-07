@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net.Http;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -220,6 +221,15 @@ public partial class MainWindow
         {
             await client.EnsureRegisteredAsync(workflowShutdown.Token);
             await client.HeartbeatAsync(workflowShutdown.Token);
+            try
+            {
+                var observation = await Task.Run(() => DesktopChatObservation.FromSignals(DesktopChatAdapter.Observe(), DesktopChatAdapter.ReadCurrentComposer()), workflowShutdown.Token);
+                await client.ReportDetectorsAsync(observation, workflowShutdown.Token);
+            }
+            catch (Exception error) when (error is IOException or HttpRequestException or JsonException or InvalidOperationException)
+            {
+                // Detector telemetry is optional and must not interrupt workflow processing.
+            }
             var pending = await client.CommandsAsync(workflowShutdown.Token);
             if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
                 throw new IOException("Command list contract unavailable.");
