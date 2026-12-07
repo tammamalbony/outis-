@@ -45,7 +45,6 @@ public partial class MainWindow
             selectedWorkflowId = null;
             selectedWorkflowVersion = null;
             selectedWorkflowState = null;
-            pendingWorkflowControl = false;
             automaticPlanningAttempts.Clear();
             chatGptLaunchAttempts.Clear();
             expandedWorkflowStatus.Clear();

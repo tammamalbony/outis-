@@ -3404,15 +3404,24 @@ def run(db, client, operation, body):
             workflows.append(item)
         return {"workflows": workflows, "dispatchPaused": dispatch_paused(db)}
     if operation == "commands":
-        fields(body, (), ("limit", "includeAcknowledged"))
+        fields(body, (), ("limit", "includeAcknowledged", "activeConversationIds"))
         count = body.get("limit", 10)
         history = body.get("includeAcknowledged", False)
+        active_conversations = body.get("activeConversationIds", [])
         need(type(history) is bool, "includeAcknowledged", "Expected boolean")
         need(type(count) is int and 1 <= count <= 10, "limit", "Expected 1–10")
-        rows = db.execute("""SELECT c.*,w.state AS workflow_state,w.context FROM v2_commands c
+        count = min(count, limit(f"MAX_{client['kind']}_COMMANDS",
+                                 {"DESKTOP": 1, "EXTENSION": 2}.get(client["kind"], 1)))
+        need(isinstance(active_conversations, list) and len(active_conversations) <= 5 and
+             all(isinstance(value, str) and 1 <= len(value) <= 128 for value in active_conversations) and
+             len(set(active_conversations)) == len(active_conversations),
+             "activeConversationIds", "Expected up to five unique conversation IDs")
+        priority = "CASE WHEN json_extract(c.body,'$.conversationId') IN (" + ",".join("?" for _ in active_conversations) + ") THEN 0 ELSE 1 END," if active_conversations else ""
+        rows = db.execute(f"""SELECT c.*,w.state AS workflow_state,w.context FROM v2_commands c
             JOIN v2_workflows w ON w.id=c.workflow_id WHERE c.client_id=? AND (? OR c.acked=0)
-            ORDER BY c.rowid DESC""", (client["id"], int(history)))
+            ORDER BY {priority}c.rowid DESC""", (client["id"], int(history), *active_conversations))
         commands = []
+        seen_conversations = set()
         paused = dispatch_paused(db)
         for c in rows:
             state, kind = c["workflow_state"], c["kind"]
@@ -3505,6 +3514,9 @@ def run(db, client, operation, body):
                                 cleanup["ownership_epoch"] == payload.get("ownershipEpoch"))
             if not history and not eligible:
                 continue
+            conversation_id = payload.get("conversationId")
+            if conversation_id and conversation_id in seen_conversations:
+                continue
             # Current epoch replaces stale queued epoch for read-only reconciliation.
             conv = db.execute("SELECT epoch,expires FROM v2_conversations WHERE id=? AND client_id=?",
                               (payload.get("conversationId"), client["id"])).fetchone()
@@ -3515,7 +3527,7 @@ def run(db, client, operation, body):
                            (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
                             or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
             automatic = (client["kind"] == "DESKTOP" and
-                         (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT", "DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") or
+                         (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT", "EXECUTION_DECISION", "DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") or
                           kind == "CLEANUP_CONVERSATION" and bool(payload.get("taskId")) and payload.get("operation") == "ARCHIVE"))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "nextStage": chrome_command_stage(db, kind, payload),
@@ -3523,6 +3535,8 @@ def run(db, client, operation, body):
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
+            if conversation_id:
+                seen_conversations.add(conversation_id)
             if len(commands) == count:
                 break
         return {"commands": list(reversed(commands)), "dispatchPaused": paused}

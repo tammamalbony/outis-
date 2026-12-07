@@ -20,15 +20,13 @@ public partial class MainWindow
         var detailedTest = BuildChatTestWizard(true);
         var (liveStatus, manualControls, diagnostics) = BuildChatTestTools();
         var repository = new StackPanel();
-        var workflow = new StackPanel();
         (string Title, UIElement View)[] tabs =
         [
             ("Detailed test", detailedTest),
             ("Live status", liveStatus),
             ("Manual controls", manualControls),
             ("Control detector", Stack(diagnostics, BuildChatTestWizard(false))),
-            ("Repository test", repository),
-            ("AgentSync 2 workflow", workflow)
+            ("Repository test", repository)
         ];
         foreach (var (title, view) in tabs)
         {
@@ -41,7 +39,6 @@ public partial class MainWindow
             if (ReferenceEquals(content.Content, view)) return;
             chatAutoRun?.Cancel();
             repositoryTestVisible = view == repository;
-            workflowTestVisible = view == workflow;
             content.Content = view;
 
             if (repositoryTestVisible)
@@ -52,11 +49,6 @@ public partial class MainWindow
                     RenderDesktopRepositoryStatus();
                     RenderRepositorySetupReport();
                 }
-            }
-            if (workflowTestVisible)
-            {
-                if (workflow.Children.Count == 0) ShowWorkflowDashboard(workflow);
-                else _ = RefreshWorkflowsAsync(true);
             }
             PageScroll.ScrollToTop();
             for (var i = 0; i < tabs.Length; i++)

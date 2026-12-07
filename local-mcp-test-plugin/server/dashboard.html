@@ -108,7 +108,7 @@
       </form>
       <p id="testStatus" role="status">Choose a Desktop, paired installation and TODO.</p>
       <p>For a workflow waiting on your choice, open <a href="#workflows">Workflows</a> to review the question and select an option.</p>
-      <h4>Chat detectors</h4><p>Desktop shows its current ChatGPT window. Chrome shows the active ChatGPT tab when the extension checks in. Observations may be delayed.</p><pre class="test-progress" id="testDetectors">Waiting for detector observations.</pre>
+      <h4>Chat detectors</h4><p>Desktop and Chrome report their current ChatGPT observations to the server.</p><pre class="test-progress" id="testDetectors">Waiting for detector observations.</pre>
       <h4>Test progress</h4><p class="test-progress" id="testProgress">No test started from this dashboard.</p>
     </section>
 
@@ -198,21 +198,25 @@
         if(navigator.locks)await navigator.locks.request("agentsync-server-test-start",submit);else await submit();
       }catch(error){testStatus.textContent=error.message;}finally{testPendingButtons();}
     });
-    async function testRefreshDetectors(){
+    function renderDetectors(detectors){
       const target=document.getElementById("testDetectors");
-      try{
-        const response=await fetch("/api/workflow-test/detectors",{cache:"no-store"});if(!response.ok)throw new Error("Unavailable");
-        const {detectors}=await response.json();
-        target.textContent=detectors.length?detectors.map(item=>{
-          const age=Math.max(0,Math.floor(Date.now()/1000-item.observedAt));
-          const show=value=>value===null?"unknown":value?"visible":"not visible";
-          return `${item.kind} · ${item.clientId}\n${age>30?"STALE · ":""}observed ${age}s ago · ${item.state.activity} · composer ${item.state.composer} · prompt ${item.state.prompt}\nVoice: ${show(item.state.detectors.voice)} · Arrow: ${show(item.state.detectors.arrow)} · Stop: ${show(item.state.detectors.stop)}`;
-        }).join("\n\n"):"Waiting for detector observations from the updated Desktop and extension.";
-      }catch{target.textContent="Detector status unavailable.";}
+      target.textContent=detectors.length?detectors.map(item=>{
+        const age=Math.max(0,Math.floor(Date.now()/1000-item.observedAt));
+        const show=value=>value===null?"unknown":value?"visible":"not visible";
+        return `${item.kind} · ${item.clientId}\n${age>30?"STALE · ":""}observed ${age}s ago · ${item.state.activity} · composer ${item.state.composer} · prompt ${item.state.prompt}\nVoice: ${show(item.state.detectors.voice)} · Arrow: ${show(item.state.detectors.arrow)} · Stop: ${show(item.state.detectors.stop)}`;
+      }).join("\n\n"):"Waiting for detector observations from the updated Desktop and extension.";
     }
-    window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}});
-    setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();void testRefreshDetectors();}},5000);
-    testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}
+    let detectorStream;
+    function connectDetectorStream(){
+      detectorStream?.close();
+      detectorStream=new EventSource("/api/workflow-test/detectors/events");
+      detectorStream.addEventListener("detectors",event=>{try{renderDetectors(JSON.parse(event.data).detectors);}catch{document.getElementById("testDetectors").textContent="Detector update was invalid.";}});
+      detectorStream.onerror=()=>{document.getElementById("testDetectors").textContent="Reconnecting to live detector updates…";};
+    }
+    window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();connectDetectorStream();}else{detectorStream?.close();detectorStream=undefined;}});
+    setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();}},5000);
+    setInterval(()=>{if(location.hash==="#workflow-test"){const target=document.getElementById("testDetectors");if(target.textContent)target.textContent=target.textContent.replace(/observed (\d+)s ago/g,(_,age)=>`observed ${Number(age)+1}s ago`);}},1000);
+    testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();connectDetectorStream();}
     let decisionInFlight = false;
     async function queueA0Action(workflow, card, action) {
       if (decisionInFlight) return;

@@ -12,34 +12,6 @@ export interface ClientIdentity {
   clientId: string;
   installationId: string;
 }
-export interface TodoInput {
-  requestId: string;
-  name: string;
-  content: string;
-  repository: string;
-  chromeProfile?: string;
-  baseBranch: string;
-  instructions: string;
-  requirements: string[];
-  preferences: string[];
-  permissions: string[];
-  mergePolicy: 'EXPLICIT_APPROVAL'|'NEVER';
-  cleanupPolicy: 'RETAIN'|'ARCHIVE_AFTER_CLOSEOUT'|'DELETE_AFTER_CLOSEOUT';
-}
-export interface WorkflowView {
-  workflowId: string;
-  name: string;
-  state: string;
-  stateVersion: number;
-  activeTaskId?: string;
-  taskCount?: number;
-  completedTaskCount?: number;
-  progressPercent?: number;
-  coordinatorReplies?: {reportId:string;summary:string}[];
-  a0Handoff?: Record<string, unknown>;
-  chats?: {conversationId:string;slot:string;url:string}[];
-  blockers?: {messageId: string; question: string; options: {id: string; label: string}[]}[];
-}
 export interface Correlation {
   workflowId: string;
   taskId: string;
@@ -144,9 +116,7 @@ export interface CleanupJournalPort {
 export interface WorkerServerPort {
   register(installationId: string): Promise<ClientIdentity>;
   heartbeat(client: ClientIdentity): Promise<void>;
-  uploadTodo(client: ClientIdentity, input: TodoInput): Promise<{workflowId: string; duplicate: boolean}>;
-  listWorkflows(client: ClientIdentity): Promise<WorkflowView[]>;
-  poll(client: ClientIdentity): Promise<PromptCommand[]>;
+  poll(client: ClientIdentity, activeConversationIds: readonly string[]): Promise<PromptCommand[]>;
   authorize(client: ClientIdentity, command: PromptCommand, action: 'submit'|'observe'): Promise<DispatchGrant>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;

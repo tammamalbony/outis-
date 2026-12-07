@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -168,6 +169,39 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
+    def detector_snapshot(self) -> list[dict[str, object]]:
+        with orchestrator.transaction(DB) as db:
+            rows = db.execute("""SELECT c.id,c.kind,d.observed,d.body FROM v2_clients c
+                JOIN v2_detector_status d ON d.client_id=c.id WHERE c.revoked=0 ORDER BY c.kind,c.id""").fetchall()
+            return [{"clientId": row["id"], "kind": row["kind"], "observedAt": row["observed"],
+                     "state": json.loads(row["body"])} for row in rows]
+
+    def stream_detectors(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        previous: str | None = None
+        last_keepalive = time.monotonic()
+        try:
+            self.wfile.write(b"retry: 1000\n\n")
+            self.wfile.flush()
+            while True:
+                payload = json.dumps({"detectors": self.detector_snapshot()}, ensure_ascii=False, separators=(",", ":"))
+                if payload != previous:
+                    self.wfile.write(("event: detectors\ndata: " + payload + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                    previous = payload
+                    last_keepalive = time.monotonic()
+                elif time.monotonic() - last_keepalive >= 10:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                threading.Event().wait(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def send_json(self, code: int, data: dict, download_filename: str | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
@@ -237,9 +271,14 @@ class Handler(BaseHTTPRequestHandler):
             if origin and origin != f"http://{self.headers.get('Host')}":
                 self.send_json(403, {"error": "local dashboard only"})
                 return
-            with orchestrator.transaction(DB) as db:
-                rows = db.execute("SELECT c.id,c.kind,d.observed,d.body FROM v2_clients c JOIN v2_detector_status d ON d.client_id=c.id WHERE c.revoked=0 ORDER BY c.kind,c.id").fetchall()
-                self.send_json(200, {"detectors": [{"clientId": row["id"], "kind": row["kind"], "observedAt": row["observed"], "state": json.loads(row["body"])} for row in rows]})
+            self.send_json(200, {"detectors": self.detector_snapshot()})
+            return
+        if path == "/api/workflow-test/detectors/events":
+            origin = self.headers.get("Origin", "")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                self.send_json(403, {"error": "local dashboard only"})
+                return
+            self.stream_detectors()
             return
         if path == "/agentsync-logo.png":
             body = Path(__file__).with_name("agentsync-logo.png").read_bytes()

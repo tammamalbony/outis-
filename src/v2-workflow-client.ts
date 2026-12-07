@@ -1,6 +1,6 @@
 import {browser} from 'wxt/browser';
 import {fingerprint,WorkerExecutor,type JournalPort,type WorkerJournal} from './v2-worker-executor';
-import type {CleanupCommand,CleanupJournal,CleanupJournalPort,ClientIdentity,PromptCommand,TodoInput,WorkflowView,WorkerServerPort} from './v2-worker-port';
+import type {CleanupCommand,CleanupJournal,CleanupJournalPort,ClientIdentity,PromptCommand,WorkerServerPort} from './v2-worker-port';
 import {v2ChromeCleanupPort,v2ChromeWorkerPort} from './v2-chrome-worker';
 import {loadTimingSettings} from './extension-settings';
 import {chatAdapter} from './chat-adapter';
@@ -11,8 +11,6 @@ export const v2InstallationKey=prefix+'installation';
 const installationKey=v2InstallationKey;
 const journalPrefix=prefix+'prompt.';
 const cleanupJournalPrefix=prefix+'cleanup.';
-const inputPrefix=prefix+'todo.';
-const viewsKey=prefix+'workflowViews';
 const clientKey=prefix+'client';
 const journalKey=(promptId:string)=>journalPrefix+encodeURIComponent(promptId);
 const cleanupJournalKey=(operationId:string)=>cleanupJournalPrefix+encodeURIComponent(operationId);
@@ -28,22 +26,16 @@ export const v2CleanupJournal:CleanupJournalPort={
   async get(operationId){const key=cleanupJournalKey(operationId);return (await browser.storage.local.get(key))[key] as CleanupJournal|undefined;},
   async put(value){await browser.storage.local.set({[cleanupJournalKey(value.command.cleanupOperationId)]:value});},
 };
-export type TodoContext=Omit<TodoInput,'requestId'|'name'|'content'>;
-type StoredTodo={input:TodoInput;receipt?:{workflowId:string;duplicate:boolean}};
-export type CachedWorkflowViews={clientId:string;observedAt:string;workflows:WorkflowView[]};
 /**
  * Construct exactly once in the background service worker after the authenticated
- * v2 transport is configured. The legacy upload and Dexie team paths remain intact.
- * A transport failure cannot fall back to legacy dispatch.
+ * v2 transport is configured. Intake and workflow decisions live on the server;
+ * a transport failure cannot fall back to a local workflow queue.
  */
 export class ExtensionWorkflowClient {
   private identity?:Promise<ClientIdentity>;
   private tick?:Promise<void>;
   private executor?:WorkerExecutor;
-  private uploading=new Map<string,Promise<{workflowId:string;duplicate:boolean}>>();
-  constructor(private readonly server:WorkerServerPort,private readonly capacity=2){
-    if(!Number.isInteger(capacity)||capacity<1||capacity>5)throw new Error('Invalid worker capacity.');
-  }
+  constructor(private readonly server:WorkerServerPort){}
   private async register():Promise<ClientIdentity>{
     if(this.identity)return this.identity;
     const operation=(async()=>{
@@ -63,45 +55,6 @@ export class ExtensionWorkflowClient {
     this.identity=operation;
     try{return await operation;}catch(error){this.identity=undefined;throw error;}
   }
-  async upload(files:readonly {name:string;content:string}[],context:TodoContext){
-    if(!files.length)throw new Error('Choose one or more TODO files.');
-    if(!/^[\w.-]+\/[\w.-]+$/.test(context.repository)||!context.baseBranch.trim())throw new Error('Repository and base branch are required.');
-    if(!['NEVER','EXPLICIT_APPROVAL'].includes(context.mergePolicy)||!['RETAIN','ARCHIVE_AFTER_CLOSEOUT','DELETE_AFTER_CLOSEOUT'].includes(context.cleanupPolicy))
-      throw new Error('Explicit merge and cleanup policies are required.');
-    const client=await this.register();
-    const receipts=[];
-    for(const file of files){
-      const body=file.content;
-      if(!body.trim()||new TextEncoder().encode(body).length>300*1024)throw new Error('TODO file is empty or exceeds 300 KiB.');
-      // Include all policy and repository fields in the idempotency key. Raw TODO is
-      // retained independently of task parsing; one workflow is submitted per file.
-      const data={name:file.name,content:body,repository:context.repository,baseBranch:context.baseBranch,
-        instructions:context.instructions,...(context.chromeProfile?{chromeProfile:context.chromeProfile}:{}),requirements:[...context.requirements],preferences:[...context.preferences],
-        permissions:[...context.permissions],mergePolicy:context.mergePolicy,cleanupPolicy:context.cleanupPolicy};
-      const requestId=await fingerprint(JSON.stringify([client.clientId,data]));
-      const key=inputPrefix+requestId;
-      let operation=this.uploading.get(requestId);
-      if(!operation){
-        operation=(async()=>{
-          const input:TodoInput={requestId,...data};
-          const saved=(await browser.storage.local.get(key))[key] as StoredTodo|undefined;
-          if(saved&&JSON.stringify(saved.input)!==JSON.stringify(input))throw new Error('Conflicting local upload journal.');
-          if(saved?.receipt)return saved.receipt;
-          await browser.storage.local.set({[key]:{input}});
-          const receipt=await this.server.uploadTodo(client,input);
-          if(!receipt.workflowId)throw new Error('Upload not acknowledged.');
-          await browser.storage.local.set({[key]:{input,receipt}});
-          return receipt;
-        })().finally(()=>this.uploading.delete(requestId));
-        this.uploading.set(requestId,operation);
-      }
-      receipts.push(await operation);
-    }
-    return receipts;
-  }
-  async cachedViews():Promise<CachedWorkflowViews|undefined>{
-    return (await browser.storage.local.get(viewsKey))[viewsKey] as CachedWorkflowViews|undefined;
-  }
   async synchronize():Promise<void>{
     if(this.tick)return this.tick;
     this.tick=this.run().finally(()=>{this.tick=undefined;});
@@ -118,29 +71,17 @@ export class ExtensionWorkflowClient {
       await reportLiveDetectors(client,observation ? {activity:observation.activity,composer:observation.composer,prompt:observation.prompt,detectors:observation.detectors} :
         {activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null}});
     }catch{/* Detector reporting must not interrupt workflow execution. */}
-    const workflows=await this.server.listWorkflows(client);
-    await browser.storage.local.set({[viewsKey]:{clientId:client.clientId,observedAt:new Date().toISOString(),workflows}});
     if(!this.executor){
       const timing=await loadTimingSettings();
       this.executor=new WorkerExecutor(this.server,v2ChromeWorkerPort,v2Journal,Math.max(1000,timing.assistantStableMs));
     }
-    const commands=await this.server.poll(client);
     const pending=(await v2Journal.list()).filter(j=>j.phase!=='ACKED');
-    const owned=commands.filter(command=>command.ownerClientId===client.clientId);
-    const unique=new Map<string,PromptCommand>();
-    for(const command of owned){
-      if(unique.has(command.conversationId))continue;
-      unique.set(command.conversationId,command);
-    }
-    // Prioritize recovery/monitoring to avoid a busy workflow starving existing work.
-    const active=new Set(pending.map(j=>j.command.conversationId));
-    const ordered=[...unique.values()].sort((a,b)=>Number(active.has(b.conversationId))-Number(active.has(a.conversationId)));
-    const existing=ordered.filter(c=>active.has(c.conversationId));
-    const newCommands=ordered.filter(c=>!active.has(c.conversationId)).slice(0,Math.max(0,this.capacity-active.size));
-    const selected=[...existing,...newCommands].slice(0,this.capacity);
-    // The server uses workflow-wide expectedVersion. Serialize commands so two
-    // workers in one workflow cannot race state transitions from this client.
-    for(const command of selected){
+    const activeConversationIds=[...new Set(pending.map(j=>j.command.conversationId))].slice(0,5);
+    const commands=await this.server.poll(client,activeConversationIds);
+    // The server applies capacity, ownership, pause and recovery priority before
+    // returning this queue. The extension executes grants in order and does not
+    // choose, reorder, or drop workflow commands locally.
+    for(const command of commands){
       try{await this.executor.step(client,command);}
       catch(error){
         const reason=error instanceof Error?error.message:'Worker operation failed.';

@@ -103,9 +103,9 @@ public partial class MainWindow
             ("\uE946", "Waiting for user", "A decision blocks the current stage.",
                 "Record the decision to continue that stage."),
             ("\uE769", "Paused", "A workflow was paused before the next dispatch.",
-                "Resume returns it to its previous stage. Pause all controls dispatch across workflows."),
+                "Pause and resume are server-side workflow decisions. In-flight ChatGPT replies can finish."),
             ("\uE777", "Recovering", "A prompt, chat, or ownership claim needs reconciliation.",
-                "Verify what happened before resuming. Keep the saved evidence if delivery is uncertain."),
+                "The server keeps uncertain evidence and authorizes any next action. Do not resend manually."),
             ("\uE71A", "Cancelled or failed", "The workflow was stopped or ended unsuccessfully.",
                 "Inspect the recorded state and errors in Dashboard.")
         })
@@ -118,8 +118,8 @@ public partial class MainWindow
 
         var tips = Stack(
             WorkflowHelpTip("Track progress", "Open Dashboard to see the workflow, task list, percentage, agent states, and cleanup status."),
-            WorkflowHelpTip("Pause or recover", "Use Pause all to stop new dispatch. Running replies can finish. Use recovery controls to inspect an uncertain send or open a draft with saved context."),
-            WorkflowHelpTip("Check a stalled handoff", "Check the server and Chrome pairing, ChatGPT site access, and the registered chat title. If Desktop asks for an exact title, use the title shown in the status message."));
+            WorkflowHelpTip("Control or recover", "Use the local server dashboard for workflow decisions and recovery. Desktop carries out only server-authorized chat actions."),
+            WorkflowHelpTip("Check a stalled handoff", "Check the server, Chrome pairing, ChatGPT site access, and the registered chat identity. Keep any existing draft intact while the server reconciles an uncertain action."));
         DashboardSection(target, "\uE897", "Tracking and recovery", tips, DashboardAction("Open Dashboard", "\uE80F", () => Show("Dashboard")));
     }
 

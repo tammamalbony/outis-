@@ -3,7 +3,7 @@ import {fingerprint} from './v2-worker-executor';
 import {localMcpTokenKey} from './local-mcp-client';
 import {exactConversation} from './v2-worker-executor';
 import {promptContentForRecord,requireMatchingPrompt} from './v2-prompt-recovery';
-import type {CleanupCommand,CleanupOutcome,ClientIdentity,PromptCommand,RawCapture,RecoveryObservation,ResponseReceipt,SubmissionEvidence,WorkerServerPort,WorkflowView} from './v2-worker-port';
+import type {CleanupCommand,CleanupOutcome,ClientIdentity,PromptCommand,RawCapture,RecoveryObservation,ResponseReceipt,SubmissionEvidence,WorkerServerPort} from './v2-worker-port';
 const base='http://127.0.0.1:8765/api/v2/';
 const credentialKey='agentsync.v2.credential';
 const mutationPrefix='agentsync.v2.mutation.';
@@ -145,21 +145,11 @@ export const v2HttpPort:WorkerServerPort={
     return {clientId:saved.clientId,installationId};
   },
   async heartbeat(client){const c=await credential(client);const result=await request('heartbeat',{},c.token);if(result.clientId!==c.clientId)throw new Error('V2 heartbeat identity mismatch.');},
-  async uploadTodo(client,input){const c=await credential(client);const result=await createMutation(c,'upload',input.requestId,{idempotencyKey:input.requestId,todo:{name:input.name,content:input.content},repository:input.repository,
-    baseBranch:input.baseBranch,instructions:input.instructions,policy:{requirements:input.requirements,preferences:input.preferences,permissions:input.permissions,
-      mergePolicy:input.mergePolicy,cleanupPolicy:input.cleanupPolicy,...(input.chromeProfile?{chromeProfile:input.chromeProfile}:{})}});return {workflowId:string(result.workflowId),duplicate:result.duplicate===true};},
-  async listWorkflows(client){const c=await credential(client),result=await request('workflows',{},c.token);return array(result.workflows).map((value):WorkflowView=>{
-    const w=object(value),workflowId=string(w.workflowId);
-    const chats=array(w.chats??[]).map(object).map(chat=>({
-      conversationId:string(chat.conversationId),slot:string(chat.slot),url:string(chat.url)}));
-    return {workflowId,chats,coordinatorReplies:array(w.coordinatorReplies??[]).map(object).map(r=>({reportId:string(r.reportId),summary:string(r.summary)})),...(w.a0Handoff?{a0Handoff:object(w.a0Handoff)}:{}),name:typeof w.name==='string'?w.name:string(w.repository),state:string(w.state),stateVersion:version(w.version),
-      ...(typeof w.activeTaskId==='string'?{activeTaskId:w.activeTaskId}:{}),...(typeof w.taskCount==='number'?{taskCount:version(w.taskCount)}:{}),
-      ...(typeof w.completedTaskCount==='number'?{completedTaskCount:version(w.completedTaskCount)}:{}),
-      ...(typeof w.progressPercent==='number'?{progressPercent:version(w.progressPercent)}:{})};});},
-  async poll(client){
-    const c=await credential(client);const result=await request('commands',{limit:10},c.token),commands:PromptCommand[]=[];
+  async poll(client,activeConversationIds){
+    const c=await credential(client);const queue={limit:10,activeConversationIds:[...activeConversationIds]};
+    const result=await request('commands',queue,c.token),commands:PromptCommand[]=[];
     const commandRows=array(result.commands).map(object),seen=new Set(commandRows.map(r=>r.commandId));
-    const history=await request('commands',{limit:10,includeAcknowledged:true},c.token);
+    const history=await request('commands',{...queue,includeAcknowledged:true},c.token);
     for(const raw of array(history.commands)){const row=object(raw);
       if(row.kind==='WORKER_DECISION'&&row.acknowledged!==true&&!seen.has(String(row.commandId))){commandRows.push(row);seen.add(String(row.commandId));}}
     for(const raw of commandRows){
@@ -167,7 +157,7 @@ export const v2HttpPort:WorkerServerPort={
       if(isA0&&row.reclaimable===true){
         const key=string(row.commandId)+':claim:'+version(payload.ownershipEpoch);
         await mutate(c,'claim_initialization',key,{workflowId:string(row.workflowId),commandId:string(row.commandId),idempotencyKey:key});
-        const updated=await request('commands',{limit:10},c.token);
+        const updated=await request('commands',queue,c.token);
         const claimed=array(updated.commands).map(object).find(item=>item.commandId===row.commandId);
         if(!claimed)continue;
         row=claimed;payload=object(row.payload);

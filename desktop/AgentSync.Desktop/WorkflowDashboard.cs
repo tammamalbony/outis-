@@ -12,24 +12,16 @@ public partial class MainWindow
     private WorkflowV2Client? workflowClient;
     private string? workflowClientOrigin;
     private readonly DispatcherTimer workflowTimer = new() { Interval = TimeSpan.FromSeconds(15) };
+    private readonly DispatcherTimer detectorTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private bool detectorReportBusy;
     private readonly CancellationTokenSource workflowShutdown = new();
     private bool workflowBusy;
-    private bool dispatchPauseBusy;
-    private TextBlock? dispatchPauseStatus;
     private readonly HashSet<string> automaticPlanningAttempts = [];
     private readonly HashSet<string> chatGptLaunchAttempts = [];
-    private bool workflowTestVisible;
-    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible;
+    private bool WorkflowDashboardVisible => current == "Dashboard";
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;
-    private string? monitoredWorkflow;
-    private long? monitoredVersion;
-    private DateTimeOffset monitoredSince;
-    private bool inactivityInspected;
-    private string? inactivityNotice;
-    private bool pendingWorkflowControl;
-    private Button? reconcileWorkflowControl;
     private TextBlock? workflowState;
     private ComboBox? workflowSelector;
     private TextBox? workflowDetail;
@@ -41,12 +33,6 @@ public partial class MainWindow
     private bool workflowOverviewBusy;
     private readonly HashSet<string> expandedWorkflowStatus = [];
     private TextBox? workflowCommands;
-    private Button? runWorkflowCommand;
-    private Button? deleteWorkflow;
-    private Button? runA0ActiveTask;
-    private Button? reviewA0Round;
-    private Button? runA0Closeout;
-    private readonly List<Button> workflowActions = new();
     private bool updatingWorkflowSelector;
 
     private void InitializeWorkflowDashboard()
@@ -55,14 +41,18 @@ public partial class MainWindow
         {
             await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest());
         };
+        detectorTimer.Tick += async (_, _) => await ReportDesktopDetectorsAsync();
         Loaded += async (_, _) =>
         {
             workflowTimer.Start();
             await RefreshWorkflowsAsync(false);
+            detectorTimer.Start();
+            await ReportDesktopDetectorsAsync();
         };
         Closed += (_, _) =>
         {
             workflowTimer.Stop();
+            detectorTimer.Stop();
             workflowShutdown.Cancel();
             workflowClient?.Dispose();
         };
@@ -86,16 +76,12 @@ public partial class MainWindow
     private void ShowWorkflowDashboard(Panel? target = null)
     {
         target ??= Page;
-        workflowActions.Clear();
         workflowState = Text("Connecting to the server…", 13, Ink, true);
-        dispatchPauseStatus = Text("Checking dispatch status…", 13, Muted);
         var connection = new WrapPanel { Margin = new Thickness(0, 10, 0, 6) };
         connection.Children.Add(DashboardStatus("\uE968", "Server", workflowState));
-        connection.Children.Add(DashboardStatus("\uE768", "Dispatch", dispatchPauseStatus));
+        connection.Children.Add(Text("Workflow decisions and recovery are managed from the server dashboard.", 12, Muted));
         DashboardSection(target, "\uE80F", "Workflow dashboard", connection,
-            DashboardAction("Refresh", "\uE72C", async () => await RefreshWorkflowsAsync(true)),
-            DashboardAction("Pause all", "\uE769", async () => await SetGlobalDispatchPauseAsync(true)),
-            DashboardAction("Resume all", "\uE768", async () => await SetGlobalDispatchPauseAsync(false), true));
+            DashboardAction("Refresh", "\uE72C", async () => await RefreshWorkflowsAsync(true)));
 
         workflowOverview = new StackPanel();
         workflowOverview.Children.Add(Text("Waiting for workflow status…", 13, Muted));
@@ -108,32 +94,8 @@ public partial class MainWindow
             if (updatingWorkflowSelector) return;
             selectedWorkflowId = (workflowSelector.SelectedItem as WorkflowChoice)?.Id;
             selectedWorkflowVersion = null;
-            SetWorkflowActions(false);
             await RefreshWorkflowsAsync(true);
         };
-        var buttons = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        foreach (var (label, operation, icon) in new[] { ("Pause", "PAUSE", "\uE769"), ("Resume", "RESUME", "\uE768"),
-            ("Stop", "STOP", "\uE71A"), ("Recover", "RECOVER", "\uE777") })
-        {
-            var button = DashboardAction(label, icon, async () => await ControlSelectedWorkflowAsync(operation));
-            button.Margin = new Thickness(0, 4, 6, 0);
-            button.Tag = operation;
-            if (operation == "RECOVER") button.ToolTip = "Move this workflow into recovery. Reconcile uncertain prompts before resuming.";
-            workflowActions.Add(button);
-            buttons.Children.Add(button);
-        }
-        deleteWorkflow = DashboardAction("Delete workflow", "\uE74D", async () => await DeleteSelectedWorkflowAsync());
-        deleteWorkflow.ToolTip = "Delete a queued or ended workflow from the server.";
-        buttons.Children.Add(deleteWorkflow);
-        var advancedActions = new WrapPanel();
-        runA0ActiveTask = DashboardAction("Plan active task", "\uE9D5", async () => await RunSelectedA0ActiveTaskAsync());
-        reviewA0Round = DashboardAction("Review round", "\uE8F1", async () => await ReviewSelectedA0RoundAsync());
-        runA0Closeout = DashboardAction("Repository closeout", "\uE8F4", async () => await RunSelectedA0CloseoutAsync());
-        reconcileWorkflowControl = DashboardAction("Reconcile control", "\uE895", async () => await RetrySelectedControlAsync());
-        advancedActions.Children.Add(runA0ActiveTask);
-        advancedActions.Children.Add(reviewA0Round);
-        advancedActions.Children.Add(runA0Closeout);
-        advancedActions.Children.Add(reconcileWorkflowControl);
         workflowDetail = Input("", "Server workflow status", true);
         workflowDetail.IsReadOnly = true;
         workflowDetail.MaxHeight = 400;
@@ -143,57 +105,27 @@ public partial class MainWindow
         workflowStepDetails = new StackPanel();
         workflowStepDetails.Children.Add(Text("Waiting for a workflow snapshot…", 13, Muted));
         workflowRunnerStatus = Text("Runner update: none yet.", 13, Muted);
-        var recovery = new WrapPanel();
-        recovery.Children.Add(DashboardAction("Inspect existing coordinator", "\uE8B6", async () => await InspectExistingCoordinatorAsync()));
-        recovery.Children.Add(DashboardAction("Copy recovery", "\uE8C8", async () => await RecoverCoordinatorAsync(false)));
-        recovery.Children.Add(DashboardAction("Open recovery draft", "\uE8A7", async () => await RecoverCoordinatorAsync(true)));
-        recovery.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
+        var details = new WrapPanel();
+        details.Children.Add(DashboardAction("Copy server status", "\uE8C8", () => Copy(workflowDetail.Text, "Copied current server snapshot.")));
         DashboardSection(target, "\uE8A9", "Selected workflow",
-            Stack(workflowSelector, buttons, workflowTracking, DashboardExpander("Current step details", Stack(workflowRunnerStatus, workflowStepDetails)), DashboardExpander("Advanced controls", advancedActions),
-                DashboardExpander("Recovery and server details", Stack(recovery, workflowDetail))));
+            Stack(workflowSelector, workflowTracking, DashboardExpander("Current step details", Stack(workflowRunnerStatus, workflowStepDetails)),
+                DashboardExpander("Server details", Stack(details, workflowDetail))));
 
         workflowCommands = Input("", "Pending command metadata", true);
         workflowCommands.IsReadOnly = true;
         workflowCommands.MaxHeight = 200;
-        runWorkflowCommand = DashboardAction("Run queued action", "\uE768", async () => await RunSelectedProductionCommandAsync());
         DashboardSection(target, "\uE8EF", "Command queue",
-            DashboardExpander("Show pending commands", workflowCommands), runWorkflowCommand);
-        SetWorkflowActions(false);
+            DashboardExpander("Show pending commands", workflowCommands));
         _ = RefreshWorkflowsAsync(true);
     }
 
     private sealed record WorkflowChoice(string Id, string Label);
-
-    private void SetWorkflowActions(bool enabled)
-    {
-        if (deleteWorkflow is not null)
-            deleteWorkflow.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl &&
-                selectedWorkflowState is ("QUEUED" or "COMPLETED" or "FAILED" or "CANCELLED");
-        foreach (var button in workflowActions)
-            button.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && ((string)button.Tag switch
-            {
-                "PAUSE" => selectedWorkflowState is "PREPARING_TASK_LIST" or "TASK_LIST_READY" or "INITIALIZING_A0" or "REPOSITORY_PREFLIGHT" or "EXECUTING_TASKS",
-                "RESUME" => selectedWorkflowState is "PAUSED" or "RECOVERING",
-                "STOP" => selectedWorkflowState is not null and not ("COMPLETED" or "CANCELLED" or "FAILED"),
-                "RECOVER" => selectedWorkflowState is "PREPARING_TASK_LIST" or "INITIALIZING_A0" or "REPOSITORY_PREFLIGHT" or "EXECUTING_TASKS" or "REPOSITORY_CLOSEOUT",
-                _ => false
-            });
-        if (reconcileWorkflowControl is not null)
-            reconcileWorkflowControl.IsEnabled = enabled && !workflowBusy && pendingWorkflowControl;
-        if (runA0ActiveTask is not null)
-            runA0ActiveTask.IsEnabled = enabled && !workflowBusy && selectedWorkflowState == "EXECUTING_TASKS";
-        if (reviewA0Round is not null)
-            reviewA0Round.IsEnabled = enabled && !workflowBusy && selectedWorkflowState == "EXECUTING_TASKS";
-        if (runA0Closeout is not null)
-            runA0Closeout.IsEnabled = enabled && !workflowBusy && !pendingWorkflowControl && selectedWorkflowState == "REPOSITORY_CLOSEOUT";
-    }
 
     private async Task<bool> RunWorkflowActionAsync(Func<WorkflowV2Client, Task> action, bool quiet = false)
     {
         if (workflowBusy || openingChat || workflowShutdown.IsCancellationRequested) return false;
         workflowBusy = true;
         if (workflowSelector is not null) workflowSelector.IsEnabled = false;
-        SetWorkflowActions(false);
         try { await action(GetWorkflowClient()); return true; }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
@@ -206,7 +138,6 @@ public partial class MainWindow
         {
             workflowBusy = false;
             if (workflowSelector is not null) workflowSelector.IsEnabled = true;
-            SetWorkflowActions(false);
         }
     }
 
@@ -215,28 +146,16 @@ public partial class MainWindow
         if (workflowBusy || workflowShutdown.IsCancellationRequested) return;
         selectedWorkflowVersion = null;
         selectedWorkflowState = null;
-        pendingWorkflowControl = false;
         if (WorkflowDashboardVisible && workflowState is not null) workflowState.Text = "Refreshing server state…";
         var refreshed = await RunWorkflowActionAsync(async client =>
         {
             await client.EnsureRegisteredAsync(workflowShutdown.Token);
             await client.HeartbeatAsync(workflowShutdown.Token);
-            try
-            {
-                var observation = await Task.Run(() => DesktopChatObservation.FromSignals(DesktopChatAdapter.Observe(), DesktopChatAdapter.ReadCurrentComposer()), workflowShutdown.Token);
-                await client.ReportDetectorsAsync(observation, workflowShutdown.Token);
-            }
-            catch (Exception error) when (error is IOException or HttpRequestException or JsonException or InvalidOperationException)
-            {
-                // Detector telemetry is optional and must not interrupt workflow processing.
-            }
             var pending = await client.CommandsAsync(workflowShutdown.Token);
             if (!pending.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
                 throw new IOException("Command list contract unavailable.");
-            if (WorkflowDashboardVisible && dispatchPauseStatus is not null)
-                dispatchPauseStatus.Text = IsTrue(pending, "dispatchPaused") ? "All workflow dispatch paused" : "Workflow dispatch enabled";
             _ = RefreshWorkflowOverviewAsync();
-            if (!dispatchPauseBusy && await TryStartCoordinatorAsync(client, commands))
+            if (await TryStartCoordinatorAsync(client, commands))
             {
                 pending = await client.CommandsAsync(workflowShutdown.Token);
                 commands = pending.GetProperty("commands");
@@ -280,54 +199,11 @@ public partial class MainWindow
                     v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var version) && version >= 0)
                     selectedWorkflowVersion = version;
                 selectedWorkflowState = WorkflowV2Client.RequiredString(snapshot, "state");
-                pendingWorkflowControl = client.ReadPendingControl(idSelected) is not null;
                 workflowTracking!.Text = FormatWorkflowTracking(idSelected, snapshot);
                 var signals = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
                 if (!WorkflowDashboardVisible || selectedWorkflowId != idSelected) return;
                 if (workflowStepDetails is not null) ShowStepDetails(WorkflowStepDetails.Describe(snapshot, commands, signals, openingChat), DateTimeOffset.Now);
-                if (monitoredWorkflow != idSelected || monitoredVersion != selectedWorkflowVersion)
-                {
-                    monitoredWorkflow = idSelected;
-                    monitoredVersion = selectedWorkflowVersion;
-                    monitoredSince = DateTimeOffset.UtcNow;
-                    inactivityInspected = false;
-                    inactivityNotice = null;
-                }
-                else if (!inactivityInspected && selectedWorkflowVersion.HasValue &&
-                    selectedWorkflowState == "PREPARING_TASK_LIST" && !IsTrue(pending, "dispatchPaused") &&
-                    !pendingWorkflowControl && DateTimeOffset.UtcNow - monitoredSince >= TimeSpan.FromSeconds(30))
-                {
-                    inactivityInspected = true;
-                    var planning = snapshot.TryGetProperty("agentTracking", out var tracking) && tracking.ValueKind == JsonValueKind.Array
-                        ? tracking.EnumerateArray().FirstOrDefault(agent => ReadText(agent, "slot") == "PLANNING") : default;
-                    var promptState = ReadText(planning, "promptState");
-                    var observed = await Task.Run(DesktopChatAdapter.Observe, workflowShutdown.Token);
-                    if (promptState == "PREPARED")
-                    {
-                        inactivityNotice = "Coordinator initialization is prepared but not recorded as sent. Preserve any existing draft, open a fresh empty Codex chat, then use Run queued action. Do not send the prompt manually.";
-                    }
-                    else if (observed.Window != "Detected" || observed.Controls.GetValueOrDefault("Stop") != "Not detected")
-                    {
-                        inactivityNotice = "Inactivity check: ChatGPT is generating or unavailable; waiting without sending.";
-                        inactivityInspected = false;
-                        monitoredSince = DateTimeOffset.UtcNow;
-                    }
-                    else
-                    {
-                        try
-                        {
-                            var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
-                            await runner.InspectCoordinatorRecoveryAsync(idSelected);
-                            inactivityNotice = "Inactivity check: submitted message and reply verified. Ownership reconciliation is required; no prompt was resent.";
-                        }
-                        catch (Exception error) when (error is IOException or InvalidOperationException or JsonException)
-                        {
-                            inactivityNotice = "Inactivity check paused: " + error.Message;
-                        }
-                    }
-                }
-                if (inactivityNotice is not null) workflowTracking.Text += "\n" + inactivityNotice;
-                workflowDetail.Text = (pendingWorkflowControl ? "Unresolved control request. Reconcile before issuing another.\n" : "") + JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
+                workflowDetail.Text = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             }
             // Show metadata only; prompt bodies and TODO contents are not displayed in the queue.
             workflowCommands!.Text = JsonSerializer.Serialize(commands.EnumerateArray().Select(command =>
@@ -344,130 +220,30 @@ public partial class MainWindow
                 if (workflowState is not null) workflowState.Text = "Unavailable · snapshots may be stale";
                 if (workflowStepDetails is not null) ShowStepDetails("Attention: Status unavailable. Refresh before relying on step details.");
             }
-            SetWorkflowActions(refreshed && selectedWorkflowVersion.HasValue);
         }
     }
 
-    private async Task SetGlobalDispatchPauseAsync(bool paused)
+    private async Task ReportDesktopDetectorsAsync()
     {
-        if (dispatchPauseBusy || workflowShutdown.IsCancellationRequested) return;
-        dispatchPauseBusy = true;
+        if (detectorReportBusy || workflowShutdown.IsCancellationRequested || workflowClient is not { Registered: true } client) return;
+        detectorReportBusy = true;
         try
         {
-            var client = GetWorkflowClient();
-            if (!client.Registered && workflowBusy) return;
-            await client.EnsureRegisteredAsync(workflowShutdown.Token);
-            await client.CallAsync("dispatch_pause", new { paused }, workflowShutdown.Token);
-            if (!paused) automaticPlanningAttempts.Clear();
-            if (dispatchPauseStatus is not null)
-                dispatchPauseStatus.Text = paused ? "All workflow dispatch paused" : "Workflow dispatch enabled";
-            Feedback.Text = paused ? "All new workflow dispatch paused." : "Workflow dispatch resumed.";
+            var observation = await Task.Run(() => DesktopChatObservation.FromSignals(DesktopChatAdapter.Observe(), DesktopChatAdapter.ReadCurrentComposer()), workflowShutdown.Token);
+            await client.ReportDetectorsAsync(observation, workflowShutdown.Token);
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (Exception error) when (error is IOException or HttpRequestException or JsonException or InvalidOperationException or TaskCanceledException)
         {
-            if (!workflowShutdown.IsCancellationRequested)
-                Feedback.Text = $"Could not change dispatch status ({error.GetType().Name}).";
+            // Detector telemetry is optional; the server dashboard marks old reports stale.
         }
-        finally { dispatchPauseBusy = false; }
-        await RefreshWorkflowsAsync(true);
+        finally { detectorReportBusy = false; }
     }
 
-    private async Task InspectExistingCoordinatorAsync()
-    {
-        if (selectedWorkflowId is not { } workflowId) return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            if (openingChat) throw new IOException("Another chat operation is active.");
-            openingChat = true;
-            try
-            {
-                var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
-                var inspection = await runner.InspectCoordinatorRecoveryAsync(workflowId);
-                Copy(inspection, "Coordinator inspection copied. Ownership recovery is still required.");
-            }
-            finally { openingChat = false; }
-        });
-    }
 
-    private async Task RecoverCoordinatorAsync(bool draft)
-    {
-        if (selectedWorkflowId is not { } workflowId) return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            openingChat = draft;
-            try
-            {
-                var runner = new ProductionConversationRunner(client, _ => Task.CompletedTask, workflowShutdown.Token);
-                var recovery = await runner.BuildCoordinatorRecoveryAsync(workflowId);
-                Copy(recovery, "Coordinator recovery context copied.");
-                if (!draft) return;
-                var opened = await Task.Run(DesktopChatAdapter.OpenNewChat, workflowShutdown.Token);
-                if (!opened.StartsWith("New Chat requested", StringComparison.Ordinal))
-                {
-                    Feedback.Text = opened + " Recovery context is on the clipboard.";
-                    return;
-                }
-                var check = await DesktopChatService.Check(() => DesktopChatService.CheckNewView(requireKnownWorkspace: false),
-                    TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, workflowShutdown.Token);
-                if (check is not { Ready: true })
-                {
-                    Feedback.Text = "Fresh composer could not be verified. Recovery context is on the clipboard.";
-                    return;
-                }
-                var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(recovery, false), workflowShutdown.Token);
-                Feedback.Text = entered.Supported ? "Coordinator recovery draft is ready." : entered.Detail;
-            }
-            finally { if (draft) openingChat = false; }
-        });
-    }
 
-    private async Task DeleteSelectedWorkflowAsync()
-    {
-        if (workflowBusy || selectedWorkflowId is not { } id || selectedWorkflowVersion is not { } version) return;
-        var label = (workflowSelector?.SelectedItem as WorkflowChoice)?.Label ?? id;
-        if (MessageBox.Show(this, $"Permanently delete “{label}” (workflow {id}) and its server history? ChatGPT conversations and GitHub work are kept.",
-            "Delete workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            var result = await client.CallAsync("delete_workflow", new
-            {
-                workflowId = id, expectedVersion = version, idempotencyKey = Guid.NewGuid().ToString("N")
-            }, workflowShutdown.Token);
-            if (!IsTrue(result, "deleted")) throw new IOException("The server did not confirm deletion.");
-            selectedWorkflowId = null;
-            expandedWorkflowStatus.Remove(id);
-            Feedback.Text = "Workflow deleted.";
-        });
-        await RefreshWorkflowsAsync(true);
-    }
 
-    private async Task ControlSelectedWorkflowAsync(string action)
-    {
-        if (workflowBusy || selectedWorkflowId is not { } id || selectedWorkflowVersion is not { } version) return;
-        if (action == "STOP" && MessageBox.Show(this, "Stop only this workflow? In-flight and uncertain work remain recorded.",
-            "Stop workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        if (action == "RECOVER" && MessageBox.Show(this,
-            "Move this workflow into RECOVERING? This does not resend prompts or clear uncertainty. Inspect and reconcile every pending prompt, then use Resume only after the server confirms recovery prerequisites.",
-            "Recover workflow", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        selectedWorkflowVersion = null;
-        await RunWorkflowActionAsync(async client =>
-        {
-            await client.ControlAsync(id, action, version, workflowShutdown.Token);
-            Feedback.Text = $"{action} accepted by server. Refreshing state.";
-        });
-        await RefreshWorkflowsAsync(true);
-    }
-    private async Task RetrySelectedControlAsync()
-    {
-        if (workflowBusy || selectedWorkflowId is not { } id || !pendingWorkflowControl) return;
-        selectedWorkflowVersion = null;
-        await RunWorkflowActionAsync(async client =>
-        {
-            await client.RetryControlAsync(id, workflowShutdown.Token);
-            Feedback.Text = "Pending control acknowledged by server.";
-        });
-        await RefreshWorkflowsAsync(true);
-    }
+
+
 
     private async Task RefreshWorkflowOverviewAsync()
     {
@@ -600,33 +376,6 @@ public partial class MainWindow
         return string.Join(Environment.NewLine, lines);
     }
 
-    private async Task RunSelectedProductionCommandAsync()
-    {
-        if (workflowBusy || selectedWorkflowId is not { } selected) return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            var queued = await client.CommandsAsync(workflowShutdown.Token);
-            if (!queued.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
-                throw new IOException("Command list contract unavailable.");
-            var command = commands.EnumerateArray().FirstOrDefault(item =>
-                item.TryGetProperty("workflowId", out var workflow) && workflow.ValueKind == JsonValueKind.String && workflow.GetString() == selected &&
-                (item.TryGetProperty("dispatchAllowed", out var allowed) && allowed.ValueKind == JsonValueKind.True ||
-                 item.TryGetProperty("reclaimable", out var reclaimable) && reclaimable.ValueKind == JsonValueKind.True));
-            if (command.ValueKind != JsonValueKind.Object)
-            {
-                Feedback.Text = "No dispatchable Desktop planning, A0, or archive command is available.";
-                return;
-            }
-            if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION" or "DESKTOP_A0_PLAN" or "DESKTOP_A0_REVIEW" or "DESKTOP_A0_CLOSEOUT"))
-            {
-                Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
-                return;
-            }
-            await RunProductionCommandAsync(client, command);
-        });
-        await RefreshWorkflowsAsync(true);
-    }
 
     private async Task<bool> TryStartCoordinatorAsync(WorkflowV2Client client, JsonElement commands)
     {
@@ -701,61 +450,7 @@ public partial class MainWindow
         finally { openingChat = false; }
     }
 
-    private async Task RunSelectedA0ActiveTaskAsync()
-    {
-        if (workflowBusy || selectedWorkflowId is not { } selected || selectedWorkflowState != "EXECUTING_TASKS") return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            var runner = new ProductionConversationRunner(client, async status =>
-            {
-                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
-                await Task.CompletedTask;
-            }, workflowShutdown.Token);
-            try { await runner.RunA0ActiveTaskPlanAsync(selected); }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                Feedback.Text = $"A0 paused safely: {error.Message}";
-            }
-        });
-        await RefreshWorkflowsAsync(true);
-    }
 
-    private async Task RunSelectedA0CloseoutAsync()
-    {
-        if (workflowBusy || pendingWorkflowControl || selectedWorkflowId is not { } selected ||
-            selectedWorkflowState != "REPOSITORY_CLOSEOUT") return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            var runner = new ProductionConversationRunner(client, status =>
-            {
-                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
-                return Task.CompletedTask;
-            }, workflowShutdown.Token);
-            try { await runner.RunA0RepositoryCloseoutAsync(selected); }
-            catch (Exception error) when (error is IOException or JsonException)
-            {
-                Feedback.Text = $"A0 closeout paused: {error.Message}";
-            }
-        });
-        await RefreshWorkflowsAsync(true);
-    }
 
-    private async Task ReviewSelectedA0RoundAsync()
-    {
-        if (workflowBusy || selectedWorkflowId is not { } selected || selectedWorkflowState != "EXECUTING_TASKS") return;
-        await RunWorkflowActionAsync(async client =>
-        {
-            var runner = new ProductionConversationRunner(client, async status =>
-            {
-                if (!workflowShutdown.IsCancellationRequested) Feedback.Text = status;
-                await Task.CompletedTask;
-            }, workflowShutdown.Token);
-            try { await runner.RunA0RoundReviewAsync(selected); }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                Feedback.Text = $"A0 review paused safely: {error.Message}";
-            }
-        });
-        await RefreshWorkflowsAsync(true);
-    }
+
 }

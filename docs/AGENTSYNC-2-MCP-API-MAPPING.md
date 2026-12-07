@@ -145,6 +145,14 @@ Mutating operations (except register/heartbeat) deduplicate per client/operation
 - Planning and captured execution-stage blockers are supported with options/recommendation/consequences exposed through Desktop status/workflows/commands. Execution blockers require exact owner/epoch and assigned execution correlation; worker reports with unresolved blockers remain blocked rather than silently successful. STATUS_REQUEST/STATUS_RESPONSE, client ROUND_RESULT and other unimplemented protocol operations fail closed. Server does not verify external UI exactly-once behavior, actual GitHub actions or external evidence truth.
 - No branch merging, release packaging, production database use or changes outside Agent 1 owned paths. Shared contracts/checklist unchanged.
 
+## Server-directed client execution update — 2026-12-07
+
+The authenticated `POST /api/v2/commands` operation now accepts optional `activeConversationIds` (up to five unique conversation IDs) alongside `limit` (1–10). The server prioritizes those conversations when choosing eligible commands, applies its client-kind capacity (one Desktop command and two Chrome commands per poll), and returns at most one command per conversation. Chrome supplies IDs only from its interruption journal; it no longer sorts, prioritizes, or slices the workflow queue locally. `EXECUTION_DECISION` is marked for automatic Desktop dispatch after the server records the user choice.
+
+The local dashboard exposes `GET /api/workflow-test/detectors/events` as a same-origin Server-Sent Events stream. Each `detectors` event contains the same `{detectors:[{clientId,kind,observedAt,state}]}` snapshot as the JSON detector route. Desktop reports detector snapshots every two seconds; Chrome reports on server synchronization and active ChatGPT tab changes. The dashboard renders the stream without five-second detector polling.
+
+Workflow controls and TODO intake have moved out of the Desktop and Chrome panels into the local server dashboard. Those clients retain command execution and chat evidence capture. Desktop's production runner still performs the UI steps needed for an assigned prompt locally; per-step server commands and a live joint restart run remain follow-up work.
+
 ### Checks at checkpoint
 - Remote branch compared against exact main baseline; changed paths restricted to Agent 1.
 - In isolated Python SQLite fixture, all 27 DDL statements extracted from orchestrator.py were applied twice, creating 25 v2 tables and two indexes; original legacy row and PRAGMA user_version=42 preserved; integrity_check returned ok. This is a DDL smoke check, not execution of the server migration function.

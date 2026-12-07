@@ -59,7 +59,6 @@ public partial class MainWindow : Window
     {
         chatAutoRun?.Cancel();
         current = name;
-        workflowTestVisible = false;
         repositoryTestVisible = false;
         updateTestStatus = null;
         updateTestOptions = null;
