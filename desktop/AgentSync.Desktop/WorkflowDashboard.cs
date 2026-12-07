@@ -618,7 +618,7 @@ public partial class MainWindow
                 return;
             }
             if (command.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String &&
-                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION"))
+                kind.GetString() is not ("PREPARE_TASK_LIST" or "COORDINATOR_REPOSITORY_SETUP" or "COORDINATOR_A0_REPORT" or "PLANNING_DECISION" or "USER_DECISION_REQUIRED" or "EXECUTION_DECISION" or "INITIALIZE_A0" or "CLEANUP_CONVERSATION" or "DESKTOP_A0_PLAN"))
             {
                 Feedback.Text = "This Desktop runner does not own the queued command. It was left unacknowledged.";
                 return;
@@ -632,7 +632,7 @@ public partial class MainWindow
     {
         var command = commands.EnumerateArray().FirstOrDefault(item =>
             IsTrue(item, "automaticDispatch") &&
-            ReadText(item, "commandId") is { } id && !automaticPlanningAttempts.Contains(id) &&
+            ReadText(item, "commandId") is not null && !automaticPlanningAttempts.Contains(AutomaticAttemptKey(item)) &&
             (IsTrue(item, "dispatchAllowed") || IsTrue(item, "reclaimable")));
         if (command.ValueKind != JsonValueKind.Object || openingChat || workflowShutdown.IsCancellationRequested)
             return false;
@@ -646,9 +646,17 @@ public partial class MainWindow
         }
         if (openingChat || workflowShutdown.IsCancellationRequested) return false;
 
-        automaticPlanningAttempts.Add(commandId);
+        automaticPlanningAttempts.Add(AutomaticAttemptKey(command));
         await RunProductionCommandAsync(client, command);
         return true;
+    }
+
+    private static string AutomaticAttemptKey(JsonElement command)
+    {
+        var id = WorkflowV2Client.RequiredString(command, "commandId");
+        return command.TryGetProperty("payload", out var payload) && payload.ValueKind == JsonValueKind.Object &&
+            payload.TryGetProperty("dispatchAttempt", out var attempt) && attempt.TryGetInt32(out var number)
+            ? $"{id}:{number}" : id;
     }
 
     private static bool IsTrue(JsonElement value, string property) =>

@@ -1140,6 +1140,30 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(repeated["roundId"], result["roundId"])
         self.assertEqual(self.status(wid)["roundId"], result["roundId"])
 
+    def test_dashboard_queues_desktop_a0_plan_and_rearms_safe_retry(self):
+        wid, _, _, task = self.prepare_two_tasks()
+        view = next(item for item in v2.dashboard_workflows(self.path) if item["workflowId"] == wid)
+        self.assertTrue(view["canQueueDesktopA0Plan"])
+        request = {"workflowId": wid, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
+        result = v2.dashboard_queue_a0_plan(self.path, request)
+        self.assertEqual(v2.dashboard_queue_a0_plan(self.path, request), result)
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == result["commandId"])
+        self.assertEqual(command["kind"], "DESKTOP_A0_PLAN")
+        self.assertEqual(command["payload"]["taskId"], task["taskId"])
+        self.assertTrue(command["dispatchAllowed"] and command["automaticDispatch"])
+        self.assertEqual(command["payload"]["dispatchAttempt"], 1)
+        retry = v2.dashboard_queue_a0_plan(self.path, {**request, "idempotencyKey": self.key()})
+        self.assertTrue(retry["alreadyQueued"])
+        self.assertEqual(retry["commandId"], result["commandId"])
+        command = next(item for item in self.call(self.desktop, "commands", {})["commands"] if item["commandId"] == result["commandId"])
+        self.assertEqual(command["payload"]["dispatchAttempt"], 2)
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_plan(self.path, {**request, "expectedVersion": request["expectedVersion"] - 1, "idempotencyKey": self.key()})
+        self.mutate(wid, "control", action="PAUSE")
+        with self.assertRaises(v2.Rejected):
+            v2.dashboard_queue_a0_plan(self.path, {**request, "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.assertFalse(any(item["commandId"] == result["commandId"] for item in self.call(self.desktop, "commands", {})["commands"]))
+
     def test_server_rejects_invalid_a0_plan_without_allocating_round(self):
         wid, _, a0, task = self.prepare_two_tasks()
         packet = {"type": "EXECUTION_PLAN", "payload": {"taskId": task["taskId"],

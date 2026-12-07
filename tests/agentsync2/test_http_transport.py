@@ -20,6 +20,17 @@ import orchestrator
 
 
 class HttpTransportTests(unittest.TestCase):
+    def test_a0_plan_route_requires_dashboard_origin(self):
+        url = f"http://127.0.0.1:{self.port}/api/workflows/a0-plan"
+        body = json.dumps({"workflowId": "missing", "expectedVersion": 0, "idempotencyKey": "fixture"}).encode()
+        for origin, expected in ((None, 403), ("https://example.com", 403), (f"http://127.0.0.1:{self.port}", 404)):
+            headers = {"Content-Type": "application/json"}
+            if origin:
+                headers["Origin"] = origin
+            with self.assertRaises(HTTPError) as error:
+                urlopen(Request(url, data=body, headers=headers, method="POST"))
+            self.assertEqual(error.exception.code, expected)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

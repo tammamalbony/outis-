@@ -214,6 +214,22 @@
     setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();void testRefreshDetectors();}},5000);
     testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}
     let decisionInFlight = false;
+    async function queueA0Plan(workflow, card) {
+      if (decisionInFlight) return;
+      decisionInFlight = true;
+      for (const button of card.querySelectorAll("button")) button.disabled = true;
+      try {
+        const response = await fetch("/api/workflows/a0-plan", {method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({workflowId:workflow.workflowId, expectedVersion:workflow.version, idempotencyKey:crypto.randomUUID()})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Planning request rejected.");
+        await refreshWorkflows();
+        document.getElementById("workflowStatus").textContent = "A0 task planning is queued for Desktop.";
+      } catch(error) {
+        document.getElementById("workflowStatus").textContent = `Planning not queued: ${error.message}. Refresh before retrying.`;
+        for (const button of card.querySelectorAll("button")) button.disabled = false;
+      } finally { decisionInFlight = false; }
+    }
     async function controlWorkflow(workflow, action, card) {
       if (decisionInFlight) return;
       decisionInFlight = true;
@@ -278,6 +294,10 @@
             `${agent.slot === "PLANNING" ? "Coordinator" : agent.slot}: ${agent.assignment === "NOT_REQUIRED" ? "Skipped" : agent.outcome ?? agent.promptState ?? agent.state}${agent.connected === false ? " (offline)" : ""}`
           ).join(" · ");
           card.append(heading, metadata, source, coordinator, agents, tasks);
+          if (workflow.canQueueDesktopA0Plan) {
+            const button = document.createElement("button"); button.type="button"; button.className="btn secondary"; button.textContent="Plan active task";
+            button.addEventListener("click",()=>void queueA0Plan(workflow,card)); card.append(button);
+          }
           const controls = [];
           if (["PREPARING_TASK_LIST","TASK_LIST_READY","INITIALIZING_A0","REPOSITORY_PREFLIGHT","EXECUTING_TASKS"].includes(workflow.state)) controls.push(["PAUSE","Pause"]);
           if (["PAUSED","RECOVERING"].includes(workflow.state)) controls.push(["RESUME","Resume"]);

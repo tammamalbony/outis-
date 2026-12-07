@@ -78,6 +78,17 @@ internal sealed class ProductionConversationRunner
         if (!command.TryGetProperty("dispatchAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True)
             throw new IOException("Server did not authorize this command. Refresh; do not act from stale metadata.");
         var kind = WorkflowV2Client.RequiredString(command, "kind");
+        if (kind == "DESKTOP_A0_PLAN")
+        {
+            var planningWorkflowId = WorkflowV2Client.RequiredString(command, "workflowId");
+            var active = await client.ActiveTaskAsync(planningWorkflowId, cancellationToken);
+            if (!active.TryGetProperty("task", out var task) || task.ValueKind != JsonValueKind.Object ||
+                WorkflowV2Client.RequiredString(task, "taskId") != WorkflowV2Client.RequiredString(command.GetProperty("payload"), "taskId"))
+                throw new IOException("Server planning command no longer matches the active task.");
+            await RunA0ActiveTaskPlanAsync(planningWorkflowId);
+            await Acknowledge(command);
+            return;
+        }
         if (kind == "CLEANUP_CONVERSATION")
         {
             await RunArchiveAsync(command);
