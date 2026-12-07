@@ -1702,7 +1702,52 @@ def tracking_view(db, w):
 
 def dashboard_workflows(path):
     with transaction(path) as db:
-        return [tracking_view(db, w) for w in db.execute("SELECT * FROM v2_workflows ORDER BY rowid DESC LIMIT 100")]
+        result = []
+        for w in db.execute("SELECT * FROM v2_workflows ORDER BY rowid DESC LIMIT 100"):
+            item = tracking_view(db, w)
+            blocker = db.execute("SELECT * FROM v2_blockers WHERE workflow_id=? AND decision IS NULL ORDER BY rowid DESC LIMIT 1", (w["id"],)).fetchone()
+            if blocker:
+                item["pendingBlocker"] = blocker_view(db, blocker)
+            result.append(item)
+        return result
+
+
+def dashboard_blocker_decision(path, body):
+    fields(body, ("workflowId", "blockerMessageId", "selectedOptionId", "expectedVersion", "idempotencyKey"))
+    key = string(body["idempotencyKey"], "idempotencyKey")
+    string(body["workflowId"], "workflowId")
+    string(body["blockerMessageId"], "blockerMessageId")
+    string(body["selectedOptionId"], "selectedOptionId")
+    with transaction(path) as db:
+        w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (body["workflowId"],)).fetchone()
+        need(w, "workflowId", "Workflow not found", "NOT_FOUND", 404)
+        desktop = db.execute("SELECT * FROM v2_clients WHERE id=? AND kind='DESKTOP' AND revoked=0", (w["desktop"],)).fetchone()
+        need(desktop, "workflowId", "Assigned Desktop is unavailable", "CONFLICT", 409)
+        operation, fingerprint = "dashboard_blocker_decision", digest(encoded(body))
+        prior = db.execute("SELECT * FROM v2_requests WHERE client_id=? AND operation=? AND key=?", (desktop["id"], operation, key)).fetchone()
+        if prior:
+            need(prior["fingerprint"] == fingerprint, "idempotencyKey", "Key reused for different request", "CONFLICT", 409)
+            return json.loads(prior["result"])
+        blocker = db.execute("SELECT * FROM v2_blockers WHERE id=? AND workflow_id=?", (body["blockerMessageId"], w["id"])).fetchone()
+        need(blocker, "blockerMessageId", "Blocker not found", "NOT_FOUND", 404)
+        if blocker["decision"]:
+            saved = json.loads(blocker["decision"])
+            need(saved["selectedOptionId"] == body["selectedOptionId"], "selectedOptionId", "A different option was already selected", "CONFLICT", 409)
+            result = {"ok": True, "alreadyRecorded": True, "workflowId": w["id"], "state": w["state"]}
+        else:
+            choice = next((option for option in json.loads(blocker["body"])["options"] if option["optionId"] == body["selectedOptionId"]), None)
+            need(choice, "selectedOptionId", "Unknown option", "CONFLICT", 409)
+            mid = uid()
+            db.execute("INSERT INTO v2_reservations VALUES(?,?,?,?)", (mid, w["id"], desktop["id"], "MESSAGE"))
+            payload = {"blockerMessageId": blocker["id"], "selectedOptionId": choice["optionId"], "decision": f"Selected {choice['optionId']}: {choice['label']}"}
+            message = {"schemaVersion": "2.0", "messageId": mid, "workflowId": w["id"], "type": "USER_DECISION",
+                       "actor": {"kind": "DESKTOP", "clientId": desktop["id"]}, "sentAt": now(), "idempotencyKey": key, "payload": payload}
+            result = {"ok": True, **apply_message(db, desktop, {"expectedVersion": body["expectedVersion"], "idempotencyKey": key, "message": message}), "alreadyRecorded": False}
+            for command in db.execute("SELECT id,body FROM v2_commands WHERE workflow_id=? AND kind='USER_DECISION_REQUIRED' AND acked=0", (w["id"],)).fetchall():
+                if json.loads(command["body"]).get("blockerMessageId") == blocker["id"]:
+                    db.execute("UPDATE v2_commands SET acked=1 WHERE id=?", (command["id"],))
+        db.execute("INSERT INTO v2_requests VALUES(?,?,?,?,?)", (desktop["id"], operation, key, fingerprint, encoded(result)))
+        return result
 
 
 def blocker_view(db, blocker):

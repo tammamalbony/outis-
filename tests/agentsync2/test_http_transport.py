@@ -79,6 +79,18 @@ class HttpTransportTests(unittest.TestCase):
         except HTTPError as error:
             return error.code, json.load(error)
 
+    def dashboard_decide(self, body, origin):
+        headers = {"Content-Type": "application/json"}
+        if origin is not None:
+            headers["Origin"] = origin
+        request = Request(f"http://127.0.0.1:{self.port}/api/workflows/blocker-decision",
+                          data=json.dumps(body).encode(), headers=headers, method="POST")
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            return error.code, json.load(error)
+
     def register(self, kind, installation):
         code = orchestrator.issue_enrollment(self.db, kind)
         status, result = self.call("register", {"kind": kind, "installationId": installation, "code": code})
@@ -122,6 +134,43 @@ class HttpTransportTests(unittest.TestCase):
             reports = json.load(response)["detectors"]
         self.assertEqual({row["kind"] for row in reports}, {"DESKTOP", "EXTENSION"})
         self.assertEqual(next(row for row in reports if row["kind"] == "DESKTOP")["state"], state)
+
+    def test_dashboard_records_blocker_choice_once(self):
+        desktop = self.register("DESKTOP", "decision-desktop")
+        extension = self.register("EXTENSION", "decision-extension")
+        status, created = self.call("upload", {"idempotencyKey": "decision-upload", "todo": {"name": "TODO.md", "content": "fixture"},
+            "repository": "example/decision", "baseBranch": "main", "instructions": "", "policy": {}}, extension)
+        self.assertEqual(status, 200)
+        wid = created["workflowId"]
+        blocker = {"question": "Choose approach", "why": "Need a decision", "options": [
+            {"optionId": "one", "label": "One", "consequence": "First"}, {"optionId": "two", "label": "Two", "consequence": "Second"}],
+            "recommendedOptionId": "one", "blockedScope": ["planning"], "partialWork": "MUST_PAUSE"}
+        with orchestrator.transaction(self.db) as db:
+            workflow = db.execute("SELECT * FROM v2_workflows WHERE id=?", (wid,)).fetchone()
+            agent = db.execute("SELECT * FROM v2_agents WHERE workflow_id=? AND slot='PLANNING'", (wid,)).fetchone()
+            chat = db.execute("SELECT * FROM v2_conversations WHERE agent_id=?", (agent["id"],)).fetchone()
+            db.execute("UPDATE v2_workflows SET state='WAITING_FOR_USER',resume_state='PREPARING_TASK_LIST' WHERE id=?", (wid,))
+            db.execute("INSERT INTO v2_blockers VALUES(?,?,?,NULL)", ("fixture-blocker", wid, orchestrator.encoded(blocker)))
+            db.execute("INSERT INTO v2_blocker_context VALUES(?,?,?,?,?,?,?,?,?,0)", ("fixture-blocker", "PLANNING", agent["id"], chat["id"], chat["epoch"], None, None, None, workflow["desktop"]))
+            command = orchestrator.enqueue(db, workflow["desktop"], wid, "USER_DECISION_REQUIRED", {"blockerMessageId": "fixture-blocker"})
+            version = workflow["version"]
+        with urlopen(f"http://127.0.0.1:{self.port}/api/local-workflows") as response:
+            visible = next(w for w in json.load(response)["workflows"] if w["workflowId"] == wid)
+        self.assertEqual(visible["pendingBlocker"]["question"], "Choose approach")
+        request = {"workflowId": wid, "blockerMessageId": "fixture-blocker", "selectedOptionId": "one", "expectedVersion": version, "idempotencyKey": "decision-request"}
+        origin = f"http://127.0.0.1:{self.port}"
+        self.assertEqual(self.dashboard_decide(request, None)[0], 403)
+        self.assertEqual(self.dashboard_decide(request, "https://example.com")[0], 403)
+        self.assertEqual(self.dashboard_decide({**request, "expectedVersion": version + 1}, origin)[0], 409)
+        self.assertEqual(self.dashboard_decide({**request, "selectedOptionId": "missing"}, origin)[0], 409)
+        accepted = self.dashboard_decide(request, origin)
+        self.assertEqual(accepted[0], 200)
+        self.assertEqual(self.dashboard_decide(request, origin), accepted)
+        self.assertTrue(self.dashboard_decide({**request, "idempotencyKey": "retry"}, origin)[1]["alreadyRecorded"])
+        self.assertEqual(self.dashboard_decide({**request, "selectedOptionId": "two", "idempotencyKey": "other"}, origin)[0], 409)
+        self.assertEqual(self.call("status", {"workflowId": wid}, desktop)[1]["state"], "PREPARING_TASK_LIST")
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT acked FROM v2_commands WHERE id=?", (command,)).fetchone()[0], 1)
 
     def test_desktop_starts_server_test_once_for_a_paired_profile(self):
         desktop = self.register("DESKTOP", "desktop-server-test")

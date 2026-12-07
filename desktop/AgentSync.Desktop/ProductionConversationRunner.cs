@@ -2,8 +2,6 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Windows;
-using System.Windows.Controls;
 
 namespace AgentSync.Desktop;
 
@@ -119,7 +117,7 @@ internal sealed class ProductionConversationRunner
         }
         if (kind == "USER_DECISION_REQUIRED")
         {
-            await ResolveUserDecisionAsync(command);
+            await report("A decision is needed. Open the server's Workflows page to choose an option.");
             return;
         }
         if (kind == "EXECUTION_DECISION")
@@ -1068,30 +1066,6 @@ internal sealed class ProductionConversationRunner
         await report("Planning packet was accepted by the v2 server. Refresh the workflow for its new A0 command.");
     }
 
-    private async Task ResolveUserDecisionAsync(JsonElement command)
-    {
-        var payload = command.GetProperty("payload");
-        var scope = WorkflowV2Client.RequiredString(payload, "scope");
-        if (scope is not ("PLANNING" or "EXECUTION"))
-            throw new IOException("Unsupported blocker scope; no decision was recorded.");
-        var selected = ShowBlockerDecision(payload);
-        if (selected is null)
-        {
-            await report("Planning blocker is still awaiting an operator selection.");
-            return;
-        }
-        var option = payload.GetProperty("options").EnumerateArray().First(item =>
-            item.GetProperty("optionId").GetString() == selected);
-        var decision = $"Selected {selected}: {option.GetProperty("label").GetString()} — {option.GetProperty("consequence").GetString()}";
-        await protocol.MessageAsync(WorkflowV2Client.RequiredString(command, "commandId") + ":decision",
-            WorkflowV2Client.RequiredString(command, "workflowId"), "USER_DECISION",
-            new { blockerMessageId = WorkflowV2Client.RequiredString(payload, "blockerMessageId"),
-                selectedOptionId = selected, decision }, null,
-            CurrentVersion(await StatusAsync(WorkflowV2Client.RequiredString(command, "workflowId"))), cancellationToken);
-        await Acknowledge(command);
-        await report("User decision recorded by server. Refresh for the next planning command.");
-    }
-
     internal async Task<string> InspectCoordinatorRecoveryAsync(string workflowId)
     {
         var commands = await client.CommandsAsync(cancellationToken);
@@ -1599,29 +1573,4 @@ internal sealed class ProductionConversationRunner
             WorkflowV2Client.RequiredString(prompt, "instructionVersion"));
     }
 
-    private string? ShowBlockerDecision(JsonElement payload)
-    {
-        var window = new Window { Owner = Application.Current.MainWindow, Title = "AgentSync blocker decision",
-            Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            ResizeMode = ResizeMode.NoResize };
-        var panel = new StackPanel { Margin = new Thickness(16) };
-        panel.Children.Add(new TextBlock { Text = payload.GetProperty("question").GetString(), TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.Bold });
-        panel.Children.Add(new TextBlock { Text = payload.GetProperty("why").GetString(), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 12) });
-        string? selection = null;
-        foreach (var option in payload.GetProperty("options").EnumerateArray())
-        {
-            var id = option.GetProperty("optionId").GetString()!;
-            var choice = new Button { Content = $"{option.GetProperty("label").GetString()} — {option.GetProperty("consequence").GetString()}",
-                Tag = id, Margin = new Thickness(0, 3, 0, 3), Padding = new Thickness(8),
-                HorizontalContentAlignment = HorizontalAlignment.Left };
-            choice.Click += (_, _) => { selection = id; window.DialogResult = true; window.Close(); };
-            panel.Children.Add(choice);
-        }
-        var cancel = new Button { Content = "Pause and decide later", Margin = new Thickness(0, 8, 0, 0), Padding = new Thickness(8) };
-        cancel.Click += (_, _) => { window.DialogResult = false; window.Close(); };
-        panel.Children.Add(cancel);
-        window.Content = panel;
-        window.ShowDialog();
-        return selection;
-    }
 }

@@ -107,6 +107,7 @@
         <div class="button-row"><button type="submit" class="btn" id="testStart">Start workflow test</button><button type="button" class="btn secondary" id="testRetry" hidden>Retry pending start</button></div>
       </form>
       <p id="testStatus" role="status">Choose a Desktop, paired installation and TODO.</p>
+      <p>For a workflow waiting on your choice, open <a href="#workflows">Workflows</a> to review the question and select an option.</p>
       <h4>Chat detectors</h4><p>Desktop shows its current ChatGPT window. Chrome shows the active ChatGPT tab when the extension checks in. Observations may be delayed.</p><pre class="test-progress" id="testDetectors">Waiting for detector observations.</pre>
       <h4>Test progress</h4><p class="test-progress" id="testProgress">No test started from this dashboard.</p>
     </section>
@@ -212,6 +213,26 @@
     window.addEventListener("hashchange",()=>{if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}});
     setInterval(()=>{if(location.hash==="#workflow-test"){void testRefreshProgress();void testRefreshDetectors();}},5000);
     testPendingButtons();if(location.hash==="#workflow-test"){void testOptions();void testRefreshProgress();void testRefreshDetectors();}
+    let decisionInFlight = false;
+    async function submitBlockerDecision(workflow, blocker, option, card) {
+      if (decisionInFlight) return;
+      decisionInFlight = true;
+      for (const button of card.querySelectorAll("button")) button.disabled = true;
+      document.getElementById("workflowStatus").textContent = "Recording your decision…";
+      try {
+        const response = await fetch("/api/workflows/blocker-decision", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+          workflowId:workflow.workflowId, blockerMessageId:blocker.blockerMessageId, selectedOptionId:option.optionId,
+          expectedVersion:workflow.version, idempotencyKey:crypto.randomUUID()
+        })});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Decision could not be recorded.");
+        await refreshWorkflows();
+        document.getElementById("workflowStatus").textContent = "Decision recorded by the server.";
+      } catch (error) {
+        document.getElementById("workflowStatus").textContent = `Decision not confirmed: ${error.message}. Refresh before choosing again.`;
+        for (const button of card.querySelectorAll("button")) button.disabled = false;
+      } finally { decisionInFlight = false; }
+    }
     async function refreshWorkflows() {
       const status = document.getElementById("workflowStatus");
       const list = document.getElementById("workflowList");
@@ -241,6 +262,18 @@
             `${agent.slot === "PLANNING" ? "Coordinator" : agent.slot}: ${agent.assignment === "NOT_REQUIRED" ? "Skipped" : agent.outcome ?? agent.promptState ?? agent.state}${agent.connected === false ? " (offline)" : ""}`
           ).join(" · ");
           card.append(heading, metadata, source, coordinator, agents, tasks);
+          if (workflow.pendingBlocker && workflow.state === "WAITING_FOR_USER") {
+            const blocker = workflow.pendingBlocker;
+            const question = document.createElement("h5"); question.textContent = `Decision needed: ${blocker.question}`;
+            const reason = document.createElement("p"); reason.textContent = blocker.why;
+            card.append(question, reason);
+            for (const option of blocker.options) {
+              const button = document.createElement("button"); button.type = "button"; button.className = "btn secondary";
+              button.textContent = `${option.label} — ${option.consequence}${option.optionId === blocker.recommendedOptionId ? " (recommended)" : ""}`;
+              button.addEventListener("click", () => void submitBlockerDecision(workflow, blocker, option, card));
+              card.append(button);
+            }
+          }
           return card;
         }));
         status.textContent = workflows.length ? "" : "No workflows registered.";
@@ -251,6 +284,7 @@
     }
     document.getElementById("refreshWorkflows").addEventListener("click", refreshWorkflows);
     window.addEventListener("hashchange", () => { if (location.hash === "#workflows") refreshWorkflows(); });
+    setInterval(() => { if (location.hash === "#workflows" && !decisionInFlight) void refreshWorkflows(); }, 5000);
     if (location.hash === "#workflows") refreshWorkflows();
     const routes = Array.from(document.querySelectorAll(".sidebar a"), link => ({
       link,

@@ -10,6 +10,8 @@ To start a workflow from the server UI, open `http://127.0.0.1:8765/#workflow-te
 
 The test page also shows timestamped detector reports from updated clients. Desktop observes its current ChatGPT window; Chrome observes its active ChatGPT tab when the extension synchronizes. Reports older than 30 seconds are marked stale. This is periodic reporting, not a continuous connection, and the detector panel alone does not confirm the workflow-owned chat or a submission. Chat message and response contents are not included in these reports.
 
+When a workflow needs a blocker decision, open `http://127.0.0.1:8765/#workflows`, read the question and its options, and choose one there. The server records the selection and queues the appropriate continuation. If the result is not confirmed, refresh and check the workflow before choosing again; selecting the same recorded option is safe to retry. The Desktop app no longer displays the blocker-choice dialog.
+
 If an older server is already listening on port 8765, stop it through its existing Desktop app before starting the new server. Close the older Desktop app, then start the newly built app and server. Check connection status and pair the intended Chrome profile again if necessary. Do not reset the database or delete conversations as part of an upgrade without the user's authorization.
 
 The tracked `releases` folders and `AgentSync-2-test-build` may contain older builds. They are not the current local launch paths. Do not remove tracked releases, untracked user files, or a running server merely to tidy up; inspect ownership and dependencies first. Record the source commit and run appropriate tests; a successful build or connection check does not prove a live workflow works.
