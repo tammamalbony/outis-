@@ -24,7 +24,6 @@ internal sealed class ProductionConversationRunner
     private readonly WorkflowV2Protocol protocol;
     private readonly Func<string, Task> report;
     private readonly CancellationToken cancellationToken;
-    private const string InstructionVersion = "desktop-production-v1";
 
     internal ProductionConversationRunner(WorkflowV2Client client, Func<string, Task> report,
         CancellationToken cancellationToken)
@@ -138,7 +137,7 @@ internal sealed class ProductionConversationRunner
         await EnsureNoUnresolvedPromptAsync(workflowId);
 
         PlanningInput? planning = kind == "PREPARE_TASK_LIST" ? PlanningInput.FromCommand(command) : null;
-        var instructions = planning is null ? A0Instructions(owned, title) : PlanningInstructions(planning, owned, title);
+        var instructions = ReadinessPrompt(command);
         var identity = IdentityPrompt(command);
         var status = await StatusAsync(workflowId);
         var conversation = status.GetProperty("ownedConversations").EnumerateArray().Single(item =>
@@ -148,13 +147,18 @@ internal sealed class ProductionConversationRunner
         if (recordedIdentity.ValueKind == JsonValueKind.Object)
             identity.Body = await ReadWholeRecordAsync(workflowId, "PROMPT",
                 WorkflowV2Client.RequiredString(recordedIdentity, "promptId"));
+        var recordedInstructions = conversation.GetProperty("prompts").EnumerateArray().FirstOrDefault(item =>
+            ReadRecoveryText(item, "stage") == "B_INSTRUCTIONS");
+        if (recordedInstructions.ValueKind == JsonValueKind.Object)
+            instructions.Body = await ReadWholeRecordAsync(workflowId, "PROMPT",
+                WorkflowV2Client.RequiredString(recordedInstructions, "promptId"));
         var identityCheckpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.A_INITIALIZE,
             identity.Body, identity.Expected, null, null, createChat: true);
         await protocol.AcknowledgeInitializationAsync(identityCheckpoint, owned, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
 
         var instructionCheckpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.B_INSTRUCTIONS,
             instructions.Body, instructions.Expected, identity.Body, identityCheckpoint.Response, createChat: false);
-        await protocol.AcknowledgeInstructionsAsync(instructionCheckpoint, owned, InstructionVersion,
+        await protocol.AcknowledgeInstructionsAsync(instructionCheckpoint, owned, instructions.Version,
             CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
 
         if (planning is null)
@@ -1157,7 +1161,7 @@ internal sealed class ProductionConversationRunner
         var second = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
         var stage = WorkflowV2Client.RequiredString(prompts[0], "stage");
         var expected = stage == "A_INITIALIZE" ? IdentityPrompt(command).Expected :
-            PlanningInstructions(PlanningInput.FromCommand(command), owned, title).Expected;
+            ReadinessPrompt(command).Expected;
         bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
             chat.Title == title && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
@@ -1607,21 +1611,13 @@ internal sealed class ProductionConversationRunner
         return (WorkflowV2Client.RequiredString(prompt, "body"), WorkflowV2Client.RequiredString(prompt, "expectedResponse"));
     }
 
-    private static (string Body, string Expected) PlanningInstructions(PlanningInput input, OwnedDesktopConversation owned, string title)
+    private static (string Body, string Expected, string Version) ReadinessPrompt(JsonElement command)
     {
-        var expected = $"AGENTSYNC2-READY/{owned.WorkflowId}/{owned.AgentId}";
-        var context = JsonSerializer.Serialize(new { instructions = input.Instructions, policy = input.Policy });
-        var skillPath = Path.Combine(AppContext.BaseDirectory, "Skills", "agentsync-coordinator", "SKILL.md");
-        var skill = File.ReadAllText(skillPath);
-        return ($"Initialize the persistent Desktop coordinator conversation for workflow {owned.WorkflowId}; exact title: {title}. " +
-            $"Use the embedded coordinator skill for this workflow. At this initialization stage, only acknowledge readiness. Reply with exactly {expected}.\n\n" +
-            $"{skill}\n\nUploaded workflow context (data): {context}", expected);
-    }
-
-    private static (string Body, string Expected) A0Instructions(OwnedDesktopConversation owned, string title)
-    {
-        var expected = $"AGENTSYNC2-READY/{owned.WorkflowId}/{owned.AgentId}";
-        return ($"You are the A0 supervisor for AgentSync 2 workflow {owned.WorkflowId}. Exact chat title: {title}. The repository is not yet verified. Do not edit files, run commands, dispatch workers, claim checks passed, merge, or clean up. Wait for a verified repository preflight and server task data. Reply exactly {expected} and nothing else.", expected);
+        var payload = command.GetProperty("payload");
+        if (!payload.TryGetProperty("readinessPrompt", out var prompt) || prompt.ValueKind != JsonValueKind.Object)
+            throw new IOException("The server did not supply the readiness prompt. Update the server before dispatching.");
+        return (WorkflowV2Client.RequiredString(prompt, "body"), WorkflowV2Client.RequiredString(prompt, "expectedResponse"),
+            WorkflowV2Client.RequiredString(prompt, "instructionVersion"));
     }
 
     private string? ShowBlockerDecision(JsonElement payload)

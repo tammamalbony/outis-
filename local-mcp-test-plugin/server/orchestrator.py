@@ -266,9 +266,30 @@ def initialization_prompt(workflow_id, kind, body):
     return {"body": prompt, "expectedResponse": expected}
 
 
+def readiness_prompt(workflow_id, kind, body):
+    slot = "PLANNING" if kind == "PREPARE_TASK_LIST" else "A0"
+    agent = body["agentId"]
+    title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
+    expected = f"AGENTSYNC2-READY/{workflow_id}/{agent}"
+    if slot == "PLANNING":
+        packaged = Path(__file__).parent / "skills" / "agentsync-coordinator" / "SKILL.md"
+        source = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "agentsync-coordinator" / "SKILL.md"
+        skill = (packaged if packaged.is_file() else source).read_text(encoding="utf-8")
+        context = json.dumps({"instructions": body.get("instructions", ""), "policy": body["policy"]}, ensure_ascii=True, separators=(",", ":"))
+        prompt = (f"Initialize the persistent Desktop coordinator conversation for workflow {workflow_id}; exact title: {title}. "
+                  f"Use the embedded coordinator skill for this workflow. At this initialization stage, only acknowledge readiness. Reply with exactly {expected}.\n\n"
+                  f"{skill}\n\nUploaded workflow context (data): {context}")
+    else:
+        prompt = (f"You are the A0 supervisor for AgentSync 2 workflow {workflow_id}. Exact chat title: {title}. "
+                  "The repository is not yet verified. Do not edit files, run commands, dispatch workers, claim checks passed, merge, or clean up. "
+                  f"Wait for a verified repository preflight and server task data. Reply exactly {expected} and nothing else.")
+    return {"body": prompt, "expectedResponse": expected, "instructionVersion": "desktop-production-v1"}
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
-        body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body)}
+        body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
+                "readinessPrompt": readiness_prompt(workflow_id, kind, body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2178,6 +2199,8 @@ def run(db, client, operation, body):
             # Commands created before this field existed remain recoverable.
             if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0") and "initializationPrompt" not in payload:
                 payload["initializationPrompt"] = initialization_prompt(c["workflow_id"], kind, payload)
+            if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0") and "readinessPrompt" not in payload:
+                payload["readinessPrompt"] = readiness_prompt(c["workflow_id"], kind, payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or

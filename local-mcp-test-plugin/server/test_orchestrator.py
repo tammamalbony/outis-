@@ -118,13 +118,26 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(payload["initializationPrompt"]["expectedResponse"], expected)
         self.assertIn(payload["promptProtocol"]["conversationTitle"], payload["initializationPrompt"]["body"])
         self.assertIn(payload["conversationId"], payload["initializationPrompt"]["body"])
+        ready = payload["readinessPrompt"]
+        self.assertEqual(ready["expectedResponse"], f"AGENTSYNC2-READY/{workflow}/{payload['agentId']}")
+        self.assertEqual(ready["instructionVersion"], "desktop-production-v1")
+        self.assertIn("# AgentSync coordinator", ready["body"])
         with closing(sqlite3.connect(self.path)) as db:
             raw = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
             self.assertEqual(raw.pop("initializationPrompt"), payload["initializationPrompt"])
+            self.assertEqual(raw.pop("readinessPrompt"), ready)
             db.execute("UPDATE v2_commands SET body=? WHERE id=?", (json.dumps(raw), command["commandId"]))
             db.commit()
         restored = next(c for c in self.call(self.desktop, "commands", {})["commands"] if c["commandId"] == command["commandId"])
         self.assertEqual(restored["payload"]["initializationPrompt"], payload["initializationPrompt"])
+        self.assertEqual(restored["payload"]["readinessPrompt"], ready)
+
+    def test_a0_readiness_is_server_supplied(self):
+        body = {"agentId": "agent", "conversationId": "chat", "promptProtocol": {"conversationTitle": "A0 chat"}}
+        ready = v2.readiness_prompt("workflow", "INITIALIZE_A0", body)
+        self.assertEqual(ready["expectedResponse"], "AGENTSYNC2-READY/workflow/agent")
+        self.assertIn("A0 chat", ready["body"])
+        self.assertIn("repository is not yet verified", ready["body"])
 
     def test_paired_extension_tracks_workflow_and_loses_access_when_unpaired(self):
         legacy_token = "fixture-pairing-token"

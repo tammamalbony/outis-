@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Content Include="..\..\.agents\skills\agentsync-coordinator\SKILL.md" Link="Skills\agentsync-coordinator\SKILL.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\.agents\skills\agentsync-coordinator\SKILL.md" Link="Server\skills\agentsync-coordinator\SKILL.md" CopyToOutputDirectory="PreserveNewest" />
     <Resource Include="Assets\AgentSync.ico;Assets\agentsync-logo.png" />
     <Content Include="..\..\local-mcp-test-plugin\server\server.py;..\..\local-mcp-test-plugin\server\dashboard.py;..\..\local-mcp-test-plugin\server\workflow.py;..\..\local-mcp-test-plugin\server\test_repository_run.py;..\..\local-mcp-test-plugin\server\dashboard.html;..\..\local-mcp-test-plugin\server\agentsync-logo.png" Link="Server\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\local-mcp-test-plugin\server\orchestrator.py" Link="Server\orchestrator.py" CopyToOutputDirectory="PreserveNewest" />
