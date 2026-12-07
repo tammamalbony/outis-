@@ -20,10 +20,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyDarkCaption();
-        Closed += (_, _) => chatAutoRun?.Cancel();
         InitializeLiveStatus();
-        InitializeQuickSearch();
-        InitializeWorkflowDashboard();
+        InitializeServerExecutor();
         AddNavigation(("Executor", "\uE768"), ("Server", "\uE968"), ("Settings", "\uE713"));
         Show("Executor");
     }
@@ -56,11 +54,7 @@ public partial class MainWindow : Window
 
     private void Show(string name, bool scrollToTop = true)
     {
-        chatAutoRun?.Cancel();
         current = name;
-        repositoryTestVisible = false;
-        updateTestStatus = null;
-        updateTestOptions = null;
         Page.Children.Clear();
         foreach (var (label, button) in navigation)
         {
@@ -107,25 +101,6 @@ public partial class MainWindow : Window
             Text("Connection, execution results, and live Desktop detectors are shown in the status area. The executor continues to poll and act only on server-issued commands.", 13, Muted));
         status.Margin = new Thickness(0, 14, 0, 0);
         Page.Children.Add(Card(status, 15));
-    }
-
-    private async void OpenNewChat()
-    {
-        if (openingChat) return;
-        openingChat = true;
-        Feedback.Text = "Looking for New Chat in ChatGPT Desktop…";
-        try
-        {
-            Feedback.Text = await Task.Run(DesktopChatAdapter.OpenNewChat);
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            Feedback.Text = "Unable to inspect ChatGPT Desktop.";
-        }
-        finally
-        {
-            openingChat = false;
-        }
     }
 
     private void Copy(string value, string message)

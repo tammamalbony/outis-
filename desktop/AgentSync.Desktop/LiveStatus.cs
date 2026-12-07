@@ -11,7 +11,6 @@ public partial class MainWindow
     private enum SignalTone { Neutral, Positive, Warning, Error }
 
     private readonly Dictionary<string, (TextBlock Icon, TextBlock Value)> indicators = [];
-    private Action<DesktopChatAdapter.DesktopSignals>? updateTestStatus;
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool refreshingControls;
     private bool refreshingConnections;
@@ -180,8 +179,6 @@ public partial class MainWindow
                 SetSignal(name, detail, detail == "Visible" ? SignalTone.Positive :
                     detail is "Disabled" or "Multiple matches" ? SignalTone.Warning : SignalTone.Neutral);
             }
-            updateTestOptions?.Invoke(snapshot);
-            updateTestStatus?.Invoke(snapshot);
         }
         finally { refreshingControls = false; }
     }

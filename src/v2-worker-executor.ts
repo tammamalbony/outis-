@@ -71,7 +71,8 @@ const sameText = (a:string,b:string)=>a.replace(/\r\n/g,'\n')===b.replace(/\r\n/
 /**
  * One bounded pass per command. The caller owns a single background runner.
  * Server controls dispatch, dependency success and cursor advancement.
- * A persisted ATTEMPTED phase is irreversible: only observation follows it.
+ * The server persists a one-use CREATE_CHAT/SUBMIT_PROMPT decision before the
+ * external action. The in-memory worker journal is only a runtime cache.
  */
 export class WorkerExecutor {
   private busy = new Set<string>();
@@ -157,11 +158,12 @@ export class WorkerExecutor {
         if(send!=='SUBMIT_PROMPT')throw new Error('Server did not authorize prompt submission.');
         await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt??new Date().toISOString()},c.promptId+':intent');
         j.baselineUserId=page.latestUserId;
-        // Save before any click; after a crash we never automatically resend.
+        // The server's INTENDED submission state is committed before any click;
+        // a restart cannot obtain another SUBMIT_PROMPT authorization.
         j.phase='ATTEMPTED';await save();
         const grant=await authorize('submit');
         try {await this.browser.submit({...c,leaseExpiresAt:grant.leaseExpiresAt},j.tabId!,j.url!);}
-        catch { /* The persisted attempt permits observation only; the next pass verifies the saved chat without resending. */ }
+        catch { /* The server barrier permits reconciliation only; never resend here. */ }
         return;
       }
       if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){

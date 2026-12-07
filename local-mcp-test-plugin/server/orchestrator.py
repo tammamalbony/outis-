@@ -3637,14 +3637,16 @@ def run(db, client, operation, body):
                                 command_owner and context["conversation_id"] == payload["correlation"]["conversationId"] and
                                 context["ownership_epoch"] == conv["epoch"] and conv["expires"] >= time.time() and
                                 payload["continuationStage"] == ("D_FOLLOW_UP" if context["execution_id"] else "C_WORK"))
+            cleanup_dispatch_allowed = True
             if kind == "CLEANUP_CONVERSATION" and state == "CLEANUP_PENDING":
                 cleanup = db.execute("SELECT * FROM v2_cleanup WHERE id=? AND workflow_id=? AND client_id=?",
                                       (payload.get("cleanupOperationId"), c["workflow_id"], client["id"])).fetchone()
                 scoped = cleanup and db.execute("SELECT 1 FROM v2_task_cleanup WHERE cleanup_id=?", (cleanup["id"],)).fetchone()
                 eligible = bool((scoped or cleanup_policy(c) == "ARCHIVE_AFTER_CLOSEOUT") and
-                                cleanup and cleanup["state"] == "AUTHORIZED" and
+                                cleanup and cleanup["state"] in ("AUTHORIZED", "INTENDED") and
                                 cleanup["conversation_id"] == payload.get("conversationId") and
                                 cleanup["ownership_epoch"] == payload.get("ownershipEpoch"))
+                cleanup_dispatch_allowed = bool(cleanup and cleanup["state"] == "AUTHORIZED")
             if not history and not eligible:
                 continue
             conversation_id = payload.get("conversationId")
@@ -3664,8 +3666,8 @@ def run(db, client, operation, body):
                           kind == "CLEANUP_CONVERSATION" and bool(payload.get("taskId")) and payload.get("operation") == "ARCHIVE"))
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
                              "nextStage": chrome_command_stage(db, kind, payload),
-                             "automaticDispatch": bool(automatic and not paused and not history and eligible and not c["acked"] and (lease_valid or reclaimable or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped)),
-                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
+                             "automaticDispatch": bool(automatic and not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or reclaimable or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped)),
+                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
             if conversation_id:

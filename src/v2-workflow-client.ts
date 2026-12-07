@@ -9,22 +9,17 @@ import {reportLiveDetectors} from './v2-http-port';
 const prefix='agentsync.v2.';
 export const v2InstallationKey=prefix+'installation';
 const installationKey=v2InstallationKey;
-const journalPrefix=prefix+'prompt.';
-const cleanupJournalPrefix=prefix+'cleanup.';
 const clientKey=prefix+'client';
-const journalKey=(promptId:string)=>journalPrefix+encodeURIComponent(promptId);
-const cleanupJournalKey=(operationId:string)=>cleanupJournalPrefix+encodeURIComponent(operationId);
+const workerJournals=new Map<string,WorkerJournal>();
+const cleanupJournals=new Map<string,CleanupJournal>();
 export const v2Journal:JournalPort={
-  async get(promptId){const k=journalKey(promptId);return (await browser.storage.local.get(k))[k] as WorkerJournal|undefined;},
-  async put(value){await browser.storage.local.set({[journalKey(value.command.promptId)]:value});},
-  async list(){
-    const stored=await browser.storage.local.get(null);
-    return Object.entries(stored).filter(([key])=>key.startsWith(journalPrefix)).map(([,value])=>value as WorkerJournal);
-  },
+  async get(promptId){return workerJournals.get(promptId);},
+  async put(value){workerJournals.set(value.command.promptId,value);},
+  async list(){return [...workerJournals.values()];},
 };
 export const v2CleanupJournal:CleanupJournalPort={
-  async get(operationId){const key=cleanupJournalKey(operationId);return (await browser.storage.local.get(key))[key] as CleanupJournal|undefined;},
-  async put(value){await browser.storage.local.set({[cleanupJournalKey(value.command.cleanupOperationId)]:value});},
+  async get(operationId){return cleanupJournals.get(operationId);},
+  async put(value){cleanupJournals.set(value.command.cleanupOperationId,value);},
 };
 /**
  * Construct exactly once in the background service worker after the authenticated
@@ -39,6 +34,9 @@ export class ExtensionWorkflowClient {
   private async register():Promise<ClientIdentity>{
     if(this.identity)return this.identity;
     const operation=(async()=>{
+      const stored=await browser.storage.local.get(null);
+      const obsoleteJournals=Object.keys(stored).filter(key=>key.startsWith(prefix+'prompt.')||key.startsWith(prefix+'cleanup.'));
+      if(obsoleteJournals.length)await browser.storage.local.remove(obsoleteJournals);
       const values=await browser.storage.local.get([installationKey,clientKey]);
       let installationId: string|undefined=typeof values[installationKey]==='string'?values[installationKey] as string:undefined;
       if(typeof installationId!=='string'||!installationId){
@@ -85,7 +83,7 @@ export class ExtensionWorkflowClient {
         const reason=error instanceof Error?error.message:'Worker operation failed.';
         await this.server.reportRecovery(client,command,{
           action:'CLIENT_RECONCILIATION_REQUIRED',outcome:'BLOCKED',evidence:reason.slice(0,1000),retryAllowed:false,
-        },command.promptId+':client-error:'+await fingerprint(reason)).catch(()=>{/* disconnected; journal remains */});
+        },command.promptId+':client-error:'+await fingerprint(reason)).catch(()=>{/* disconnected; server command remains unresolved */});
       }
     }
     for(const command of await this.server.pollCleanup(client))await this.runCleanup(client,command);
@@ -104,6 +102,9 @@ export class ExtensionWorkflowClient {
         if(!command.acknowledged)await this.server.ackCleanup(client,command,command.commandId+':cleanup-ack');
         journal={command,phase:'ACKED',result:command.serverState,evidence:'Server already has a durable cleanup result.'};await save();return;
       }
+      if(command.serverState==='INTENDED'){
+        await finish('UNCERTAIN','The server has a durable cleanup intent without a result. The chat will not be archived again.');return;
+      }
       if(journal?.phase==='ACKED')return;
       if(journal?.phase==='RESULT'){
         await this.server.cleanupResult(client,command,journal.result!,journal.evidence??'Saved cleanup result.',command.cleanupOperationId+':result');
@@ -121,7 +122,7 @@ export class ExtensionWorkflowClient {
       if(!journal.evidence)journal.evidence=observation.evidence;
       await this.server.cleanupIntent(client,command,observation.evidence,command.cleanupOperationId+':intent');
       journal.phase='INTENDED';await save();
-      // Persist the no-retry boundary before the sole cleanup attempt.
+      // The server has already committed INTENDED; that state prevents another archive attempt.
       journal.phase='ATTEMPTED';await save();
       let outcome:{result:NonNullable<CleanupJournal['result']>;evidence:string};
       try{outcome=await v2ChromeCleanupPort.archive(command,observation.tabId);}
@@ -131,8 +132,8 @@ export class ExtensionWorkflowClient {
       if(journal?.phase==='RESULT')return;
       const reason=error instanceof Error?error.message:'Cleanup processing failed.';
       // Once intent may have reached the server, a lost acknowledgment is ambiguous.
-      // Persist UNCERTAIN before reporting it; never click Archive again.
-      await finish('UNCERTAIN',(journal?.evidence?journal.evidence+'\n':'')+reason).catch(()=>{/* durable local journal remains for exact result replay */});
+      // Report UNCERTAIN; the server's INTENDED state prevents another archive attempt.
+      await finish('UNCERTAIN',(journal?.evidence?journal.evidence+'\n':'')+reason).catch(()=>{/* server intent remains available for reconciliation */});
     }
   }
 }
