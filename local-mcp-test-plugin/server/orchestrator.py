@@ -2377,6 +2377,20 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "submit_a0_report_text":
+        fields(body, ("workflowId", "content", "idempotencyKey"))
+        content = string(body["content"], "content", 60000)
+        try:
+            packet = json.loads(normalize_copied_json(content))
+        except (ValueError, RecursionError):
+            raise Rejected("INVALID", "content", "Report must contain valid JSON") from None
+        need(isinstance(packet, dict), "content", "Report must be a JSON object")
+        w = member(db, client, body["workflowId"])
+        need(client["kind"] == "EXTENSION" and client["id"] == w["uploader"], "actor", "Assigned Chrome profile required", "FORBIDDEN", 403)
+        prior = db.execute("SELECT id FROM v2_a0_inbox WHERE workflow_id=? AND body=? ORDER BY rowid DESC LIMIT 1", (w["id"], encoded(packet))).fetchone()
+        if prior:
+            return {"reportId": prior["id"], "alreadyReported": True}
+        return {**accept_a0_report(db, client, {"workflowId": w["id"], "packet": packet, "idempotencyKey": body["idempotencyKey"]}), "alreadyReported": False}
     if operation == "observe_a0_response":
         fields(body, ("workflowId", "conversationId", "conversationUrl", "messageId", "content", "idempotencyKey"))
         w = member(db, client, body["workflowId"])
@@ -2914,7 +2928,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

@@ -528,11 +528,20 @@ class FoundationTests(unittest.TestCase):
                                 "conversationUrl": f"https://chatgpt.com/c/verified-a0-{pass_number}",
                                 "messageId": "fixture-reply", "content": v2.encoded(report), "idempotencyKey": self.key()}
                     self.assertTrue(self.call(paired, "observe_a0_response", observed)["alreadyReported"])
+                    manual = {"workflowId": wid, "content": "```json\n" + v2.encoded(report) + "\n```", "idempotencyKey": self.key()}
+                    self.assertTrue(self.call(paired, "submit_a0_report_text", manual)["alreadyReported"])
+                    with self.assertRaises(v2.Rejected):
+                        self.call(self.desktop, "submit_a0_report_text", manual)
+                    with self.assertRaises(v2.Rejected):
+                        self.call(paired, "submit_a0_report_text", {**manual, "content": "invalid", "idempotencyKey": self.key()})
                     with self.assertRaises(v2.Rejected):
                         self.call(paired, "observe_a0_response", {**observed, "conversationUrl": "https://chatgpt.com/c/other", "idempotencyKey": self.key()})
                     self.assertFalse(self.call(paired, "observe_a0_response", {**observed, "content": "Ordinary reply", "idempotencyKey": self.key()})["reported"])
                 else:
-                    self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})
+                    manual = {"workflowId": wid, "content": v2.encoded(report), "idempotencyKey": self.key()}
+                    accepted = self.call(paired, "submit_a0_report_text", manual)
+                    self.assertFalse(accepted["alreadyReported"])
+                    self.assertEqual(self.call(paired, "submit_a0_report_text", manual), accepted)
                 review = pending(self.desktop, "COORDINATOR_A0_REPORT")
                 with self.assertRaisesRegex(v2.Rejected, "Previous coordinator review"):
                     self.call(paired, "a0_report", {"workflowId": wid, "packet": report, "idempotencyKey": self.key()})

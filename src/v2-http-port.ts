@@ -1,4 +1,3 @@
-import {normalizeCopiedJson} from './json-cleanup';
 import {browser} from 'wxt/browser';
 import {fingerprint} from './v2-worker-executor';
 import {localMcpTokenKey} from './local-mcp-client';
@@ -117,10 +116,8 @@ export async function relayA0Reply(workflowId:string,conversationId:string,conve
 
 export async function submitA0Report(workflowId:string,raw:string):Promise<string>{
   const c=await credential();
-  const cleaned=normalizeCopiedJson(raw);
-  const packet=object(JSON.parse(cleaned));
-  const key=await fingerprint(JSON.stringify([workflowId,packet]));
-  const result=await createMutation(c,'a0_report',key,{workflowId,packet,idempotencyKey:key});
+  const key=await fingerprint(JSON.stringify([workflowId,raw]));
+  const result=await createMutation(c,'submit_a0_report_text',key,{workflowId,content:raw,idempotencyKey:key});
   return string(result.reportId);
 }
 
