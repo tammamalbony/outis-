@@ -117,7 +117,9 @@ export interface WorkerServerPort {
   register(installationId: string): Promise<ClientIdentity>;
   heartbeat(client: ClientIdentity): Promise<void>;
   poll(client: ClientIdentity, activeConversationIds: readonly string[]): Promise<PromptCommand[]>;
+  chatState(client:ClientIdentity,workflowId:string,conversationId:string):Promise<Record<string,unknown>>;
   authorize(client: ClientIdentity, command: PromptCommand, action: 'submit'|'observe'): Promise<DispatchGrant>;
+  chatAction(client:ClientIdentity,command:PromptCommand,action:'CREATE_CHAT'|'FIND_CHAT'|'PREPARE_DRAFT'|'SUBMIT_PROMPT'|'RECONCILE_SUBMISSION'|'WAIT_RESPONSE'|'CAPTURE_RESPONSE'|'READ_LAST_MESSAGE',observation:Record<string,unknown>,key:string):Promise<void>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;
   storeResponse(client: ClientIdentity, command: PromptCommand, capture: RawCapture, key: string): Promise<ResponseReceipt>;

@@ -225,6 +225,10 @@ export const v2HttpPort:WorkerServerPort={
     }
     return commands;
   },
+  async chatState(client,workflowId,conversationId){
+    const c=await credential(client);
+    return await request('chat_state',{workflowId,conversationId},c.token);
+  },
   async authorize(client,command,action){
     const c=await credential(client),s=await status(c,command.workflowId);
     const current=await request('commands',{limit:10},c.token);
@@ -256,6 +260,13 @@ export const v2HttpPort:WorkerServerPort={
     return {commandId:command.commandId,ownerClientId:command.ownerClientId,ownershipEpoch:version(lease.ownershipEpoch),stateVersion:version(lease.version),
       leaseExpiresAt:expiresAt,maySubmit:valid&&(row.dispatchAllowed===true||decisionGrant),mayObserve:valid,
       ...(registered?{conversationUrl:registered}:{})};
+  },
+  async chatAction(client,command,action,observation,key){
+    const c=await credential(client);
+    const result=await mutate(c,'chat_action',key,{workflowId:command.workflowId,agentId:command.agentId,
+      conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,promptId:command.promptId,
+      observation,idempotencyKey:key});
+    if(result.nextAction!==action||result.promptFingerprint!==command.promptFingerprint)throw new Error('Server chat action authorization mismatch.');
   },
   async bindConversation(client,command,url,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'VERIFIED_CONVERSATION',url,observedAt:new Date().toISOString()}),key+':evidence');

@@ -129,6 +129,7 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_agents (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, slot TEXT NOT NULL, client_id TEXT NOT NULL, state TEXT NOT NULL, instruction_version TEXT, UNIQUE(workflow_id,slot))",
     "CREATE TABLE IF NOT EXISTS v2_conversations (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, agent_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, provider_ref TEXT UNIQUE, epoch INTEGER NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_prompts (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT, stage TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response_ref TEXT)",
+    "CREATE TABLE IF NOT EXISTS v2_chat_actions (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, client_id TEXT NOT NULL, prompt_id TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE, request_fingerprint TEXT NOT NULL, action TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_responses (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, prompt_id TEXT NOT NULL, client_id TEXT NOT NULL, body TEXT NOT NULL, fingerprint TEXT NOT NULL, provider_message_id TEXT, UNIQUE(prompt_id,fingerprint))",
     "CREATE TABLE IF NOT EXISTS v2_reply_deliveries (command_id TEXT PRIMARY KEY, prompt_id TEXT UNIQUE NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_task_closures (task_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, summary TEXT NOT NULL)",
@@ -1033,6 +1034,90 @@ def conversation_operation(db, client, w, body):
     db.execute("UPDATE v2_conversations SET provider_ref=? WHERE id=?", (reference, c["id"]))
     w = bump(db, w, client, "CONVERSATION_REGISTERED", {"conversationId": c["id"], "evidenceRef": body["evidenceRef"]})
     return {"conversationId": c["id"], "ownershipEpoch": c["epoch"], "version": w["version"]}
+
+
+def chat_action_operation(db, client, body):
+    fields(body, ("workflowId", "agentId", "conversationId", "ownershipEpoch", "promptId",
+                  "observation", "expectedVersion", "idempotencyKey"))
+    w = member(db, client, body["workflowId"])
+    expected(w, body)
+    corr = {"agentId": body["agentId"], "conversationId": body["conversationId"],
+            "ownershipEpoch": body["ownershipEpoch"]}
+    c, _ = owned_conversation(db, client, w, corr)
+    p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
+                   (body["promptId"], w["id"], c["id"])).fetchone()
+    need(p, "promptId", "Prompt is not assigned to this conversation", "FORBIDDEN", 403)
+    observation = body["observation"]
+    fields(observation, (), ("chatPresent", "identityMatched", "idle", "composerEmpty", "draftFingerprint",
+                             "lastPromptFingerprint", "responseStable", "responseFingerprint",
+                             "providerMessageId"))
+    for key in ("chatPresent", "identityMatched", "idle", "composerEmpty", "responseStable"):
+        need(key not in observation or type(observation[key]) is bool, "observation." + key, "Expected boolean")
+    for key in ("draftFingerprint", "lastPromptFingerprint", "responseFingerprint"):
+        need(key not in observation or re.fullmatch(r"[a-f0-9]{64}", string(observation[key], "observation." + key, 64)),
+             "observation." + key, "Expected SHA-256 fingerprint")
+    need("providerMessageId" not in observation or len(string(observation["providerMessageId"], "observation.providerMessageId", 300)) <= 300,
+         "observation.providerMessageId", "Invalid provider message ID")
+    prompt_fp = p["fingerprint"]
+    identity = observation.get("identityMatched") is True
+    idle = observation.get("idle") is True
+    if p["state"] == "PREPARED":
+        if c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is not True:
+            action = "CREATE_CHAT"
+        elif c["provider_ref"] is not None and not identity:
+            action = "FIND_CHAT"
+        elif identity and idle and observation.get("draftFingerprint") == prompt_fp:
+            action = "SUBMIT_PROMPT"
+        elif identity and idle and observation.get("composerEmpty") is True:
+            action = "PREPARE_DRAFT"
+        else:
+            raise Rejected("CONFLICT", "observation", "Chat is not ready for the next server-directed action", 409)
+    elif p["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
+        action = "WAIT_RESPONSE" if identity and observation.get("lastPromptFingerprint") == prompt_fp else "RECONCILE_SUBMISSION"
+    elif p["state"] == "SUBMITTED":
+        if not identity or observation.get("lastPromptFingerprint") not in (None, prompt_fp):
+            action = "RECONCILE_SUBMISSION"
+        elif idle and observation.get("responseStable") is True and observation.get("lastPromptFingerprint") == prompt_fp and observation.get("responseFingerprint"):
+            action = "CAPTURE_RESPONSE"
+        else:
+            action = "WAIT_RESPONSE"
+    elif p["state"] == "RESPONSE_CAPTURED":
+        action = "READ_LAST_MESSAGE"
+    else:
+        raise Rejected("CONFLICT", "promptId", "No chat action is available for this prompt state", 409)
+    need(w["state"] not in ("PAUSED", "RECOVERING", "CANCELLED", "FAILED", "COMPLETED") or
+         action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
+         "workflowId", "Workflow state does not authorize a new chat action", "CONFLICT", 409)
+    need(not dispatch_paused(db) or action in ("FIND_CHAT", "RECONCILE_SUBMISSION", "WAIT_RESPONSE", "CAPTURE_RESPONSE", "READ_LAST_MESSAGE"),
+         "action", "Server dispatch is paused", "CONFLICT", 409)
+    action_id = uid()
+    saved = {"observation": observation, "promptFingerprint": prompt_fp, "conversationId": c["id"]}
+    db.execute("INSERT INTO v2_chat_actions VALUES(?,?,?,?,?,?,?,?,?)",
+               (action_id, w["id"], client["id"], p["id"], body["idempotencyKey"], digest(encoded(body)), action, encoded(saved), now()))
+    return {"actionId": action_id, "nextAction": action, "promptId": p["id"], "promptFingerprint": prompt_fp,
+            "providerReference": c["provider_ref"], "ownershipEpoch": c["epoch"], "workflowVersion": w["version"]}
+
+
+def chat_state_operation(db, client, body):
+    fields(body, ("workflowId", "conversationId"))
+    w = member(db, client, body["workflowId"])
+    c = db.execute("SELECT * FROM v2_conversations WHERE id=? AND workflow_id=? AND client_id=?",
+                   (body["conversationId"], w["id"], client["id"])).fetchone()
+    need(c, "conversationId", "Conversation is not assigned to this client", "FORBIDDEN", 403)
+    p = db.execute("SELECT * FROM v2_prompts WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1", (c["id"],)).fetchone()
+    response = db.execute("SELECT id,body,fingerprint,provider_message_id FROM v2_responses WHERE id=? AND prompt_id=?",
+                          (p["response_ref"], p["id"])).fetchone() if p and p["response_ref"] else None
+    actions = [{"actionId": row["id"], "promptId": row["prompt_id"], "action": row["action"],
+                "created": row["created"], "observation": json.loads(row["body"])["observation"]}
+               for row in db.execute("SELECT id,prompt_id,action,created,body FROM v2_chat_actions WHERE workflow_id=? AND client_id=? AND prompt_id IN (SELECT id FROM v2_prompts WHERE conversation_id=?) ORDER BY rowid DESC LIMIT 50",
+                                     (w["id"], client["id"], c["id"]))]
+    return {"workflowId": w["id"], "workflowVersion": w["version"], "conversationId": c["id"],
+            "agentId": c["agent_id"], "ownershipEpoch": c["epoch"], "providerReference": c["provider_ref"],
+            "conversationState": c["state"], "prompt": ({"promptId": p["id"], "stage": p["stage"],
+            "state": p["state"], "content": p["body"], "fingerprint": p["fingerprint"]} if p else None),
+            "response": ({"responseRef": response["id"], "content": response["body"],
+            "fingerprint": response["fingerprint"], "providerMessageId": response["provider_message_id"]} if response else None),
+            "actions": actions}
 
 
 def lease_operation(db, client, w, body):
@@ -2763,7 +2848,7 @@ def delete_workflow(db, client, body):
         db.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM {owner} WHERE workflow_id=?)", (workflow_id,))
     for table in (
         "v2_inputs", "v2_tasks", "v2_commands", "v2_events", "v2_reservations", "v2_messages", "v2_records",
-        "v2_blockers", "v2_agents", "v2_conversations", "v2_prompts", "v2_responses", "v2_task_closures",
+        "v2_blockers", "v2_agents", "v2_conversations", "v2_prompts", "v2_chat_actions", "v2_responses", "v2_task_closures",
         "v2_coordinator_replies", "v2_a0_inbox", "v2_verified_repository_setup", "v2_repository_ready",
         "v2_rounds", "v2_executions", "v2_acceptance", "v2_repository_closeout", "v2_cleanup",
     ):
@@ -2773,6 +2858,10 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "chat_action":
+        return chat_action_operation(db, client, body)
+    if operation == "chat_state":
+        return chat_state_operation(db, client, body)
     if operation in ("desktop_a0_closeout_response_status", "accept_desktop_a0_closeout_response"):
         mutation = operation == "accept_desktop_a0_closeout_response"
         fields(body, ("workflowId", "promptId", "responseRef", "expectedVersion", "idempotencyKey") if mutation else
@@ -3700,7 +3789,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "accept_desktop_a0_closeout_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "accept_desktop_a0_closeout_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization", "chat_action"}
 
 
 def dispatch(path, operation, body, token=None):

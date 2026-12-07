@@ -801,6 +801,8 @@ internal sealed class ProductionConversationRunner
         var checkpoint = journal.Open(desktopCommand);
 
         var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
+        if (!createChat && checkpoint.Phase == DesktopPromptPhase.Prepared)
+            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "FIND_CHAT", new { }, cancellationToken);
         if (serverPromptState == "RECONCILING")
         {
             if (createChat || checkpoint.Phase is not (DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted))
@@ -823,6 +825,7 @@ internal sealed class ProductionConversationRunner
 
         if (checkpoint.Phase == DesktopPromptPhase.Prepared && createChat)
         {
+            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "CREATE_CHAT", new { }, cancellationToken);
             if (owned.Slot == "PLANNING")
             {
                 var before = await Task.Run(DesktopChatAdapter.Observe, cancellationToken);
@@ -887,6 +890,11 @@ internal sealed class ProductionConversationRunner
             var decision = Decide(checkpoint, target);
             if (decision == ProductionRunnerDecision.PrepareDraft)
             {
+                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "PREPARE_DRAFT", new
+                {
+                    chatPresent = true, identityMatched = target.ExactUniqueTitle, idle = target.Idle && !target.Generating,
+                    composerEmpty = target.Draft == ""
+                }, cancellationToken);
                 var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
                 if (!await Task.Run(() => ReadExactDraft(body), cancellationToken))
                     throw new IOException($"Prompt draft did not pass exact readback. {entered.Detail} It was not sent.");
@@ -896,6 +904,11 @@ internal sealed class ProductionConversationRunner
             if (createChat && owned.Slot == "PLANNING" &&
                 !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
                 throw new IOException("Codex workspace changed before Send. The coordinator draft was preserved.");
+            await protocol.AuthorizeChatActionAsync(checkpoint, owned, "SUBMIT_PROMPT", new
+            {
+                chatPresent = true, identityMatched = target.ExactUniqueTitle, idle = target.Idle && !target.Generating,
+                draftFingerprint = DesktopPromptJournal.Fingerprint(body)
+            }, cancellationToken);
             checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
             await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -952,6 +965,7 @@ internal sealed class ProductionConversationRunner
     {
         ProductionChatObservation? previous = null;
         var verifiedSearch = false;
+        var waitAuthorized = false;
         var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
         {
@@ -1000,6 +1014,12 @@ internal sealed class ProductionConversationRunner
                 continue;
             }
             verifiedSearch = true;
+            if (!waitAuthorized)
+            {
+                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "WAIT_RESPONSE",
+                    new { identityMatched = current.ExactUniqueTitle }, cancellationToken);
+                waitAuthorized = true;
+            }
             if (current.Generating)
             {
                 previous = null;
@@ -1011,6 +1031,13 @@ internal sealed class ProductionConversationRunner
             if (decision == ProductionRunnerDecision.CaptureResponse)
             {
                 RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
+                await protocol.AuthorizeChatActionAsync(checkpoint, owned, "CAPTURE_RESPONSE", new
+                {
+                    identityMatched = current.ExactUniqueTitle, idle = current.Idle && !current.Generating,
+                    responseStable = true,
+                    lastPromptFingerprint = DesktopPromptJournal.Fingerprint(current.LastPrompt ?? ""),
+                    responseFingerprint = DesktopPromptJournal.Fingerprint(current.LastResponse ?? "")
+                }, cancellationToken);
                 return Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse);
             }
             if (decision == ProductionRunnerDecision.Reconcile)

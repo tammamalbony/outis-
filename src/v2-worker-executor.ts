@@ -2,7 +2,7 @@ import type {ClientIdentity, PromptCommand, WorkerServerPort, RawCapture, Respon
 export type WorkerPage = {
   tabId: number; url: string; state: 'NEW'|'IDLE'|'GENERATING'|'UNKNOWN'|'BLOCKED';
   draft: boolean; latestUser: string; latestUserId: string;
-  reply: string; replyId: string; replyAfterUser: boolean; complete: boolean;
+  draftFingerprint?: string; reply: string; replyId: string; replyAfterUser: boolean; complete: boolean;
   observedAt: string;
 };
 export interface WorkerBrowserPort {
@@ -10,6 +10,7 @@ export interface WorkerBrowserPort {
   prepare(command: PromptCommand): Promise<{tabId: number; url: string}>;
   // Exactly one attempt; no automatic retry, navigation, reload or draft overwrite.
   submit(command: PromptCommand, tabId: number, expectedUrl: string): Promise<void>;
+  prepareDraft(command: PromptCommand, tabId: number, expectedUrl: string): Promise<WorkerPage>;
   // Reopen only a verified saved URL. A missing provisional tab is never replaced.
   observe(command: PromptCommand, tabId: number, verifiedUrl?: string): Promise<WorkerPage>;
 }
@@ -119,9 +120,9 @@ export class WorkerExecutor {
       };
       if(j.phase==='PREPARED'){
         await authorize('submit');
-        // Persist the server intent before opening a tab or touching the composer.
+        await this.server.chatAction(client,c,c.stage==='A_INITIALIZE'?'CREATE_CHAT':'FIND_CHAT',{},c.promptId+':chat-open');
+        // Persist local opening intent before creating or reopening the tab.
         if(!j.intendedAt){j.intendedAt=new Date().toISOString();await save();}
-        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt},c.promptId+':intent');
         j.phase='OPENING';await save();
         const target=await this.browser.prepare(c);
         j.tabId=target.tabId;j.url=target.url;
@@ -139,6 +140,11 @@ export class WorkerExecutor {
           await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
         }
         if(sameText(page.latestUser,c.prompt)) {await report('Prompt is already present without recorded attempt; manual reconciliation required.');return;}
+        await this.server.chatAction(client,c,'PREPARE_DRAFT',{chatPresent:true,identityMatched:true,idle:true,composerEmpty:true},c.promptId+':draft');
+        const draft=await this.browser.prepareDraft(c,j.tabId!,j.url!);
+        if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
+        await this.server.chatAction(client,c,'SUBMIT_PROMPT',{chatPresent:true,identityMatched:true,idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send');
+        await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt??new Date().toISOString()},c.promptId+':intent');
         j.baselineUserId=page.latestUserId;
         // Save before any click; after a crash we never automatically resend.
         j.phase='ATTEMPTED';await save();
@@ -151,6 +157,9 @@ export class WorkerExecutor {
         await authorize('observe');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         j.tabId=page.tabId;await save();
+        const identityMatched=j.url===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(j.url);
+        if(!identityMatched){await report('Observed chat identity changed while waiting for the response.');return;}
+        await this.server.chatAction(client,c,'WAIT_RESPONSE',{identityMatched:true},c.promptId+':wait');
         if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
         if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
           if(j.candidate){delete j.candidate;await save();}
@@ -174,6 +183,8 @@ export class WorkerExecutor {
           j.phase='CONFIRMED';await save();
         }
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
+        await this.server.chatAction(client,c,'CAPTURE_RESPONSE',{identityMatched:true,idle:true,responseStable:true,
+          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture');
         j.phase='CAPTURED';await save();
       }
       if(j.phase==='CAPTURED'){

@@ -233,6 +233,24 @@ internal sealed class WorkflowV2Protocol
                 expectedVersion = evidence.Version, idempotencyKey = key }, ct);
     }
 
+    internal async Task AuthorizeChatActionAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned,
+        string action, object observation, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
+        if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
+            throw new IOException("Server workflow version is unavailable for chat action authorization.");
+        var result = await client.CallAsync("chat_action", new
+        {
+            workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+            ownershipEpoch = owned.OwnershipEpoch, promptId = checkpoint.Command.PromptId, observation,
+            expectedVersion, idempotencyKey = Guid.NewGuid().ToString("N")
+        }, ct);
+        if (WorkflowV2Client.RequiredString(result, "nextAction") != action ||
+            WorkflowV2Client.RequiredString(result, "promptFingerprint") != checkpoint.Command.Fingerprint)
+            throw new IOException("Server chat action authorization did not match the exact prompt.");
+    }
+
     internal async Task<JsonElement> PersistCapturedResponseAsync(DesktopPromptCheckpoint checkpoint,
         OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
     {

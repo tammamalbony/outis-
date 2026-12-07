@@ -99,6 +99,8 @@ internal sealed class WorkflowV2Client : IDisposable
     internal Task<JsonElement> WorkflowsAsync(CancellationToken ct) => CallAsync("workflows", new { }, ct);
     internal Task<JsonElement> StatusAsync(string workflowId, CancellationToken ct) =>
         CallAsync("status", new { workflowId }, ct);
+    internal Task<JsonElement> ChatStateAsync(string workflowId, string conversationId, CancellationToken ct) =>
+        CallAsync("chat_state", new { workflowId, conversationId }, ct);
     internal Task<JsonElement> CommandsAsync(CancellationToken ct, bool includeAcknowledged = false) =>
         CallAsync("commands", new { limit = 10, includeAcknowledged }, ct);
     internal Task<JsonElement> ActiveTaskAsync(string workflowId, CancellationToken ct) =>
