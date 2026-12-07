@@ -415,6 +415,16 @@ class FoundationTests(unittest.TestCase):
         for pass_number in (1, 2):
             command = pending(paired, "A0_TASK_HANDOFF")
             handoff = command["payload"]
+            init_prompt = handoff["initializationPrompt"]
+            self.assertEqual(init_prompt, f"AgentSync A0 · workflow {wid} · task {handoff['taskId']} · agent {handoff['agentId']} · conversation {handoff['conversationId']}. Initialize and wait. Return {{\"type\":\"INITIALIZATION_ACK\",\"payload\":{{\"acknowledgedIdentity\":true,\"waitConfirmed\":true}}}}.")
+            self.assertIn(f"workflow {wid} · task {handoff['taskId']}", init_prompt)
+            self.assertIn(f"agent {handoff['agentId']} · conversation {handoff['conversationId']}", init_prompt)
+            self.assertIn('"type":"INITIALIZATION_ACK"', init_prompt)
+            with v2.transaction(self.path) as db:
+                original = json.loads(db.execute("SELECT body FROM v2_commands WHERE id=?", (command["commandId"],)).fetchone()[0])
+                self.assertEqual(original.pop("initializationPrompt"), init_prompt)
+                db.execute("UPDATE v2_commands SET body=? WHERE id=?", (v2.encoded(original), command["commandId"]))
+            self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["payload"]["initializationPrompt"], init_prompt)
             self.assertEqual(handoff["repositorySetup"], verified)
             self.assertEqual(self.status(wid)["activeTaskId"], handoff["taskId"])
             self.assertNotEqual(handoff["agentId"], prior_a0)

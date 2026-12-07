@@ -329,12 +329,20 @@ def repository_setup_prompt(body):
             json.dumps(scope, ensure_ascii=True, separators=(",", ":")))
 
 
+def chrome_a0_initialization_prompt(body):
+    identity = (f"AgentSync A0 · workflow {body['workflowId']} · task {body['taskId']} · "
+                f"agent {body['agentId']} · conversation {body['conversationId']}.")
+    return identity + ' Initialize and wait. Return {"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}.'
+
+
 def enqueue(db, client_id, workflow_id, kind, body):
     if kind in ("PREPARE_TASK_LIST", "INITIALIZE_A0"):
         body = {**body, "initializationPrompt": initialization_prompt(workflow_id, kind, body),
                 "readinessPrompt": readiness_prompt(workflow_id, kind, body)}
     elif kind == "COORDINATOR_REPOSITORY_SETUP":
         body = {**body, "setupPrompt": repository_setup_prompt(body)}
+    elif kind == "A0_TASK_HANDOFF":
+        body = {**body, "initializationPrompt": chrome_a0_initialization_prompt(body)}
     command = uid()
     db.execute("INSERT INTO v2_commands VALUES(?,?,?,?,?,0)",
                (command, client_id, workflow_id, kind, encoded(body)))
@@ -2355,6 +2363,8 @@ def run(db, client, operation, body):
                 payload["readinessPrompt"] = readiness_prompt(c["workflow_id"], kind, payload)
             if kind == "COORDINATOR_REPOSITORY_SETUP" and "setupPrompt" not in payload:
                 payload["setupPrompt"] = repository_setup_prompt(payload)
+            if kind == "A0_TASK_HANDOFF" and "initializationPrompt" not in payload:
+                payload["initializationPrompt"] = chrome_a0_initialization_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
                         (kind in ("A0_TASK_HANDOFF", "A0_COORDINATOR_REPLY", "COORDINATOR_A0_REPORT") and state == "EXECUTING_TASKS") or
                         (kind in ("PREPARE_TASK_LIST", "PLANNING_DECISION") and state == "PREPARING_TASK_LIST") or
