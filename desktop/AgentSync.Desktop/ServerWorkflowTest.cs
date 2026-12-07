@@ -9,6 +9,10 @@ public partial class MainWindow
 {
     private sealed record ServerTestInstallation(string Id, string Label);
     private bool startingServerTest;
+    private bool refreshingServerTest;
+    private TextBlock? serverTestProgress;
+    private string? serverTestWorkflowId;
+    private string? serverTestOrigin;
 
     private void ShowServerWorkflowTest()
     {
@@ -43,8 +47,9 @@ public partial class MainWindow
                 var result = await client.StartServerTestAsync(selected.Id, file.Name, content, repository.Text.Trim(),
                     branch.Text.Trim(), profile.Text.Trim(), workflowShutdown.Token);
                 selectedWorkflowId = WorkflowV2Client.RequiredString(result, "workflowId");
+                serverTestWorkflowId = selectedWorkflowId;
                 status.Text = "Workflow started or queued. Follow its status below.";
-                await RefreshWorkflowsAsync(true);
+                await RefreshServerTestStatusAsync();
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
@@ -63,8 +68,9 @@ public partial class MainWindow
                 await client.HeartbeatAsync(workflowShutdown.Token);
                 var result = await client.RetryServerTestAsync(workflowShutdown.Token);
                 selectedWorkflowId = WorkflowV2Client.RequiredString(result, "workflowId");
+                serverTestWorkflowId = selectedWorkflowId;
                 status.Text = "Pending request confirmed. Follow its status below.";
-                await RefreshWorkflowsAsync(true);
+                await RefreshServerTestStatusAsync();
             }
             catch (Exception error) when (error is not OutOfMemoryException) { status.Text = "Retry did not complete: " + error.Message; }
             finally { startingServerTest = false; }
@@ -97,5 +103,36 @@ public partial class MainWindow
             Text("Repository (owner/name)", 13, Ink), repository,
             Text("Base branch", 13, Ink), branch,
             Text("TODO file", 13, Ink), path, status), choose, refresh, start, retry);
+        serverTestProgress = Text("No server test selected.", 13, Ink);
+        Section("Test progress", serverTestProgress,
+            Action("Refresh test status", async () => await RefreshServerTestStatusAsync()),
+            Action("Open workflow dashboard", () => Show("Dashboard")));
+        _ = RefreshServerTestStatusAsync();
+    }
+
+    private async Task RefreshServerTestStatusAsync()
+    {
+        if (current != "Server" || serverTab != "Workflow test" || serverTestProgress is not { } target || refreshingServerTest) return;
+        refreshingServerTest = true;
+        try
+        {
+            var client = GetWorkflowClient();
+            await client.EnsureRegisteredAsync(workflowShutdown.Token);
+            if (serverTestOrigin != client.ServerOrigin)
+            {
+                serverTestWorkflowId = null;
+                serverTestOrigin = client.ServerOrigin;
+            }
+            serverTestWorkflowId ??= client.ReadLastServerTest();
+            if (string.IsNullOrWhiteSpace(serverTestWorkflowId)) { target.Text = "No server test started yet."; return; }
+            var result = await client.StatusAsync(serverTestWorkflowId, workflowShutdown.Token);
+            if (current != "Server" || serverTab != "Workflow test" || !ReferenceEquals(target, serverTestProgress)) return;
+            target.Text = ServerTestProgress.Describe(result);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (ReferenceEquals(target, serverTestProgress)) target.Text = "Test status unavailable. Refresh after checking the server. " + error.Message;
+        }
+        finally { refreshingServerTest = false; }
     }
 }

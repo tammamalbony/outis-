@@ -107,7 +107,10 @@ internal sealed class WorkflowV2Client : IDisposable
     internal sealed record PendingServerTest(string idempotencyKey, string installationId, object todo,
         string repository, string baseBranch, string chromeProfile);
     private string ServerTestPath => Path.Combine(JournalDirectory, "server-test-pending.dpapi");
+    private string LastServerTestPath => Path.Combine(JournalDirectory, "server-test-latest.dpapi");
     internal bool HasPendingServerTest => File.Exists(ServerTestPath);
+    internal string? ReadLastServerTest() => File.Exists(LastServerTestPath)
+        ? Encoding.UTF8.GetString(DesktopSecretFile.Read(LastServerTestPath)) : null;
     internal async Task<JsonElement> StartServerTestAsync(string installationId, string name, string content,
         string repository, string baseBranch, string chromeProfile, CancellationToken ct)
     {
@@ -128,7 +131,8 @@ internal sealed class WorkflowV2Client : IDisposable
         if (!HasPendingServerTest) throw new InvalidOperationException("No pending server test request.");
         using var request = JsonDocument.Parse(DesktopSecretFile.Read(ServerTestPath));
         var result = await CallAsync("start_server_test", request.RootElement, ct);
-        _ = RequiredString(result, "workflowId");
+        var workflowId = RequiredString(result, "workflowId");
+        DesktopSecretFile.Write(LastServerTestPath, Encoding.UTF8.GetBytes(workflowId));
         File.Delete(ServerTestPath);
         return result;
     }

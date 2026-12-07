@@ -49,6 +49,12 @@ internal static class Program
             "A saved conversation with a generic title cannot be treated as new.");
         CheckProductionRunnerDecisions();
         CheckCoordinatorJournalRebind();
+        using (var testStatus = JsonDocument.Parse("{\"workflowId\":\"w\",\"name\":\"test.md\",\"state\":\"PREPARING_TASK_LIST\",\"taskCount\":0,\"completedTaskCount\":0,\"agentTracking\":[{\"slot\":\"PLANNING\",\"state\":\"INITIALIZED\",\"promptState\":\"RECONCILING\"}]}"))
+        {
+            var progress = ServerTestProgress.Describe(testStatus.RootElement);
+            Require(progress.Contains("PREPARING_TASK_LIST", StringComparison.Ordinal) && progress.Contains("RECONCILING", StringComparison.Ordinal) &&
+                progress.Contains("0/0 completed", StringComparison.Ordinal), "Test progress must report observed state rather than a pass.");
+        }
         CheckInstructionRecoveryJournal();
         CheckA0PlanValidation();
         CheckA0ExecutionContinuation();

@@ -92,7 +92,6 @@ public partial class MainWindow
                 break;
             case "Workflow test":
                 ShowServerWorkflowTest();
-                ShowWorkflowDashboard();
                 break;
             case "Reports":
                 Section("Connection report", serverReport.Count == 0

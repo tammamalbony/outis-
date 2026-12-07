@@ -18,7 +18,7 @@ public partial class MainWindow
     private readonly HashSet<string> automaticPlanningAttempts = [];
     private readonly HashSet<string> chatGptLaunchAttempts = [];
     private bool workflowTestVisible;
-    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible || current == "Server" && serverTab == "Workflow test";
+    private bool WorkflowDashboardVisible => current == "Dashboard" || workflowTestVisible;
     private string? selectedWorkflowId;
     private long? selectedWorkflowVersion;
     private string? selectedWorkflowState;
@@ -52,7 +52,7 @@ public partial class MainWindow
     {
         workflowTimer.Tick += async (_, _) =>
         {
-            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest());
+            await Task.WhenAll(RefreshWorkflowsAsync(false), RefreshWorkflowOverviewAsync(), RefreshDesktopRepositoryTest(), RefreshServerTestStatusAsync());
         };
         Loaded += async (_, _) =>
         {
