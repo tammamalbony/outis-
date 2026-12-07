@@ -67,7 +67,8 @@ export class ExtensionWorkflowClient {
       const observation=tab?.id!==undefined && tab.url?.startsWith('https://chatgpt.com/')
         ? await chatAdapter.readCommonObservation(tab.id) : undefined;
       await reportLiveDetectors(client,observation ?? {
-        activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null},
+        chat:'UNKNOWN',activity:'UNKNOWN',composer:'UNKNOWN',prompt:'UNKNOWN',detectors:{voice:null,arrow:null,stop:null},
+        lastMessage:null,lastResponse:null,link:null,name:null,
         chatType:'UNKNOWN',promptType:'UNKNOWN',workspace:'UNKNOWN',
         controls:{composerVisible:null,voiceVisible:null,sendVisible:null,sendEnabled:null,stopVisible:null,
           newChatVisible:null,chatMenuVisible:null,attachmentsVisible:null,archiveVisible:null,deleteVisible:null,

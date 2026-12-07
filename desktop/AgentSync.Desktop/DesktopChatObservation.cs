@@ -42,7 +42,11 @@ internal static class DesktopChatObservation
         var knownChat = conversation?.IsNew == true ||
             (!string.IsNullOrWhiteSpace(conversation?.Title) && !string.IsNullOrWhiteSpace(conversation?.LastMessage));
         var activity = composerState == "EMPTY" && stop == true ? "WORKING" :
-            composerState == "EMPTY" && stop == false && signals.Controls.GetValueOrDefault("Voice") == "Visible" && knownChat ? "IDLE" : "UNKNOWN";
+            // ChatGPT can hide the voice control in Codex or compact composer layouts.
+            // An empty composer and a positively absent Stop control are enough to call a
+            // readable conversation idle; requiring Voice visibility leaves fresh chats
+            // permanently UNKNOWN and prevents the server-authorized prompt from starting.
+            composerState == "EMPTY" && stop == false && knownChat ? "IDLE" : "UNKNOWN";
         var submitted = composerState == "EMPTY" && !string.IsNullOrEmpty(attemptedPrompt) &&
             DesktopPromptRecovery.Same(conversation?.LastMessage, attemptedPrompt);
         var prompt = submitted ? "SUBMITTED" : composerState == "NOT_EMPTY" && arrow == true && signals.Controls.GetValueOrDefault("Send arrow") == "Visible"

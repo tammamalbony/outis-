@@ -170,7 +170,9 @@ export class WorkerExecutor {
         await authorize('observe');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         j.tabId=page.tabId;await save();
-        const identityMatched=j.url===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(j.url);
+        const expectedUrl=j.url;
+        if(!expectedUrl){await report('The saved conversation URL is missing; response monitoring remains blocked.');return;}
+        const identityMatched=expectedUrl===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(expectedUrl);
         if(!identityMatched){await report('Observed chat identity changed while waiting for the response.');return;}
         const next=await this.server.chatAction(client,c,{identityMatched,
           ...(sameText(page.latestUser,c.prompt)?{lastPromptFingerprint:c.promptFingerprint}:{}),

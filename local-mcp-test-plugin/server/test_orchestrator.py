@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from unittest.mock import patch
@@ -814,6 +815,17 @@ class FoundationTests(unittest.TestCase):
         self.message(wid, "PROMPT_SUBMISSION", payload, prompt)
         expire()
         self.assertFalse(self.call(self.desktop, "commands", {})["commands"][0]["reclaimable"])
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET expires=? WHERE workflow_id=?", (time.time() + 120, wid))
+            db.commit()
+        self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, prompt)
+        expire()
+        resumed_command = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertTrue(resumed_command["reclaimable"])
+        resumed = self.mutate(wid, "claim_initialization", commandId=command_id)
+        self.assertEqual(resumed["ownershipEpoch"], 2)
+        resumed_command = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertTrue(resumed_command["dispatchAllowed"])
         with self.assertRaises(v2.Rejected):
             self.mutate(wid, "claim_initialization", commandId=command_id)
 
@@ -1325,7 +1337,10 @@ class FoundationTests(unittest.TestCase):
         replay = self.call(self.desktop, "cleanup_intent", intent_body)
         self.assertFalse(replay["dispatchAllowed"])
         self.assertTrue(replay["replayed"])
-        self.assertEqual(self.call(self.desktop, "commands", {})["commands"], [])
+        pending_cleanup = self.call(self.desktop, "commands", {})["commands"]
+        self.assertEqual(len(pending_cleanup), 1)
+        self.assertEqual(pending_cleanup[0]["payload"]["cleanupOperationId"], command["payload"]["cleanupOperationId"])
+        self.assertFalse(pending_cleanup[0]["dispatchAllowed"])
         result = self.message(wid, "CLEANUP_RESULT", {"cleanupOperationId": command["payload"]["cleanupOperationId"],
             "conversationId": corr["conversationId"], "agentId": corr["agentId"],
             "result": "UNCERTAIN", "evidenceRef": evidence["ref"]}, corr)

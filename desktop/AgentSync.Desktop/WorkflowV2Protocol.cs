@@ -261,7 +261,10 @@ internal sealed class WorkflowV2Protocol
         OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
     {
         Match(checkpoint, owned);
-        RequireAcknowledgment(checkpoint, DesktopPromptStage.A_INITIALIZE);
+        var registeredPlanningIdentity = checkpoint.Command.Role == "PLANNING" &&
+            checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE &&
+            checkpoint.Phase == DesktopPromptPhase.Reported && !string.IsNullOrWhiteSpace(checkpoint.ResponseRef);
+        if (!registeredPlanningIdentity) RequireAcknowledgment(checkpoint, DesktopPromptStage.A_INITIALIZE);
         return MessageAsync(checkpoint.Command.PromptId + ":initialized", owned.WorkflowId, "INITIALIZATION_ACK",
             new { agentId = owned.AgentId, conversationId = owned.ConversationId,
                 acknowledgedIdentity = true, waitConfirmed = true },

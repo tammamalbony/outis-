@@ -292,7 +292,7 @@ export const v2HttpPort:WorkerServerPort={
       observation,idempotencyKey:key});
     if(result.promptFingerprint!==command.promptFingerprint)throw new Error('Server chat action prompt mismatch.');
     const actions=['CREATE_CHAT','FIND_CHAT','PREPARE_DRAFT','SUBMIT_PROMPT','RECONCILE_SUBMISSION','WAIT_RESPONSE','CAPTURE_RESPONSE','READ_LAST_MESSAGE'];
-    if(!actions.includes(result.nextAction))throw new Error('Server returned an unsupported chat action.');
+    if(typeof result.nextAction!=='string'||!actions.includes(result.nextAction))throw new Error('Server returned an unsupported chat action.');
     return result.nextAction as import('./v2-worker-port').ChatAction;
   },
   async bindConversation(client,command,url,key){

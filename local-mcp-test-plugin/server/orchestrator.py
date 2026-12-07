@@ -313,9 +313,9 @@ def initialization_prompt(workflow_id, kind, body):
     title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
     expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
     prompt = (f"Exact conversation title: {title}\n"
-              f"First rename this conversation to exactly \"{title}\" using the chat's rename capability. "
-              "Confirm the rename only after it has actually succeeded. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. "
-              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}, conversation {conversation}. "
+              f"First rename this currently running Codex conversation to exactly \"{title}\" by calling the current-thread rename capability with source=\"codex\" and title=\"{title}\"; omit threadId so the current conversation is targeted. "
+              "The server conversation UUID below is not a Codex thread ID. Confirm the rename only after the tool returns the exact title. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. "
+              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}, server conversation {conversation}. "
               f"Do not claim external actions or repository access. Only after confirming the exact rename, reply with exactly this line and nothing else: {expected}")
     return {"body": prompt, "expectedResponse": expected}
 
@@ -697,7 +697,7 @@ def create_agent(db, workflow_id, client_id, slot):
     db.execute("INSERT INTO v2_agents VALUES(?,?,?,?,?,NULL)",
                (aid, workflow_id, slot, client_id, "INITIALIZING"))
     db.execute("INSERT INTO v2_conversations VALUES(?,?,?,?,NULL,1,?,'CREATION_PENDING')",
-               (cid, workflow_id, aid, client_id, time.time() + limit("LEASE_SECONDS", 120)))
+               (cid, workflow_id, aid, client_id, time.time() + limit("LEASE_SECONDS", 600)))
     return {"agentId": aid, "conversationId": cid, "ownershipEpoch": 1}
 
 
@@ -1192,7 +1192,7 @@ def lease_operation(db, client, w, body):
                    (c["id"],))
     else:
         raise Rejected("INVALID", "action", "Unsupported lease action")
-    expires = time.time() + limit("LEASE_SECONDS", 120)
+    expires = time.time() + limit("LEASE_SECONDS", 600)
     db.execute("UPDATE v2_conversations SET epoch=?,expires=? WHERE id=?", (epoch, expires, c["id"]))
     w = bump(db, w, client, "OWNERSHIP_RENEWED" if epoch == c["epoch"] else "OWNERSHIP_RECONCILED",
              {"conversationId": c["id"], "ownershipEpoch": epoch})
@@ -2665,7 +2665,7 @@ def begin_cleanup(db, client, w, body):
     evidence(db, w, body["evidenceRef"], client)
     db.execute("UPDATE v2_cleanup SET state='INTENDED' WHERE id=?", (cleanup["id"],))
     if scoped:
-        db.execute("UPDATE v2_conversations SET expires=? WHERE id=?", (time.time() + limit("LEASE_SECONDS", 120), c["id"]))
+        db.execute("UPDATE v2_conversations SET expires=? WHERE id=?", (time.time() + limit("LEASE_SECONDS", 600), c["id"]))
     w = bump(db, w, client, "CONVERSATION_" + cleanup["operation"] + "_INTENDED",
              {"cleanupOperationId": cleanup["id"], "conversationId": c["id"],
               "ownershipEpoch": c["epoch"], "evidenceRef": body["evidenceRef"]})
@@ -2697,7 +2697,7 @@ def prepared_coordinator(db, command, payload, state, client_id):
         AND c.provider_ref IS NULL AND c.expires<? AND a.state='INITIALIZING'
         AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1
         AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
-                    AND p.stage='A_INITIALIZE' AND p.state='PREPARED')""",
+                    AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED'))""",
         (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
          payload.get("ownershipEpoch"), time.time())).fetchone()
 
@@ -2718,18 +2718,18 @@ def claim_initialization(db, client, body):
             AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')""", (conv["id"],)).fetchone(),
              "conversationId", "Pending chat turn requires reconciliation", "CONFLICT", 409)
         db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
-                   (time.time() + limit("LEASE_SECONDS", 120), conv["id"]))
+                   (time.time() + limit("LEASE_SECONDS", 600), conv["id"]))
         return {"ownershipEpoch": conv["epoch"]}
     prepared = prepared_coordinator(db, command, payload, w["state"], client["id"])
     if prepared:
         db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
-                   (time.time() + limit("LEASE_SECONDS", 120), prepared["id"]))
+                   (time.time() + limit("LEASE_SECONDS", 600), prepared["id"]))
         w = bump(db, w, client, "PREPARED_COORDINATOR_RESUMED", {"commandId": command["id"]})
         return {"version": w["version"], "ownershipEpoch": prepared["epoch"]}
     conversation = unused_initialization(db, command, payload, w["state"], client["id"])
     need(conversation, "commandId", "Expired unused initialization required", "CONFLICT", 409)
     epoch = conversation["epoch"] + 1
-    expires = time.time() + limit("LEASE_SECONDS", 120)
+    expires = time.time() + limit("LEASE_SECONDS", 600)
     payload["ownershipEpoch"] = epoch
     db.execute("UPDATE v2_conversations SET epoch=?,expires=? WHERE id=?", (epoch, expires, conversation["id"]))
     db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(payload), command["id"]))
@@ -2816,7 +2816,7 @@ def queue_chrome_task(db, w, repository_setup, summary=None):
 def authorize_task_cleanup(db, w, task_id, conversation, operation):
     cleanup_id = uid()
     db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
-               (time.time() + limit("LEASE_SECONDS", 120), conversation["id"]))
+               (time.time() + limit("LEASE_SECONDS", 600), conversation["id"]))
     db.execute("INSERT INTO v2_cleanup VALUES(?,?,?,?,?,?,?,'AUTHORIZED',NULL)",
                (cleanup_id, w["id"], conversation["agent_id"], conversation["id"],
                 conversation["client_id"], conversation["epoch"], operation))
@@ -3009,7 +3009,7 @@ def coordinator_review(db, client, body):
             need(not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
                                 (conv["id"],)).fetchone(), "conversationId", "Outstanding coordinator prompt requires reconciliation",
                  "CONFLICT", 409)
-            db.execute("UPDATE v2_conversations SET expires=? WHERE id=?", (time.time() + limit("LEASE_SECONDS", 120), conv["id"]))
+            db.execute("UPDATE v2_conversations SET expires=? WHERE id=?", (time.time() + limit("LEASE_SECONDS", 600), conv["id"]))
         if not payload.get("priorPromptId"):
             prior = db.execute("""SELECT id,response_ref FROM v2_prompts WHERE conversation_id=?
                 AND state='RESPONSE_CAPTURED' ORDER BY rowid DESC LIMIT 1""", (conv["id"],)).fetchone()
@@ -3043,7 +3043,7 @@ def coordinator_review(db, client, body):
         if not db.execute("SELECT 1 FROM v2_prompts WHERE conversation_id=? AND state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')",
                           (a0["id"],)).fetchone():
             db.execute("UPDATE v2_conversations SET expires=? WHERE id=?",
-                       (time.time() + limit("LEASE_SECONDS", 120), a0["id"]))
+                       (time.time() + limit("LEASE_SECONDS", 600), a0["id"]))
         enqueue(db, w["uploader"], w["id"], "A0_COORDINATOR_REPLY", {
             "workflowId": w["id"], "taskId": task["id"], "reportId": payload["reportId"],
             "agentId": a0["agent_id"], "conversationId": a0["id"], "ownershipEpoch": a0["epoch"],

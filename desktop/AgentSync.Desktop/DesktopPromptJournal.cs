@@ -33,7 +33,11 @@ internal sealed class DesktopPromptJournal
     }
 
     private string KeyFor(string commandId, string promptId) => scope + ":" + Fingerprint(commandId + "\n" + promptId);
-    internal static string Fingerprint(string body) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
+    // UI Automation exposes Windows line breaks as CRLF even when the server's stored
+    // prompt is LF. Normalize them before hashing so the exact same submitted prompt
+    // has one fingerprint across transports and operating systems.
+    internal static string Fingerprint(string body) => Convert.ToHexString(
+        SHA256.HashData(Encoding.UTF8.GetBytes(body.Replace("\r\n", "\n")))).ToLowerInvariant();
 
     internal DesktopPromptCheckpoint Open(DesktopPromptCommand command)
     {
@@ -112,6 +116,26 @@ internal sealed class DesktopPromptJournal
             if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
             checkpoints[key] = rebound;
             return rebound;
+        }
+    }
+
+    // The server's SUBMITTED state is written only after Desktop observed the exact
+    // submitted prompt in the assigned conversation. If the process restarted and lost
+    // its in-memory checkpoint, adopt that server-confirmed barrier without authorizing
+    // another send.
+    internal DesktopPromptCheckpoint AdoptServerConfirmedSubmission(DesktopPromptCheckpoint current)
+    {
+        lock (gate)
+        {
+            if (current.Phase != DesktopPromptPhase.Prepared || current.Command.Role != "PLANNING" ||
+                current.Command.Stage != DesktopPromptStage.A_INITIALIZE)
+                throw new InvalidOperationException("Only a server-confirmed Planning initialization can be recovered without its local checkpoint.");
+            var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
+            var stored = Read(key);
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            var adopted = current with { Phase = DesktopPromptPhase.Submitted };
+            checkpoints[key] = adopted;
+            return adopted;
         }
     }
 

@@ -801,6 +801,16 @@ internal sealed class ProductionConversationRunner
         var checkpoint = journal.Open(desktopCommand);
 
         var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
+        if (serverPromptState == "SUBMITTED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
+            owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE)
+        {
+            // A restarted executor can lose its in-memory checkpoint after the server
+            // already confirmed submission. Adopt only that server-owned barrier; this
+            // path can inspect/capture the response but can never create or send again.
+            checkpoint = journal.AdoptServerConfirmedSubmission(checkpoint);
+            createChat = false;
+            await report("The server confirms this prompt was already submitted. Finding the existing chat and resuming response capture without resending.");
+        }
         if (!createChat && checkpoint.Phase == DesktopPromptPhase.Prepared)
         {
             var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
@@ -985,12 +995,17 @@ internal sealed class ProductionConversationRunner
             else if (state is not ("SUBMITTED" or "RESPONSE_CAPTURED"))
                 throw new IOException("Server prompt state does not permit recovery. Preserve uncertainty and contact the operator.");
         }
+        var initialCoordinatorPrompt = owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE;
         if (checkpoint.Phase is DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted)
-            checkpoint = await CaptureStableResponseAsync(checkpoint, owned, createChat);
+            checkpoint = await CaptureStableResponseAsync(checkpoint, owned, initialCoordinatorPrompt);
         if (checkpoint.Phase != DesktopPromptPhase.ResponseCaptured)
             throw new IOException("Prompt is not durably captured; no next stage will run.");
-        RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
-        var observation = await ObserveExactAsync(checkpoint, createChat);
+        // Planning initialization is acknowledged from the registered exact-title
+        // conversation and its captured turn below. The model's title-rename token is
+        // not reliable evidence because Codex thread IDs differ from server conversation IDs.
+        if (!(owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE))
+            RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
+        var observation = await ObserveExactAsync(checkpoint, initialCoordinatorPrompt);
         await protocol.RegisterVerifiedConversationAsync(checkpoint, owned, observation,
             CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
         var saved = await protocol.PersistCapturedResponseAsync(checkpoint, owned,
@@ -1031,16 +1046,32 @@ internal sealed class ProductionConversationRunner
             }
             if (!current.ExactUniqueTitle)
             {
-                verifiedSearch = false;
-                if (initial)
+                if (initial && current.Idle && !current.Generating && current.Draft == "")
                 {
-                    await report($"The response is preserved. Rename the active conversation exactly to: {checkpoint.Command.ExactTitle}; the runner is waiting without resending.");
+                    // The owned chat may no longer be the foreground Codex conversation.
+                    // Search by its exact server-issued title only while the current
+                    // composer is empty and idle, then re-verify the submitted turn.
+                    current = await ObserveExactAsync(checkpoint, initial, reopen: true);
+                    if (current.Readable && current.ExactUniqueTitle)
+                        verifiedSearch = true;
+                    else
+                    {
+                        verifiedSearch = false;
+                        await report($"The response is preserved. Searching for the exact server-named conversation: {checkpoint.Command.ExactTitle}; no prompt will be resent.");
+                        await Task.Delay(1500, cancellationToken);
+                        continue;
+                    }
+                }
+                else if (initial)
+                {
+                    verifiedSearch = false;
+                    await report("The response is preserved. The active chat is busy or has a draft, so Desktop will not navigate away; no prompt will be resent.");
                     await Task.Delay(1500, cancellationToken);
                     continue;
                 }
-                throw new IOException("Owned title changed or is ambiguous; reconcile without resending.");
+                else throw new IOException("Owned title changed or is ambiguous; reconcile without resending.");
             }
-            current = await ObserveExactAsync(checkpoint, initial, reopen: !verifiedSearch);
+            else current = await ObserveExactAsync(checkpoint, initial, reopen: !verifiedSearch);
             // Search and accessibility may briefly be unavailable while a chat is rendering
             // or another window has focus. Keep the submitted prompt intact and renew the
             // lease while waiting; an unreadable observation is never proof of delivery.
@@ -1101,12 +1132,8 @@ internal sealed class ProductionConversationRunner
 
     private async Task<ProductionChatObservation> ObserveExactAsync(DesktopPromptCheckpoint checkpoint, bool initial, bool reopen = true)
     {
-        var exact = await Task.Run(DesktopChatAdapter.ReadCurrentConversation, cancellationToken);
-        if (exact?.Title != checkpoint.Command.ExactTitle)
-        {
-            await report($"Pause: rename the active ChatGPT conversation to exactly: {checkpoint.Command.ExactTitle}");
-            throw new IOException("Provider does not expose a verified rename action. Rename the active chat manually, then rerun after reconciliation.");
-        }
+        // ObserveVerified refuses to search when the current composer contains a draft and
+        // verifies the exact unique title plus prompt after navigating to a match.
         return await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
     }
 
