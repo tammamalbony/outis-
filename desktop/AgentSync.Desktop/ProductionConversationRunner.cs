@@ -433,14 +433,14 @@ internal sealed class ProductionConversationRunner
             }
         }
 
-        const string instructions = """
-            Review the exact repository and base branch below. Use read-only observations to report the actual head branch, full commit ID, remote synchronization, and observed pull request state. Use null for pullRequest only if no pull request applies. Report the build, tests, and outstanding issues from observed evidence. Do not modify files, refs, or pull requests, or commit, push, or merge. Describe the source of each observation, such as the command and relevant result. Use FAIL, BLOCKED, or NOT_RUN for checks lacking passing evidence. Include all unresolved issues in blockers. Never invent repository facts or passing checks.
-            Return exactly one JSON object:
-            {"type":"REPOSITORY_CLOSEOUT","payload":{"repository":"exact repository","baseBranch":"exact base branch","headBranch":"observed branch","headCommit":"full Git commit ID","pullRequest":null,"merge":"NOT_AUTHORIZED","checks":[{"name":"observed check","result":"PASS","observation":"specific observation and source"}],"blockers":[]}}
-            """;
-        var scope = JsonSerializer.Serialize(new { repository, baseBranch });
-        var body = $"{CloseoutPromptHeader}\n{instructions}\nRepository scope: {scope}";
-        var command = JsonSerializer.SerializeToElement(new { commandId = $"a0-closeout-{workflowId}-{priorId}", workflowId });
+        var commandId = $"a0-closeout-{workflowId}-{priorId}";
+        var body = await protocol.SavedPromptAsync(commandId, DesktopPromptStage.C_WORK, cancellationToken);
+        if (body is null)
+        {
+            var prompt = await client.CallAsync("desktop_a0_closeout_prompt", new { workflowId }, cancellationToken);
+            body = WorkflowV2Client.RequiredString(prompt, "prompt");
+        }
+        var command = JsonSerializer.SerializeToElement(new { commandId, workflowId });
         var checkpoint = await RunPromptAsync(command, owned, RegisteredTitle(conversation), DesktopPromptStage.C_WORK,
             body, null, priorPrompt, priorResponse, createChat: false);
         if (checkpoint.Phase != DesktopPromptPhase.Reported || string.IsNullOrWhiteSpace(checkpoint.ResponseRef))

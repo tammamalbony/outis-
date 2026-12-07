@@ -1280,10 +1280,18 @@ class FoundationTests(unittest.TestCase):
 
     def test_repository_closeout_report_waits_for_independent_operator(self):
         wid, _, a0, _ = self.prepare_two_tasks()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_closeout_prompt", {"workflowId": wid})
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("UPDATE v2_tasks SET state='COMPLETED' WHERE workflow_id=?", (wid,))
             db.execute("UPDATE v2_workflows SET cursor=2,state='REPOSITORY_CLOSEOUT' WHERE id=?", (wid,))
             db.commit()
+        closeout = self.call(self.desktop, "desktop_a0_closeout_prompt", {"workflowId": wid})["prompt"]
+        self.assertIn('"repository":"owner/repo"', closeout)
+        self.assertIn('"baseBranch":"main"', closeout)
+        self.assertIn('"merge":"NOT_AUTHORIZED"', closeout)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "desktop_a0_closeout_prompt", {"workflowId": wid})
         a0.pop("taskId")
         prompt = self.capture(wid, a0, "C_WORK")
         record = self.mutate(wid, "record", kind="EVIDENCE", content="Captured A0 report; operator verification pending.")

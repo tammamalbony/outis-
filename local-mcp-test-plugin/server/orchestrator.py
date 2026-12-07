@@ -387,6 +387,14 @@ def desktop_a0_plan_prompt(workflow_id, task, summary, decision=None):
     return prompt
 
 
+def desktop_a0_closeout_prompt(repository, base_branch):
+    scope = json.dumps({"repository": repository, "baseBranch": base_branch}, ensure_ascii=True, separators=(",", ":"))
+    return ("AgentSync 2 repository closeout review\n"
+            "Review the exact repository and base branch below. Use read-only observations to report the actual head branch, full commit ID, remote synchronization, and observed pull request state. Use null for pullRequest only if no pull request applies. Report the build, tests, and outstanding issues from observed evidence. Do not modify files, refs, or pull requests, or commit, push, or merge. Describe the source of each observation, such as the command and relevant result. Use FAIL, BLOCKED, or NOT_RUN for checks lacking passing evidence. Include all unresolved issues in blockers. Never invent repository facts or passing checks.\n"
+            'Return exactly one JSON object:\n{"type":"REPOSITORY_CLOSEOUT","payload":{"repository":"exact repository","baseBranch":"exact base branch","headBranch":"observed branch","headCommit":"full Git commit ID","pullRequest":null,"merge":"NOT_AUTHORIZED","checks":[{"name":"observed check","result":"PASS","observation":"specific observation and source"}],"blockers":[]}}\n'
+            "Repository scope: " + scope)
+
+
 def repository_setup_prompt(body):
     scope = {key: body[key] for key in ("repository", "baseBranch", "headBranch")}
     return ("Begin the separate repository-setup stage of your AgentSync coordinator skill. Use the authorized repository tools to initialize the exact GitHub repository and base below, prepare the exact workflow branch, and create or locate its open draft PR against that base. Preserve existing work, keep setup changes minimal, and leave the base untouched. Reuse the matching open PR if it already exists. If the available tools cannot do this, report the concrete blocker. Never invent a PR or claim successful setup without observing it.\n"
@@ -2415,6 +2423,11 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "desktop_a0_closeout_prompt":
+        fields(body, ("workflowId",))
+        w = member(db, client, body["workflowId"], desktop=True)
+        need(w["state"] == "REPOSITORY_CLOSEOUT", "workflowId", "Repository closeout state required", "CONFLICT", 409)
+        return {"prompt": desktop_a0_closeout_prompt(w["repository"], w["base_branch"])}
     if operation == "desktop_a0_plan_prompt":
         fields(body, ("workflowId", "taskId"), ("decisionCommandId",))
         w = member(db, client, body["workflowId"], desktop=True)
