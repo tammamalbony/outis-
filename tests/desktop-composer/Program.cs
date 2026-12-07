@@ -442,23 +442,6 @@ internal static class Program
 
     private static void CheckA0RoundReviewPackets()
     {
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", "finish-1", true), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.E_FINISH,
-            "A fully finished worker set should select the A0 E_FINISH path.");
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("BLOCKED", null, false), ("NOT_REQUIRED", null, false)]) == DesktopPromptStage.D_FOLLOW_UP,
-            "An incomplete worker outcome should select bounded D_FOLLOW_UP.");
-        RequireThrows(() => ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", null, false)]), "A successful worker without its finish ID must stop review.");
-        Require(!ProductionConversationRunner.HasExactTaskFinishSet(1, false) &&
-            !ProductionConversationRunner.HasExactTaskFinishSet(2, false) &&
-            ProductionConversationRunner.HasExactTaskFinishSet(1, true) &&
-            ProductionConversationRunner.HasExactTaskFinishSet(2, true),
-            "Task completion in every round requires an exact task-wide latest-worker finish summary.");
-        Require(ProductionConversationRunner.SelectRoundReviewStage([
-            ("WORK_COMPLETE", "finish-round-1", true), ("WORK_COMPLETE", "finish-round-2", true)]) == DesktopPromptStage.E_FINISH,
-            "Workers completed across different rounds should permit E_FINISH when the task-wide summary supplies their latest finishes.");
-
         using var taskDocument = JsonDocument.Parse("{\"taskId\":\"task-1\",\"acceptanceCriteria\":[\"Build passes\"]}");
         var assignment = new object[]
         {

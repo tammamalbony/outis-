@@ -1421,6 +1421,27 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(finishes["A3"]["roundId"], rid2)
         self.assertEqual(finishes["A3"]["finishMessageId"], finish_ids[2])
         self.assertTrue(finishes["A3"]["resultMessageId"])
+        review_request = {"workflowId": wid, "taskId": task["taskId"], "roundId": rid2}
+        self.assertEqual(self.call(self.desktop, "desktop_a0_review_stage", review_request)["stage"], "E_FINISH")
+        with self.assertRaises(v2.Rejected):
+            self.call(self.extension, "desktop_a0_review_stage", review_request)
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_stage", {**review_request, "roundId": rid})
+        with closing(sqlite3.connect(self.path)) as db:
+            original = db.execute("SELECT result_body,finish_message_id FROM v2_executions WHERE id=?", (wc["executionId"],)).fetchone()
+            result_body = json.loads(original[0])
+            result_body["outcome"] = "FOLLOW_UP_REQUIRED"
+            db.execute("UPDATE v2_executions SET result_body=?,finish_message_id=NULL WHERE id=?", (v2.encoded(result_body), wc["executionId"]))
+            db.commit()
+        self.assertEqual(self.call(self.desktop, "desktop_a0_review_stage", review_request)["stage"], "D_FOLLOW_UP")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_executions SET result_body=? WHERE id=?", (original[0], wc["executionId"]))
+            db.commit()
+        with self.assertRaises(v2.Rejected):
+            self.call(self.desktop, "desktop_a0_review_stage", review_request)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_executions SET finish_message_id=? WHERE id=?", (original[1], wc["executionId"]))
+            db.commit()
         pc, ack = self.finish(wid, a0, self.desktop)
         finish_ids.append(ack)
         evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Fixture acceptance evidence")

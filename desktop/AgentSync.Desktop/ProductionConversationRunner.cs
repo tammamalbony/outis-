@@ -77,19 +77,6 @@ internal sealed class ProductionConversationRunner
             item.TryGetProperty("optionId", out var itemOption) && itemOption.GetString() == option.GetString());
     }
 
-    internal static DesktopPromptStage SelectRoundReviewStage(
-        IReadOnlyList<(string Outcome, string? FinishMessageId, bool ScopeComplete)> workers)
-    {
-        if (workers.Any(worker => worker.Outcome == "WORK_COMPLETE" && string.IsNullOrWhiteSpace(worker.FinishMessageId)))
-            throw new IOException("A successful worker is missing its finish acknowledgment.");
-        return workers.All(worker => worker.Outcome == "NOT_REQUIRED" ||
-            worker.Outcome == "WORK_COMPLETE" && worker.ScopeComplete)
-            ? DesktopPromptStage.E_FINISH : DesktopPromptStage.D_FOLLOW_UP;
-    }
-
-    internal static bool HasExactTaskFinishSet(int roundPosition, bool taskWideFinishSummaryAvailable) =>
-        roundPosition >= 1 && taskWideFinishSummaryAvailable;
-
     internal async Task RunCommandAsync(JsonElement command)
     {
         if (!command.TryGetProperty("dispatchAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True)
@@ -358,12 +345,13 @@ internal sealed class ProductionConversationRunner
             throw new IOException("Server summary is truncated; A0 cannot verify exact worker evidence.");
         await VerifyWorkerRoundEvidenceAsync(workflowId, taskId, round);
         var taskWorkerRecords = await VerifyTaskLatestWorkerEvidenceAsync(workflowId, taskId, summary);
-        var stage = SelectRoundReviewStage(taskWorkerRecords.Select(worker =>
-            (worker.Outcome, worker.FinishMessageId, worker.FinishScopeComplete)).ToArray());
-        if (stage == DesktopPromptStage.E_FINISH && !HasExactTaskFinishSet(roundPosition, taskWideFinishSummaryAvailable: true))
-            throw new IOException("Task-wide worker finish summary is incomplete; A0 completion remains paused.");
-        if (stage == DesktopPromptStage.D_FOLLOW_UP && roundPosition >= 10)
-            throw new IOException("Server round limit reached; no D_FOLLOW_UP prompt or new round will be created.");
+        var reviewDecision = await client.CallAsync("desktop_a0_review_stage", new { workflowId, taskId, roundId }, cancellationToken);
+        var stage = WorkflowV2Client.RequiredString(reviewDecision, "stage") switch
+        {
+            "E_FINISH" => DesktopPromptStage.E_FINISH,
+            "D_FOLLOW_UP" => DesktopPromptStage.D_FOLLOW_UP,
+            _ => throw new IOException("Server returned an unsupported A0 review stage.")
+        };
 
         var (owned, conversation) = RequireA0Owner(status, workflowId);
         var prompts = conversation.GetProperty("prompts");

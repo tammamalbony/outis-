@@ -2423,6 +2423,27 @@ def delete_workflow(db, client, body):
 
 
 def run(db, client, operation, body):
+    if operation == "desktop_a0_review_stage":
+        fields(body, ("workflowId", "taskId", "roundId"))
+        w = member(db, client, body["workflowId"], desktop=True)
+        task = active_task_row(db, w)
+        round_row = latest_round(db, task["id"]) if task else None
+        need(w["state"] == "EXECUTING_TASKS" and task and task["id"] == body["taskId"] and
+             round_row and round_row["id"] == body["roundId"] and round_row["state"] == "REVIEW",
+             "roundId", "Current active task review round required", "CONFLICT", 409)
+        need(1 <= round_row["position"] <= 10, "roundId", "Round position outside allowed bounds", "CONFLICT", 409)
+        summary = compact_task_summary(db, w, task)
+        need(not summary.get("truncated") and all(not row.get("truncated") for row in summary["round"]["outcomes"]),
+             "roundId", "Complete worker summary required", "CONFLICT", 409)
+        workers = summary["workerFinishes"]
+        for worker in workers:
+            need(worker["outcome"] != "WORK_COMPLETE" or worker["finishMessageId"],
+                 "roundId", "Successful worker missing finish acknowledgment", "CONFLICT", 409)
+        stage = "E_FINISH" if all(worker["outcome"] == "WORK_COMPLETE" and worker["scopeComplete"] is True
+                                  for worker in workers) else "D_FOLLOW_UP"
+        need(stage != "D_FOLLOW_UP" or round_row["position"] < 10,
+             "roundId", "Round limit reached", "CONFLICT", 409)
+        return {"stage": stage}
     if operation == "desktop_a0_closeout_prompt":
         fields(body, ("workflowId",))
         w = member(db, client, body["workflowId"], desktop=True)
