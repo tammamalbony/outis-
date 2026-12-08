@@ -312,11 +312,12 @@ def initialization_prompt(workflow_id, kind, body):
     agent, conversation = body["agentId"], body["conversationId"]
     title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
     expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
-    prompt = (f"Exact conversation title: {title}\n"
-              f"First rename this currently running Codex conversation to exactly \"{title}\" by calling the current-thread rename capability with source=\"codex\" and title=\"{title}\"; omit threadId so the current conversation is targeted. "
-              "The server conversation UUID below is not a Codex thread ID. Confirm the rename only after the tool returns the exact title. If you cannot rename or verify the title, explain the blocker and do not send the confirmation token. "
-              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}, server conversation {conversation}. "
-              f"Do not claim external actions or repository access. Only after confirming the exact rename, reply with exactly this line and nothing else: {expected}")
+    prompt = (f"Exact conversation title: {title}. Desktop has already created or selected this chat and verifies its visible title.\n"
+              f"AgentSync tracking conversation ID: {conversation} (internal server ID only; it is not a Codex thread ID). "
+              "Do not try to rename, search for, or access a Codex chat by using this ID. "
+              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}. "
+              "Initialize this role and wait for the next server-issued instruction. Do not claim external actions or repository access. "
+              f"Reply with exactly this line and nothing else: {expected}")
     return {"body": prompt, "expectedResponse": expected}
 
 

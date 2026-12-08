@@ -164,12 +164,16 @@ internal sealed class ProductionConversationRunner
         if (recordedInstructions.ValueKind == JsonValueKind.Object)
             instructions.Body = await ReadWholeRecordAsync(workflowId, "PROMPT",
                 WorkflowV2Client.RequiredString(recordedInstructions, "promptId"));
-        var identityCheckpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.A_INITIALIZE,
+        var identityRun = await RunPromptWithOwnershipAsync(command, owned, title, DesktopPromptStage.A_INITIALIZE,
             identity.Body, identity.Expected, null, null, createChat: true);
+        owned = identityRun.Owned;
+        var identityCheckpoint = identityRun.Checkpoint;
         await protocol.AcknowledgeInitializationAsync(identityCheckpoint, owned, CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
 
-        var instructionCheckpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.B_INSTRUCTIONS,
+        var instructionRun = await RunPromptWithOwnershipAsync(command, owned, title, DesktopPromptStage.B_INSTRUCTIONS,
             instructions.Body, instructions.Expected, identity.Body, identityCheckpoint.Response, createChat: false);
+        owned = instructionRun.Owned;
+        var instructionCheckpoint = instructionRun.Checkpoint;
         await protocol.AcknowledgeInstructionsAsync(instructionCheckpoint, owned, instructions.Version,
             CurrentVersion(await StatusAsync(workflowId)), cancellationToken);
 
@@ -789,9 +793,34 @@ internal sealed class ProductionConversationRunner
         string? previousResponse, bool createChat, string? taskId = null, string? roundId = null,
         string? executionId = null, string? blockerMessageId = null)
     {
-        var prompt = await protocol.RecordPromptAsync(WorkflowV2Client.RequiredString(command, "commandId") + ":" + stage, owned, stage, body,
-            taskId, CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken,
-            roundId, executionId, blockerMessageId);
+        var result = await RunPromptWithOwnershipAsync(command, owned, title, stage, body, expected,
+            previousPrompt, previousResponse, createChat, taskId, roundId, executionId, blockerMessageId);
+        return result.Checkpoint;
+    }
+
+    private async Task<(DesktopPromptCheckpoint Checkpoint, OwnedDesktopConversation Owned)> RunPromptWithOwnershipAsync(JsonElement command, OwnedDesktopConversation owned,
+        string title, DesktopPromptStage stage, string body, string? expected, string? previousPrompt,
+        string? previousResponse, bool createChat, string? taskId = null, string? roundId = null,
+        string? executionId = null, string? blockerMessageId = null)
+    {
+        var startingStatus = await StatusAsync(owned.WorkflowId);
+        var ownedState = startingStatus.GetProperty("ownedConversations").EnumerateArray().Single(item =>
+            WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
+        var existingPrompt = stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS
+            ? ownedState.GetProperty("prompts").EnumerateArray().FirstOrDefault(item =>
+                ReadRecoveryText(item, "stage") == stage.ToString())
+            : default;
+        DesktopRecordReceipt prompt;
+        if (existingPrompt.ValueKind == JsonValueKind.Object)
+        {
+            if (ReadRecoveryText(existingPrompt, "fingerprint") != DesktopPromptJournal.Fingerprint(body))
+                throw new IOException("Server has a different prompt recorded for this stage; preserve it for reconciliation.");
+            prompt = new(WorkflowV2Client.RequiredString(existingPrompt, "promptId"),
+                DesktopPromptJournal.Fingerprint(body), CurrentVersion(startingStatus));
+        }
+        else
+            prompt = await protocol.RecordPromptAsync(WorkflowV2Client.RequiredString(command, "commandId") + ":" + stage, owned, stage, body,
+                taskId, CurrentVersion(startingStatus), cancellationToken, roundId, executionId, blockerMessageId);
         var desktopCommand = new DesktopPromptCommand(WorkflowV2Client.RequiredString(command, "commandId"),
             client.ClientId!, owned.WorkflowId, owned.AgentId, owned.Slot, owned.ConversationId,
             owned.OwnershipEpoch, prompt.Version, prompt.Reference, stage, title, body,
@@ -885,8 +914,9 @@ internal sealed class ProductionConversationRunner
 
         if (checkpoint.Phase == DesktopPromptPhase.Reported)
         {
-            RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
-            return checkpoint;
+            if (!(owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE))
+                RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
+            return (checkpoint, owned);
         }
         if (checkpoint.Phase is DesktopPromptPhase.CreationIntended)
             throw new IOException("Chat creation was interrupted. Inspect the active ChatGPT window and reconcile; the runner will not create another chat.");
@@ -997,7 +1027,11 @@ internal sealed class ProductionConversationRunner
         }
         var initialCoordinatorPrompt = owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE;
         if (checkpoint.Phase is DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted)
-            checkpoint = await CaptureStableResponseAsync(checkpoint, owned, initialCoordinatorPrompt);
+        {
+            var captured = await CaptureStableResponseAsync(checkpoint, owned, initialCoordinatorPrompt);
+            checkpoint = captured.Checkpoint;
+            owned = captured.Owned;
+        }
         if (checkpoint.Phase != DesktopPromptPhase.ResponseCaptured)
             throw new IOException("Prompt is not durably captured; no next stage will run.");
         // Planning initialization is acknowledged from the registered exact-title
@@ -1023,21 +1057,30 @@ internal sealed class ProductionConversationRunner
         }
         var saved = await protocol.PersistCapturedResponseAsync(checkpoint, owned,
             CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-        return journal.Transition(checkpoint, DesktopPromptPhase.Reported,
-            responseRef: WorkflowV2Client.RequiredString(saved, "responseRef"));
+        return (journal.Transition(checkpoint, DesktopPromptPhase.Reported,
+            responseRef: WorkflowV2Client.RequiredString(saved, "responseRef")), owned);
     }
 
-    private async Task<DesktopPromptCheckpoint> CaptureStableResponseAsync(DesktopPromptCheckpoint checkpoint,
+    private async Task<(DesktopPromptCheckpoint Checkpoint, OwnedDesktopConversation Owned)> CaptureStableResponseAsync(DesktopPromptCheckpoint checkpoint,
         OwnedDesktopConversation owned, bool initial)
     {
         ProductionChatObservation? previous = null;
         var exactTitleSearchAttempted = false;
         var waitAuthorized = false;
+        var leaseNeedsReconciliation = false;
+        if (owned.Slot == "PLANNING" && checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE &&
+            checkpoint.Phase == DesktopPromptPhase.Submitted)
+        {
+            var state = await StatusAsync(owned.WorkflowId);
+            var conversation = state.GetProperty("ownedConversations").EnumerateArray().Single(item =>
+                WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
+            leaseNeedsReconciliation = conversation.TryGetProperty("leaseExpired", out var expired) && expired.ValueKind == JsonValueKind.True;
+        }
         var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (owned.Slot == "PLANNING" && DateTimeOffset.UtcNow >= nextRenewal)
+            if (!leaseNeedsReconciliation && owned.Slot == "PLANNING" && DateTimeOffset.UtcNow >= nextRenewal)
             {
                 var state = await StatusAsync(owned.WorkflowId);
                 await client.CallAsync("lease", new
@@ -1104,7 +1147,7 @@ internal sealed class ProductionConversationRunner
                 await Task.Delay(1500, cancellationToken);
                 continue;
             }
-            if (!waitAuthorized)
+            if (!waitAuthorized && !leaseNeedsReconciliation)
             {
                 var waitObservation = new Dictionary<string, object> { ["identityMatched"] = current.ExactUniqueTitle };
                 if (DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body))
@@ -1124,6 +1167,23 @@ internal sealed class ProductionConversationRunner
             var decision = Decide(checkpoint, current, previous);
             if (decision == ProductionRunnerDecision.CaptureResponse)
             {
+                if (leaseNeedsReconciliation)
+                {
+                    if (checkpoint.Phase != DesktopPromptPhase.Submitted || owned.Slot != "PLANNING" ||
+                        checkpoint.Command.Stage != DesktopPromptStage.A_INITIALIZE || previous is null ||
+                        !MatchesRecoveredTurn(checkpoint.Command, previous, current))
+                        throw new IOException("Expired lease can only be reconciled from two matching observations of the already-submitted Planning initialization. No prompt was resent.");
+                    var evidence = await protocol.RecordEvidenceAsync(checkpoint.Command.PromptId + ":expired-lease-observation",
+                        owned.WorkflowId,
+                        $"Desktop observed the exact registered title '{checkpoint.Command.ExactTitle}', the recorded prompt fingerprint {checkpoint.Command.Fingerprint}, an empty composer, and the same idle response twice. This evidence authorizes capture only; no chat was created and no prompt was sent.",
+                        CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+                    var lease = await protocol.LeaseAsync(checkpoint.Command.PromptId + ":expired-lease-reconcile",
+                        owned, "RECONCILE", evidence.Reference, CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+                    checkpoint = Journal(owned).RebindSubmittedInitialization(checkpoint, lease);
+                    owned = owned with { OwnershipEpoch = lease.GetProperty("ownershipEpoch").GetInt64() };
+                    leaseNeedsReconciliation = false;
+                    await report("The expired Planning lease was reconciled from two matching observations. The submitted prompt remains unchanged and will not be resent.");
+                }
                 // Planning initialization is identity-checked by the exact registered
                 // title and submitted prompt. Capture its stable answer even if an older
                 // already-submitted prompt requested a token this Codex turn cannot emit.
@@ -1137,7 +1197,7 @@ internal sealed class ProductionConversationRunner
                     responseFingerprint = DesktopPromptJournal.Fingerprint(current.LastResponse ?? "")
                 }, cancellationToken);
                 if (captureAction != "CAPTURE_RESPONSE") throw new IOException("Server did not authorize capture of the stable response.");
-                return Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse);
+                return (Journal(owned).Transition(checkpoint, DesktopPromptPhase.ResponseCaptured, current.LastResponse), owned);
             }
             if (decision == ProductionRunnerDecision.Reconcile)
                 throw new IOException("Current conversation differs from the durable prompt intent. Reconcile; no resend is allowed.");
