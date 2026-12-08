@@ -20,7 +20,12 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     ? location.origin+(location.pathname==='/'?'/':location.pathname.replace(/\/$/,'')) : '';
   const visible=(e:HTMLElement|null)=>!!e&&e.getClientRects().length>0;
   const enabled=(e:HTMLButtonElement)=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!e.closest('[aria-disabled="true"]');
-  const composer=()=>document.querySelector<HTMLElement>('[data-testid="prompt-textarea"],#prompt-textarea');
+  const composer=()=>{
+    const inputs=Array.from(document.querySelectorAll<HTMLElement>(
+      '[data-testid="prompt-textarea"],#prompt-textarea,main [contenteditable="true"][role="textbox"],main textarea[aria-label^="Work with"]',
+    )).filter(e=>visible(e)&&(e.isContentEditable||e instanceof HTMLTextAreaElement));
+    return inputs.length===1?inputs[0]:null;
+  };
   const value=(e:HTMLElement|null)=>e instanceof HTMLTextAreaElement||e instanceof HTMLInputElement?e.value:e?.innerText??'';
   const messages=()=>Array.from(document.querySelectorAll<HTMLElement>('[data-message-author-role="user"],[data-message-author-role="assistant"]'))
     .filter(e=>!e.parentElement?.closest('[data-message-author-role="user"],[data-message-author-role="assistant"]'));
@@ -29,7 +34,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
   const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send (?:prompt|message)$/i.test(b.getAttribute('aria-label')||''));
   const stop=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
-  const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||''));
+  const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
   const blocked=()=>Array.from(document.querySelectorAll<HTMLElement>('[role="alert"],[data-testid*="error" i],[data-testid*="toast" i]')).filter(visible)
     .some(e=>/error|limit|failed|try again|verify|captcha|sign in|account changed/i.test(e.innerText))||
     !!document.querySelector('iframe[src*="captcha"],[data-testid*="login" i]');
@@ -50,7 +55,13 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
       latestUserId:id(user),reply:complete?body:'',replyId:id(reply),
       replyAfterUser:!!reply&&!!user&&nodes.indexOf(reply)>nodes.indexOf(user),complete,observedAt:new Date().toISOString()};
   };
-  if(prompt===null)return snapshot();
+  const draftFingerprint=async(text:string)=>Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),v=>v.toString(16).padStart(2,'0')
+  ).join('');
+  if(prompt===null){
+    const page=snapshot();
+    return page.draft?{...page,draftFingerprint:await draftFingerprint(value(composer()).replace(/\r\n/g,'\n'))}:page;
+  }
   const before=snapshot();
   const currentDraft=()=>value(composer()).replace(/\r\n/g,'\n');
   if(canonical()!==expected||!(Date.parse(expiresAt)>Date.now())||
@@ -74,8 +85,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   if(draftOnly){
     if(canonical()!==expected||currentDraft()!==prompt.replace(/\r\n/g,'\n'))
       throw new Error('Could not verify the recovery draft.');
-    const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(currentDraft()))),v=>v.toString(16).padStart(2,'0')).join('');
-    return {...snapshot(),draftFingerprint:hash};
+    return {...snapshot(),draftFingerprint:await draftFingerprint(currentDraft())};
   }
   const deadline=Math.min(Date.now()+4000,Date.parse(expiresAt));
   while(Date.now()<deadline){
@@ -127,7 +137,12 @@ async function cleanExactPage(tabId:number,expectedUrl:string,operation:'ARCHIVE
     const label=(e:Element)=>((e as HTMLElement).innerText||e.getAttribute('aria-label')||'').trim().replace(/\s+/g,' ');
     const enabled=(e:HTMLElement)=>visible(e)&&!(e as HTMLButtonElement).disabled&&e.getAttribute('aria-disabled')!=='true'&&!e.closest('[aria-disabled="true"]');
     const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
-    const composer=()=>document.querySelector<HTMLElement>('[data-testid="prompt-textarea"],#prompt-textarea');
+    const composer=()=>{
+    const inputs=Array.from(document.querySelectorAll<HTMLElement>(
+      '[data-testid="prompt-textarea"],#prompt-textarea,main [contenteditable="true"][role="textbox"],main textarea[aria-label^="Work with"]',
+    )).filter(e=>visible(e)&&(e.isContentEditable||e instanceof HTMLTextAreaElement));
+    return inputs.length===1?inputs[0]:null;
+  };
     const value=(e:HTMLElement|null)=>e instanceof HTMLTextAreaElement||e instanceof HTMLInputElement?e.value:e?.innerText??'';
     const stopping=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
     const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||''));
@@ -258,6 +273,25 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
     }
     throw new Error('New chat did not become ready.');
   },
+  async recoverOpening(command){
+    if(command.stage!=='A_INITIALIZE'||command.conversationUrl)return;
+    await requireAccess();
+    const storage=await browser.storage.session.get();
+    const saved=storage[sessionKey(command.promptId)];
+    const claimed=new Set(Object.entries(storage).filter(([key])=>key.startsWith(sessionKey(''))).map(([,id])=>id));
+    const candidates=(await browser.tabs.query({url:home})).filter(tab=>
+      tab.id!==undefined&&tab.url===home&&!tab.pendingUrl&&!tab.incognito&&
+      (saved!==undefined?tab.id===saved:!claimed.has(tab.id))
+    );
+    const pages=await Promise.all(candidates.map(tab=>inspect(tab.id!,home,null,command.leaseExpiresAt)));
+    const fresh=pages.filter(page=>page.url===home&&page.state==='NEW'&&!page.latestUserId);
+    const drafted=fresh.filter(page=>page.draftFingerprint===command.promptFingerprint);
+    const selected=drafted.length===1?drafted[0]:
+      drafted.length===0&&candidates.length===1&&fresh.length===1&&!fresh[0].draft?fresh[0]:undefined;
+    if(!selected)return;
+    await browser.storage.session.set({[sessionKey(command.promptId)]:selected.tabId});
+    return {tabId:selected.tabId,url:home};
+  },
   async submit(command,tabId,expectedUrl){
     await requireAccess();
     const tab=await browser.tabs.get(tabId);
@@ -288,12 +322,18 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
       return page;
     }
     const saved=await browser.storage.session.get(sessionKey(command.promptId));
-    if(saved[sessionKey(command.promptId)]!==tabId)throw new Error('Provisional tab identity lost; manual reconciliation required.');
+    const provisional=saved[sessionKey(command.promptId)];
+    if(provisional!==undefined&&provisional!==tabId)throw new Error('Provisional tab identity changed.');
     const tab=await browser.tabs.get(tabId);
     if(tab.incognito||tab.pendingUrl||!tab.url)throw new Error('Provisional tab is not ready.');
     if(tab.url!==home)await checkLegacy(exactConversation(tab.url));
     const page=await inspect(tabId,tab.url,null,command.leaseExpiresAt);
     if(page.url!==home&&page.latestUser!==command.prompt)throw new Error('Provisional conversation does not contain the exact initialization prompt.');
+    if(provisional===undefined){
+      if(page.url===home&&(page.state!=='NEW'||page.latestUserId||page.draftFingerprint!==command.promptFingerprint))
+        throw new Error('The saved provisional tab cannot be verified after reload.');
+      await browser.storage.session.set({[sessionKey(command.promptId)]:tabId});
+    }
     return page;
   },
 };

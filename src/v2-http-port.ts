@@ -73,7 +73,8 @@ async function mutate(c:Credential,operation:string,key:string,bodyWithoutVersio
   const intentFingerprint=await fingerprint(JSON.stringify({operation,bodyWithoutVersion}));
   const prior=await mutationReceipt(c,operation,key);
   if(prior)return validateReceipt(prior,intentFingerprint);
-  const current=await status(c,string(bodyWithoutVersion.workflowId));
+  const workflowId=operation==='message'?object(bodyWithoutVersion.message).workflowId:bodyWithoutVersion.workflowId;
+  const current=await status(c,string(workflowId));
   const body=withIntent({...bodyWithoutVersion,expectedVersion:version(current.version)},intentFingerprint);
   return request(operation,body,c.token);
 }
@@ -105,8 +106,10 @@ async function sendMessage(c:Credential,workflowId:string,type:string,payload:Js
   const reserveKey=key+':reserve';
   const reserved=await mutate(c,'reserve',reserveKey,{workflowId,kind:'MESSAGE',idempotencyKey:reserveKey});
   const messageId=string(reserved.id);
+  const prior=await mutationReceipt(c,'message',key);
+  const sentAt=prior?.request?.message?string(object(prior.request.message).sentAt):new Date().toISOString();
   const message={schemaVersion:'2.0',messageId,type,workflowId,actor:{kind:'EXTENSION',clientId:c.clientId},
-    sentAt:new Date().toISOString(),idempotencyKey:key,correlation:corr,payload};
+    sentAt,idempotencyKey:key,correlation:corr,payload};
   return mutate(c,'message',key,{idempotencyKey:key,message});
 }
 async function recordEvidence(c:Credential,workflowId:string,content:string,key:string):Promise<string>{
@@ -287,6 +290,8 @@ export const v2HttpPort:WorkerServerPort={
   },
   async chatAction(client,command,observation,key){
     const c=await credential(client);
+    const prior=await mutationReceipt(c,'chat_action',key);
+    if(prior?.result?.nextAction==='CREATE_CHAT')return 'FIND_CHAT';
     const result=await mutate(c,'chat_action',key,{workflowId:command.workflowId,agentId:command.agentId,
       conversationId:command.conversationId,ownershipEpoch:command.ownershipEpoch,promptId:command.promptId,
       observation,idempotencyKey:key});
@@ -331,7 +336,7 @@ export const v2HttpPort:WorkerServerPort={
   },
   async reportRecovery(client,command,observation:RecoveryObservation,key){
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({action:observation.action,outcome:observation.outcome,
-      evidence:observation.evidence.slice(0,1000),retryAllowed:false,observedAt:new Date().toISOString()}),key+':evidence');
+      evidence:observation.evidence.slice(0,1000),retryAllowed:false}),key+':evidence');
     if(observation.outcome==='UNCERTAIN'||observation.outcome==='BLOCKED'){
       await sendMessage(c,command.workflowId,'PROMPT_SUBMISSION',{promptId:command.promptId,agentId:command.agentId,
         conversationId:command.conversationId,stage:command.stage,promptFingerprint:command.promptFingerprint,submissionState:'UNCERTAIN'},

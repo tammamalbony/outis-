@@ -8,6 +8,7 @@ export type WorkerPage = {
 export interface WorkerBrowserPort {
   // A fresh tab must not be reused from unrelated browser history.
   prepare(command: PromptCommand): Promise<{tabId: number; url: string}>;
+  recoverOpening?(command: PromptCommand): Promise<{tabId: number; url: string}|undefined>;
   // Exactly one attempt; no automatic retry, navigation, reload or draft overwrite.
   submit(command: PromptCommand, tabId: number, expectedUrl: string): Promise<void>;
   prepareDraft(command: PromptCommand, tabId: number, expectedUrl: string): Promise<WorkerPage>;
@@ -122,28 +123,36 @@ export class WorkerExecutor {
       if(j.phase==='PREPARED'){
         await authorize('submit');
         const action=await this.server.chatAction(client,c,{chatPresent:c.stage!=='A_INITIALIZE'},c.promptId+':chat-open');
-        if(action!==(c.stage==='A_INITIALIZE'?'CREATE_CHAT':'FIND_CHAT'))
+        if(action!=='FIND_CHAT'&&(c.stage!=='A_INITIALIZE'||action!=='CREATE_CHAT'))
           throw new Error('Server did not authorize the expected chat acquisition action.');
         // Persist local opening intent before creating or reopening the tab.
         if(!j.intendedAt){j.intendedAt=new Date().toISOString();await save();}
         j.phase='OPENING';await save();
-        const target=await this.browser.prepare(c);
-        j.tabId=target.tabId;j.url=target.url;
-        j.phase='INTENDED';await save();
+        if(c.stage!=='A_INITIALIZE'||action==='CREATE_CHAT'){
+          const target=await this.browser.prepare(c);
+          j.tabId=target.tabId;j.url=target.url;
+          j.phase='INTENDED';await save();
+        }
       }
       if(j.phase==='OPENING'){
-        await report('Tab creation interrupted before its reference was saved. Manual reconciliation required.');return;
+        await authorize('submit');
+        const action=await this.server.chatAction(client,c,{chatPresent:false},c.promptId+':recover-opening');
+        const target=action==='FIND_CHAT'?await this.browser.recoverOpening?.(c):undefined;
+        if(!target){
+          await report('The previously opened tab is not verifiable. No new chat was created.');return;
+        }
+        j.tabId=target.tabId;j.url=target.url;j.phase='INTENDED';await save();
       }
       if(j.phase==='INTENDED'){
         await authorize('submit');
         const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         j.tabId=page.tabId;await save();
-        if(page.draft || page.state!==(c.stage==='A_INITIALIZE'?'NEW':'IDLE') ||
+        if((page.draft&&page.draftFingerprint!==c.promptFingerprint) || page.state!==(c.stage==='A_INITIALIZE'?'NEW':'IDLE') ||
           (c.stage==='A_INITIALIZE'?(page.url!==home||!!page.latestUserId):exactConversation(page.url)!==j.url)){
           await report('Conversation is not fresh/idle, has a draft, or has changed.');return;
         }
         if(sameText(page.latestUser,c.prompt)) {await report('Prompt is already present without recorded attempt; manual reconciliation required.');return;}
-        const next=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,
+        const next=page.draft?'SUBMIT_PROMPT':await this.server.chatAction(client,c,{chatPresent:true,identityMatched:c.stage!=='A_INITIALIZE',freshChat:c.stage==='A_INITIALIZE',idle:true,
           composerEmpty:!page.draft,...(page.draftFingerprint?{draftFingerprint:page.draftFingerprint}:{})},c.promptId+':draft-decision');
         if(next==='PREPARE_DRAFT'){
           const draft=await this.browser.prepareDraft(c,j.tabId!,j.url!);
@@ -154,7 +163,7 @@ export class WorkerExecutor {
         }
         const draft=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
         if(!draft.draft||draft.draftFingerprint!==c.promptFingerprint)throw new Error('Exact draft readback failed; prompt was not submitted.');
-        const send=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send-decision');
+        const send=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:c.stage!=='A_INITIALIZE',freshChat:c.stage==='A_INITIALIZE',idle:true,draftFingerprint:draft.draftFingerprint},c.promptId+':send-decision');
         if(send!=='SUBMIT_PROMPT')throw new Error('Server did not authorize prompt submission.');
         await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:j.intendedAt??new Date().toISOString()},c.promptId+':intent');
         j.baselineUserId=page.latestUserId;
