@@ -386,6 +386,29 @@ def planning_work_prompt(workflow_id, payload, decision=None):
     return prompt
 
 
+def planning_decision_base_branch(db, workflow_id):
+    row = db.execute("""SELECT b.body,b.decision FROM v2_blockers b
+        JOIN v2_blocker_context x ON x.blocker_id=b.id
+        WHERE b.workflow_id=? AND x.scope='PLANNING' AND b.decision IS NOT NULL
+        ORDER BY b.rowid DESC LIMIT 1""", (workflow_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        decision = json.loads(row["decision"])
+        option_id = decision["selectedOptionId"]
+        blocker = json.loads(row["body"])
+        option = next(item for item in blocker["options"] if item["optionId"] == option_id)
+    except (KeyError, TypeError, ValueError, StopIteration):
+        return None
+    # A branch override is accepted only when the user-selected option names that
+    # exact branch explicitly (for example, optionId=develop, label="Use develop").
+    if option.get("label") != f"Use {option_id}" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", option_id):
+        return None
+    if option_id.endswith(("/", ".")) or ".." in option_id or "//" in option_id or "@{" in option_id:
+        return None
+    return option_id
+
+
 def desktop_a0_plan_prompt(workflow_id, task, summary, decision=None):
     context = json.dumps({"workflowId": workflow_id, "task": task, "summary": summary}, ensure_ascii=True, separators=(",", ":"))
     prompt = textwrap.dedent('''\
@@ -1769,6 +1792,7 @@ def apply_message(db, client, body):
              "Verified planning conversation and complete captured response required")
         need(w["state"] == "PREPARING_TASK_LIST", "type", "Planning not active", "CONFLICT", 409)
         need(p["originalInputRef"] == w["input_ref"], "payload.originalInputRef", "Input mismatch")
+        selected_base_branch = planning_decision_base_branch(db, w["id"]) or w["base_branch"]
         prior, ids = set(), []
         for i, task in enumerate(p["tasks"]):
             key = task["sourceTaskKey"]
@@ -1788,13 +1812,16 @@ def apply_message(db, client, body):
                  f"payload.tasks.{i}", "Duplicate acceptance criteria")
             ctx = task.get("repositoryContext", {})
             need(ctx.get("repository", w["repository"]) == w["repository"] and
-                 ctx.get("baseBranch", w["base_branch"]) == w["base_branch"],
+                 ctx.get("baseBranch", selected_base_branch) == selected_base_branch,
                  f"payload.tasks.{i}.repositoryContext", "Repository context mismatch")
             prior.add(key)
             tid = uid()
             ids.append(tid)
             db.execute("INSERT INTO v2_tasks VALUES(?,?,?,?,?,?)",
                        (tid, w["id"], i, key, encoded(task), "PENDING"))
+        if selected_base_branch != w["base_branch"]:
+            db.execute("UPDATE v2_workflows SET base_branch=? WHERE id=?", (selected_base_branch, w["id"]))
+            w = db.execute("SELECT * FROM v2_workflows WHERE id=?", (w["id"],)).fetchone()
         w = update(db, w, client["id"], "TASK_LIST_READY", "TASK_LIST_ACCEPTED", {"taskIds": ids})
         paired = db.execute("SELECT 1 FROM v2_paired_extensions WHERE client_id=?", (w["uploader"],)).fetchone()
         if paired:
@@ -2755,7 +2782,60 @@ def unused_initialization(db, command, payload, state, client_id):
 
 
 def prepared_coordinator(db, command, payload, state, client_id):
-    if command["acked"] or command["kind"] != "PREPARE_TASK_LIST" or state != "PREPARING_TASK_LIST":
+    if command["acked"] or state != "PREPARING_TASK_LIST":
+        return None
+    if command["kind"] == "PLANNING_DECISION":
+        # Resume only a decision already committed by the server for the exact
+        # captured Planning blocker. No prompt is replayed during this claim.
+        if payload.get("scope") != "PLANNING" or not payload.get("blockerMessageId"):
+            return None
+        blocker = db.execute("""SELECT b.decision,x.scope,x.agent_id,x.conversation_id,
+                x.ownership_epoch,x.client_id
+            FROM v2_blockers b JOIN v2_blocker_context x ON x.blocker_id=b.id
+            WHERE b.id=? AND b.workflow_id=?""",
+            (payload["blockerMessageId"], command["workflow_id"])).fetchone()
+        if not blocker or blocker["scope"] != "PLANNING" or blocker["client_id"] != client_id:
+            return None
+        try:
+            decision = json.loads(blocker["decision"] or "null")
+        except (ValueError, TypeError):
+            return None
+        if not decision or any(decision.get(key) != payload.get(key)
+                               for key in ("selectedOptionId", "decision")):
+            return None
+        prompt_states = db.execute("""SELECT stage,state,response_ref,fingerprint FROM v2_prompts
+            WHERE conversation_id=? ORDER BY rowid""", (blocker["conversation_id"],)).fetchall()
+        initial_prompts_captured = len(prompt_states) >= 3 and [
+            (row["stage"], row["state"]) for row in prompt_states[:3]
+        ] == [("A_INITIALIZE", "RESPONSE_CAPTURED"),
+              ("B_INSTRUCTIONS", "RESPONSE_CAPTURED"),
+              ("C_WORK", "RESPONSE_CAPTURED")]
+        followup_prompt_captured = False
+        if len(prompt_states) == 4 and initial_prompts_captured:
+            followup = prompt_states[3]
+            original = db.execute("""SELECT body FROM v2_commands WHERE workflow_id=? AND client_id=?
+                AND kind='PREPARE_TASK_LIST' ORDER BY rowid DESC LIMIT 1""",
+                (command["workflow_id"], client_id)).fetchone()
+            try:
+                expected_followup = planning_work_prompt(command["workflow_id"], json.loads(original["body"]),
+                                                         json.loads(command["body"])) if original else None
+            except (KeyError, TypeError, ValueError):
+                expected_followup = None
+            followup_prompt_captured = bool(
+                followup["stage"] == "C_WORK" and followup["state"] == "RESPONSE_CAPTURED" and
+                followup["response_ref"] and expected_followup and
+                followup["fingerprint"] == digest(expected_followup))
+        if not (initial_prompts_captured and (len(prompt_states) == 3 or followup_prompt_captured)):
+            return None
+        return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
+            WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
+            AND c.expires<? AND a.slot='PLANNING' AND a.state IN ('INITIALIZED','READY')
+            AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                        AND p.stage='C_WORK' AND p.state='RESPONSE_CAPTURED'
+                        AND p.response_ref IS NOT NULL)""",
+            (blocker["conversation_id"], command["workflow_id"], client_id, blocker["agent_id"],
+             blocker["ownership_epoch"], time.time())).fetchone()
+    if command["kind"] != "PREPARE_TASK_LIST":
         return None
     prompt_protocol = payload.get("promptProtocol", {})
     title = prompt_protocol.get("conversationTitle") or f"AgentSync2-{command['workflow_id']}-PLANNING-{payload.get('agentId')}"
@@ -3830,8 +3910,8 @@ def run(db, client, operation, body):
         active_conversations = body.get("activeConversationIds", [])
         need(type(history) is bool, "includeAcknowledged", "Expected boolean")
         need(type(count) is int and 1 <= count <= 10, "limit", "Expected 1–10")
-        count = min(count, limit(f"MAX_{client['kind']}_COMMANDS",
-                                 {"DESKTOP": 1, "EXTENSION": 2}.get(client["kind"], 1)))
+        count = min(count, 10 if history else limit(f"MAX_{client['kind']}_COMMANDS",
+                                                    {"DESKTOP": 1, "EXTENSION": 2}.get(client["kind"], 1)))
         need(isinstance(active_conversations, list) and len(active_conversations) <= 5 and
              all(isinstance(value, str) and 1 <= len(value) <= 128 for value in active_conversations) and
              len(set(active_conversations)) == len(active_conversations),
@@ -3869,6 +3949,12 @@ def run(db, client, operation, body):
                 payload["workPrompt"] = chrome_worker_work_prompt(payload)
             if kind == "WORKER_DECISION" and ("continuationPrompt" not in payload or "scope" not in payload or "agentId" not in payload):
                 payload = worker_decision_payload(db, c["workflow_id"], payload)
+            if kind == "PLANNING_DECISION":
+                # Older decision commands keep ownership only in correlation.
+                # Expose it at the top level so lease gating and Desktop claim
+                # use the same conversation identity as the runner.
+                for key, value in payload.get("correlation", {}).items():
+                    payload.setdefault(key, value)
             if kind == "WORKER_FINISH" and "finishPrompt" not in payload:
                 payload["finishPrompt"] = chrome_worker_finish_prompt(payload)
             eligible = ((kind == "COORDINATOR_REPOSITORY_SETUP" and state == "REPOSITORY_PREFLIGHT") or
@@ -3937,7 +4023,7 @@ def run(db, client, operation, body):
             if not history and not eligible:
                 continue
             conversation_id = payload.get("conversationId")
-            if conversation_id and conversation_id in seen_conversations:
+            if conversation_id and conversation_id in seen_conversations and not history:
                 continue
             # Current epoch replaces stale queued epoch for read-only reconciliation.
             conv = db.execute("SELECT epoch,expires FROM v2_conversations WHERE id=? AND client_id=?",
@@ -3957,7 +4043,7 @@ def run(db, client, operation, body):
                              "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
-            if conversation_id:
+            if conversation_id and not history:
                 seen_conversations.add(conversation_id)
             if len(commands) == count:
                 break

@@ -340,6 +340,50 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(replay["messageId"], accepted["messageId"])
         self.assertEqual(len(self.status(wid)["tasks"]), 1)
 
+    def test_planning_decision_may_select_the_task_list_base_branch(self):
+        uploaded = self.upload()
+        wid = uploaded["workflowId"]
+        corr = self.planning(wid)
+        a = self.capture(wid, corr, "A_INITIALIZE")
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "acknowledgedIdentity": True,
+                     "waitConfirmed": True}, a)
+        b = self.capture(wid, corr, "B_INSTRUCTIONS")
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "instructionVersion": "1", "ready": True}, b)
+        blocker = {"type": "BLOCKER", "payload": {
+            "question": "Which base branch should the plan use?", "why": "The TODO asks for the development branch.",
+            "options": [{"optionId": "develop", "label": "Use develop", "consequence": "Plan against develop."},
+                        {"optionId": "defer", "label": "Defer", "consequence": "Pause planning."}],
+            "recommendedOptionId": "develop", "blockedScope": ["base branch"], "partialWork": "MUST_PAUSE"}}
+        c = self.capture(wid, corr, "C_WORK", content=v2.encoded(blocker))
+        with v2.transaction(self.path) as db:
+            response_ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (c["promptId"],)).fetchone()[0]
+        accepted_blocker = self.call(self.desktop, "accept_planning_response", {
+            "workflowId": wid, "promptId": c["promptId"], "responseRef": response_ref,
+            "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.message(wid, "USER_DECISION", {"blockerMessageId": accepted_blocker["blockerMessageId"],
+                     "selectedOptionId": "develop", "decision": "Selected develop: Use develop"})
+        with v2.transaction(self.path) as db:
+            self.assertEqual(v2.planning_decision_base_branch(db, wid), "develop")
+        decision = next(command for command in self.call(self.desktop, "commands", {})["commands"]
+                        if command["workflowId"] == wid and command["kind"] == "PLANNING_DECISION")
+        continuation = self.call(self.desktop, "planning_prompt", {
+            "workflowId": wid, "commandId": decision["commandId"]})["prompt"]
+        task = {"sourceTaskKey": "one", "title": "Plan against selected branch", "description": "Use the recorded decision.",
+                "dependencies": [], "acceptanceCriteria": ["Branch is recorded"], "deliverables": ["Task plan"],
+                "requiredCapabilities": [], "repositoryContext": {"repository": "owner/repo", "baseBranch": "develop"}}
+        task_list = {"type": "TASK_LIST_SUBMITTED", "payload": {
+            "originalInputRef": uploaded["originalInputRef"], "tasks": [task]}}
+        followup = self.capture(wid, corr, "C_WORK", content=v2.encoded(task_list), prompt_content=continuation)
+        with v2.transaction(self.path) as db:
+            followup_ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (followup["promptId"],)).fetchone()[0]
+        accepted = self.call(self.desktop, "accept_planning_response", {
+            "workflowId": wid, "promptId": followup["promptId"], "responseRef": followup_ref,
+            "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.assertEqual(accepted["type"], "TASK_LIST_SUBMITTED")
+        self.assertEqual(self.status(wid)["baseBranch"], "develop")
+
     def test_server_recognizes_planning_packet_accepted_by_older_desktop(self):
         uploaded = self.upload()
         wid = uploaded["workflowId"]
@@ -949,6 +993,87 @@ class FoundationTests(unittest.TestCase):
         queued = self.call(self.desktop, "commands", {})["commands"][0]
         self.assertTrue(queued["dispatchAllowed"])
         self.assertFalse(queued["reclaimable"])
+
+    def test_reclaim_expired_planning_decision_after_captured_blocker(self):
+        wid = self.upload()["workflowId"]
+        initial = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                       if c["workflowId"] == wid and c["kind"] == "PREPARE_TASK_LIST")
+        corr = {key: initial["payload"][key]
+                for key in ("agentId", "conversationId", "ownershipEpoch")}
+        self.planning(wid)
+        a = self.capture(wid, corr, "A_INITIALIZE", content='{"type":"INITIALIZATION_ACK","payload":{"acknowledgedIdentity":true,"waitConfirmed":true}}')
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "acknowledgedIdentity": True,
+                     "waitConfirmed": True}, a)
+        b = self.capture(wid, corr, "B_INSTRUCTIONS", content='{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"1","ready":true}}')
+        self.message(wid, "INSTRUCTIONS_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "instructionVersion": "1", "ready": True}, b)
+        blocker_packet = {"type": "BLOCKER", "payload": {
+            "question": "Which base branch?", "why": "The requested branch is unavailable.",
+            "options": [{"optionId": "develop", "label": "Use develop", "consequence": "Continue from develop."},
+                        {"optionId": "defer", "label": "Defer", "consequence": "Wait for branch access."}],
+            "recommendedOptionId": "develop", "blockedScope": ["task planning"], "partialWork": "MUST_PAUSE"}}
+        c = self.capture(wid, corr, "C_WORK", content=v2.encoded(blocker_packet))
+        with v2.transaction(self.path) as db:
+            response_ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (c["promptId"],)).fetchone()[0]
+        accepted = self.call(self.desktop, "accept_planning_response", {
+            "workflowId": wid, "promptId": c["promptId"], "responseRef": response_ref,
+            "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()})
+        self.message(wid, "USER_DECISION", {"blockerMessageId": accepted["blockerMessageId"],
+                     "selectedOptionId": "develop", "decision": "Use develop"})
+        decision = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                        if c["kind"] == "PLANNING_DECISION")
+        self.assertTrue(decision["dispatchAllowed"])
+        history = self.call(self.desktop, "commands", {"includeAcknowledged": True})["commands"]
+        history_kinds = [c["kind"] for c in history if c["workflowId"] == wid]
+        self.assertIn("PREPARE_TASK_LIST", history_kinds)
+        self.assertIn("PLANNING_DECISION", history_kinds)
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+        queued = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                      if c["commandId"] == decision["commandId"])
+        self.assertFalse(queued["dispatchAllowed"])
+        self.assertTrue(queued["reclaimable"])
+        resumed = self.mutate(wid, "claim_initialization", commandId=decision["commandId"])
+        self.assertEqual(resumed["ownershipEpoch"], corr["ownershipEpoch"])
+        queued = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                      if c["commandId"] == decision["commandId"])
+        self.assertTrue(queued["dispatchAllowed"])
+        self.assertFalse(queued["reclaimable"])
+
+        # A continuation response may be captured before Desktop reports the
+        # accepted planning packet. Reclaim must recognize only this exact
+        # server-generated follow-up and must not require a prompt resend.
+        continuation = self.call(self.desktop, "planning_prompt", {
+            "workflowId": wid, "commandId": decision["commandId"]})["prompt"]
+        followup_response = {"type": "BLOCKER", "payload": {
+            "question": "Is the saved plan scope acceptable?", "why": "Testing captured continuation recovery.",
+            "options": [{"optionId": "continue", "label": "Continue", "consequence": "Resume planning."}],
+            "recommendedOptionId": "continue", "blockedScope": ["task planning"], "partialWork": "MUST_PAUSE"}}
+        followup = self.capture(wid, corr, "C_WORK", content=v2.encoded(followup_response),
+                                prompt_content=continuation)
+        with v2.transaction(self.path) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (corr["conversationId"],))
+        queued = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                      if c["commandId"] == decision["commandId"])
+        self.assertFalse(queued["dispatchAllowed"])
+        self.assertTrue(queued["reclaimable"])
+        with v2.transaction(self.path) as db:
+            count_before = db.execute("SELECT COUNT(*) FROM v2_prompts WHERE conversation_id=?",
+                                      (corr["conversationId"],)).fetchone()[0]
+        resumed = self.mutate(wid, "claim_initialization", commandId=decision["commandId"])
+        self.assertEqual(resumed["ownershipEpoch"], corr["ownershipEpoch"])
+        with v2.transaction(self.path) as db:
+            count_after = db.execute("SELECT COUNT(*) FROM v2_prompts WHERE conversation_id=?",
+                                     (corr["conversationId"],)).fetchone()[0]
+            latest_prompt = db.execute(
+                "SELECT id FROM v2_prompts WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1",
+                (corr["conversationId"],)).fetchone()[0]
+        self.assertEqual(count_after, count_before)
+        queued = next(c for c in self.call(self.desktop, "commands", {})["commands"]
+                      if c["commandId"] == decision["commandId"])
+        self.assertTrue(queued["dispatchAllowed"])
+        self.assertEqual(followup["promptId"], latest_prompt)
 
     def test_unregistered_coordinator_recovery_fences_stale_owner_and_preserves_submission(self):
         wid = self.upload()["workflowId"]

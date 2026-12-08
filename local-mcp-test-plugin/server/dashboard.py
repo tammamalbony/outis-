@@ -259,6 +259,7 @@ class Handler(BaseHTTPRequestHandler):
             body = Path(__file__).with_name("dashboard.html").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -596,25 +597,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"code": code})
                 return
             if path == "/api/data/reset-all":
-                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
-                    self.send_json(403, {"error": "Reset requires the local Desktop app"})
+                origin = self.headers.get("Origin", "")
+                fetch_site = self.headers.get("Sec-Fetch-Site", "")
+                local_origins = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+                if (origin and origin not in local_origins) or (fetch_site and fetch_site not in ("same-origin", "same-site")):
+                    self.send_json(403, {"error": "Reset requires the local AgentSync dashboard or Desktop app"})
                     return
                 generation = os.urandom(16).hex()
                 with connect() as db:
                     db.execute("BEGIN IMMEDIATE")
                     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    legacy = {"workflow_batches", "workflow_desktop_chats", "workflow_repository_ready"}
-                    retained = {"v2_schema", "v2_clients", "v2_paired_extensions"}
+                    # Keep schema and connection identities so a fresh workflow can
+                    # start without re-enrolling Desktop or re-pairing Chrome.
+                    retained = {"v2_schema", "v2_clients", "v2_paired_extensions",
+                                "server_state", "extension_auth", "extension_sessions",
+                                "extension_registrations"}
                     for table in sorted(tables):
-                        if table in DATA_TABLE_COLUMNS or table in legacy or (
-                            re.fullmatch(r"v2_[a-z_0-9]+", table) and table not in retained
-                        ):
+                        if table not in retained and table != "sqlite_sequence":
                             db.execute(f'DELETE FROM "{table}"')
+                    if "sqlite_sequence" in tables:
+                        db.execute("DELETE FROM sqlite_sequence")
                     db.execute("CREATE TABLE IF NOT EXISTS data_reset_generation (id INTEGER PRIMARY KEY CHECK(id=1),generation TEXT NOT NULL)")
                     db.execute("INSERT OR REPLACE INTO data_reset_generation VALUES(1,?)", (generation,))
                     db.commit()
                 backup_current_database()
-                self.send_json(200, {"cleared": True})
+                self.send_json(200, {"cleared": True, "scope": "all-agent-sync-state", "generation": generation})
                 return
             if path == "/api/data/clear":
                 origin = self.headers.get("Origin", "")

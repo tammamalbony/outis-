@@ -121,9 +121,30 @@ internal sealed class WorkflowV2Client : IDisposable
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         if (authenticated) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identity.Token);
         using var response = await http.SendAsync(request, ct);
-        // Do not surface arbitrary remote error bodies, credentials or prompts in the dashboard.
         if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"v2 {operation}: HTTP {(int)response.StatusCode}. Refresh and reconcile before retrying a mutation.");
+        {
+            // Surface only the server's bounded validation fields, not arbitrary
+            // response bodies that could contain prompts, credentials or user data.
+            var detail = "";
+            try
+            {
+                using var error = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+                if (error.RootElement.TryGetProperty("error", out var payload) && payload.ValueKind == JsonValueKind.Object)
+                {
+                    var code = payload.TryGetProperty("code", out var codeValue) && codeValue.ValueKind == JsonValueKind.String
+                        ? codeValue.GetString() : null;
+                    var path = payload.TryGetProperty("path", out var pathValue) && pathValue.ValueKind == JsonValueKind.String
+                        ? pathValue.GetString() : null;
+                    var message = payload.TryGetProperty("message", out var messageValue) && messageValue.ValueKind == JsonValueKind.String
+                        ? messageValue.GetString() : null;
+                    var fields = new[] { code, path, message }.Where(value => !string.IsNullOrWhiteSpace(value))
+                        .Select(value => value!.Length <= 180 ? value : value[..180]).ToArray();
+                    if (fields.Length > 0) detail = " " + string.Join(" · ", fields);
+                }
+            }
+            catch (JsonException) { }
+            throw new HttpRequestException($"v2 {operation}: HTTP {(int)response.StatusCode}.{detail} Refresh and reconcile before retrying a mutation.");
+        }
         using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
         var value = doc.RootElement;
         if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)

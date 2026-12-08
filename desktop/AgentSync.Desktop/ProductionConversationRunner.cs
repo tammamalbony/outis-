@@ -642,10 +642,13 @@ internal sealed class ProductionConversationRunner
             c.TryGetProperty("conversationId", out var id) && id.GetString() == owned.ConversationId);
         if (conversation.ValueKind != JsonValueKind.Object || !conversation.TryGetProperty("prompts", out var prompts) || prompts.ValueKind != JsonValueKind.Array)
             throw new IOException("Planning prompt history is unavailable; decision remains pending.");
+        var continuation = await PlanningPromptAsync(command, workflowId);
+        var continuationFingerprint = DesktopPromptJournal.Fingerprint(continuation);
         var previous = prompts.EnumerateArray().FirstOrDefault(p =>
             p.TryGetProperty("stage", out var stage) && stage.GetString() == "C_WORK" &&
             p.TryGetProperty("state", out var state) && state.GetString() == "RESPONSE_CAPTURED" &&
-            p.TryGetProperty("responseRef", out var responseRef) && responseRef.ValueKind == JsonValueKind.String);
+            p.TryGetProperty("responseRef", out var responseRef) && responseRef.ValueKind == JsonValueKind.String &&
+            (!p.TryGetProperty("fingerprint", out var fingerprint) || fingerprint.GetString() != continuationFingerprint));
         if (previous.ValueKind != JsonValueKind.Object)
             throw new IOException("No captured planning blocker response was found.");
         var priorPromptId = WorkflowV2Client.RequiredString(previous, "promptId");
@@ -659,7 +662,6 @@ internal sealed class ProductionConversationRunner
         if (original.ValueKind != JsonValueKind.Object)
             throw new IOException("Original planning input is unavailable in command history.");
         var planning = PlanningInput.FromCommand(original);
-        var continuation = await PlanningPromptAsync(command, workflowId);
         var title = RegisteredTitle(conversation);
         var checkpoint = await RunPromptAsync(command, owned, title, DesktopPromptStage.C_WORK,
             continuation, null, priorPrompt, priorResponse, createChat: false);
@@ -806,9 +808,11 @@ internal sealed class ProductionConversationRunner
         var startingStatus = await StatusAsync(owned.WorkflowId);
         var ownedState = startingStatus.GetProperty("ownedConversations").EnumerateArray().Single(item =>
             WorkflowV2Client.RequiredString(item, "conversationId") == owned.ConversationId);
-        var existingPrompt = stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS
+        var existingPrompt = stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS or DesktopPromptStage.C_WORK
             ? ownedState.GetProperty("prompts").EnumerateArray().FirstOrDefault(item =>
-                ReadRecoveryText(item, "stage") == stage.ToString())
+                ReadRecoveryText(item, "stage") == stage.ToString() &&
+                (stage != DesktopPromptStage.C_WORK ||
+                    ReadRecoveryText(item, "fingerprint") == DesktopPromptJournal.Fingerprint(body)))
             : default;
         DesktopRecordReceipt prompt;
         if (existingPrompt.ValueKind == JsonValueKind.Object)
@@ -840,6 +844,17 @@ internal sealed class ProductionConversationRunner
             checkpoint = journal.AdoptServerCapturedResponse(checkpoint, response, responseRef);
             createChat = false;
             await report("Resuming from the response already captured by the server; no chat is created or prompt sent again.");
+        }
+        if (serverPromptState == "RESPONSE_CAPTURED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
+            owned.Slot == "PLANNING" && stage == DesktopPromptStage.C_WORK &&
+            existingPrompt.ValueKind == JsonValueKind.Object &&
+            !string.IsNullOrWhiteSpace(ReadRecoveryText(existingPrompt, "responseRef")))
+        {
+            var responseRef = ReadRecoveryText(existingPrompt, "responseRef")!;
+            var response = await ReadWholeRecordAsync(owned.WorkflowId, "RESPONSE", responseRef);
+            checkpoint = journal.AdoptServerCapturedResponse(checkpoint, response, responseRef);
+            createChat = false;
+            await report("Resuming from the Planning response already captured by the server; no chat is opened and no prompt is sent again.");
         }
         if (serverPromptState == "SUBMITTED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
             owned.Slot == "PLANNING" && stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS)

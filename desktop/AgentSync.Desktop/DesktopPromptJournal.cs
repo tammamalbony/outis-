@@ -159,9 +159,9 @@ internal sealed class DesktopPromptJournal
         lock (gate)
         {
             if (current.Phase != DesktopPromptPhase.Prepared || current.Command.Role != "PLANNING" ||
-                current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+                current.Command.Stage is not (DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.C_WORK) ||
                 string.IsNullOrWhiteSpace(response) || string.IsNullOrWhiteSpace(responseRef))
-                throw new InvalidOperationException("Only a server-captured Planning initialization response can be resumed without its local checkpoint.");
+                throw new InvalidOperationException("Only a server-captured Planning response can be resumed without its local checkpoint.");
             var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
             var stored = Read(key);
             if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
