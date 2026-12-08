@@ -2714,13 +2714,16 @@ def unused_initialization(db, command, payload, state, client_id):
 def prepared_coordinator(db, command, payload, state, client_id):
     if command["acked"] or command["kind"] != "PREPARE_TASK_LIST" or state != "PREPARING_TASK_LIST":
         return None
+    prompt_protocol = payload.get("promptProtocol", {})
+    title = prompt_protocol.get("conversationTitle") or f"AgentSync2-{command['workflow_id']}-PLANNING-{payload.get('agentId')}"
+    verified_reference = "desktop-title:" + title
     return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
-        AND c.provider_ref IS NULL AND c.expires<? AND a.state='INITIALIZING'
+        AND (c.provider_ref IS NULL OR c.provider_ref=?) AND c.expires<? AND a.state='INITIALIZING'
         AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1
         AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
                     AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED'))""",
-        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
+        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"), verified_reference,
          payload.get("ownershipEpoch"), time.time())).fetchone()
 
 
