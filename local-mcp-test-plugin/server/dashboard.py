@@ -780,10 +780,51 @@ def watch_desktop(stop: threading.Event, executable: Path) -> None:
         stop.wait(delay)
 
 
+def verify_captured_repository_setups(stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            with connect() as db:
+                pending = db.execute("""SELECT c.*, p.id AS prompt_id
+                    FROM v2_commands c JOIN v2_workflows w ON w.id=c.workflow_id
+                    JOIN v2_prompts p ON p.workflow_id=w.id
+                        AND p.conversation_id=json_extract(c.body,'$.conversationId')
+                        AND p.id<>json_extract(c.body,'$.priorPromptId')
+                    WHERE c.kind='COORDINATOR_REPOSITORY_SETUP' AND c.acked=0
+                      AND w.state='REPOSITORY_PREFLIGHT' AND p.stage='C_WORK'
+                      AND p.state='RESPONSE_CAPTURED'""").fetchall()
+            for command in pending:
+                if stop.is_set():
+                    break
+                try:
+                    with orchestrator.transaction(DB) as db:
+                        client = db.execute("SELECT * FROM v2_clients WHERE id=? AND revoked=0",
+                                            (command["client_id"],)).fetchone()
+                        if not client or orchestrator.dispatch_paused(db):
+                            continue
+                        payload = json.loads(command["body"])
+                        prompt = db.execute("SELECT fingerprint FROM v2_prompts WHERE id=?",
+                                            (command["prompt_id"],)).fetchone()
+                        if not prompt or prompt["fingerprint"] != orchestrator.digest(orchestrator.repository_setup_prompt(payload)):
+                            continue
+                        orchestrator.complete_coordinator_setup(db, client, {
+                            "workflowId": command["workflow_id"], "promptId": command["prompt_id"],
+                            "idempotencyKey": command["id"] + ":server-verify",
+                        })
+                        db.execute("UPDATE v2_commands SET acked=1 WHERE id=?", (command["id"],))
+                except orchestrator.Rejected as error:
+                    print(f"Repository setup verification pending: {error.error['message']}", file=sys.stderr, flush=True)
+        except sqlite3.Error as error:
+            print(f"Repository setup verification deferred: {error}", file=sys.stderr, flush=True)
+        stop.wait(30)
+
+
 def main() -> None:
     mcp_server.init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     stop = threading.Event()
+    with orchestrator.transaction(DB):
+        pass
+    threading.Thread(target=verify_captured_repository_setups, args=(stop,), daemon=True).start()
     desktop = Path(__file__).resolve().parent.parent / "AgentSync.Desktop.exe"
     watcher = None
     if os.name == "nt" and desktop.is_file():
