@@ -62,6 +62,7 @@ internal static class ProductionConversation
     private static bool IsOpenedExactTitleResult(string result) =>
         result.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal) ||
         result.StartsWith("Opened the latest exact title match.", StringComparison.Ordinal) ||
+        result.StartsWith("Opened the first exact-title match.", StringComparison.Ordinal) ||
         result.StartsWith("Opened the top exact match.", StringComparison.Ordinal);
 
     internal static ProductionChatObservation ObserveNewDraft(bool requireKnownWorkspace)

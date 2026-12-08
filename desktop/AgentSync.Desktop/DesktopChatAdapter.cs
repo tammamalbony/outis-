@@ -317,20 +317,19 @@ internal static partial class DesktopChatAdapter
         if (requireUnique && results.Count != 1)
             return "Multiple exact chat title matches. Production recovery requires one verified conversation.";
 
-        var ranked = results.OrderBy(row => row.Current.BoundingRectangle.Top)
-            .Select(row => (Row: row, Updated: SearchResultTimestamp(row))).ToArray();
-        var datesAvailable = ranked.All(item => item.Updated.HasValue);
-        var latest = datesAvailable ? ranked.OrderByDescending(item => item.Updated).First().Row : ranked[0].Row;
-        var shortcut = IsInChatsGroup(latest) ? SearchResultShortcut(latest.Current.Name, query) : null;
-        if (!ActivateSearchResult(latest, window, handle, query, shortcut))
+        // The command menu can return the target plus unrelated chats whose previews
+        // mention the query. Only exact-title/prefix matches were collected above; use
+        // the first matching row in visual order, as the menu's Alt+N shortcut is ranked.
+        var firstMatch = results.OrderBy(row => row.Current.BoundingRectangle.Top).First();
+        var shortcut = IsInChatsGroup(firstMatch) ? SearchResultShortcut(firstMatch.Current.Name, query) : null;
+        if (!ActivateSearchResult(firstMatch, window, handle, query, shortcut))
             return "The exact search result was detected, but Windows would not focus, invoke, or click the verified row.";
         for (var attempt = 0; attempt < 20; attempt++)
         {
             Thread.Sleep(100);
             if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
                 return results.Count == 1 ? "Opened the exact chat title match." :
-                    datesAvailable ? "Opened the latest exact title match." :
-                    "Opened the top exact match. Windows did not expose timestamps for every duplicate.";
+                    "Opened the first exact-title match.";
         }
         return $"Activation was requested for the exact match, but search did not close or the chat title could not be verified.";
     }
@@ -380,24 +379,14 @@ internal static partial class DesktopChatAdapter
         return message;
     }
 
-    private static DateTimeOffset? SearchResultTimestamp(AutomationElement row)
-    {
-        foreach (var part in new[] { row.Current.ItemStatus, row.Current.HelpText })
-        {
-            var label = part.Trim();
-            foreach (var prefix in new[] { "Last updated: ", "Updated: ", "Last activity: " })
-                if (label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
-                    DateTimeOffset.TryParse(label[prefix.Length..], out var timestamp))
-                    return timestamp;
-        }
-        return null;
-    }
-
     internal static bool HasExactSearchTitle(string? rowName, string? title, string expected, bool inChatsGroup = false)
     {
         if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
             string.Equals(title?.Trim(), expected, StringComparison.Ordinal))
             return true;
+        // A command-menu ListItem may expose its preview as the first Text child;
+        // its full accessible row name still starts with the chat title and contains
+        // the row's own Alt+N selection shortcut.
         return inChatsGroup && SearchResultShortcut(rowName, expected) is not null;
     }
 
@@ -407,9 +396,16 @@ internal static partial class DesktopChatAdapter
         if (string.IsNullOrEmpty(expected) || label is null ||
             !label.StartsWith(expected, StringComparison.Ordinal)) return null;
 
-        // Match the shortcut directly after the full title, before the preview.
-        var match = System.Text.RegularExpressions.Regex.Match(label[expected.Length..],
-            @"^\s+Alt\s*\+\s*([1-9])(?=\s|$)",
+        var suffix = label[expected.Length..];
+        if (suffix.Length > 0 && !char.IsWhiteSpace(suffix[0])) return null;
+
+        // Command-menu rows include project/context text between the exact title and
+        // the Alt+N accelerator (for example, “<title> exact-conversa… Alt+1 …”).
+        // Read the accelerator from that row instead of requiring it immediately after
+        // the title. The shortcut is row evidence that the title prefix belongs to a
+        // selectable chat result, rather than a preview from another chat.
+        var match = System.Text.RegularExpressions.Regex.Match(suffix,
+            @"^\s+[^\r\n]{0,120}?\bAlt\s*\+\s*([1-9])(?=\s|$)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value[0] - '0' : null;
     }
