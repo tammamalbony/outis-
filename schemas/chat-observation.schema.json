@@ -3,7 +3,7 @@
   "title": "AgentSync chat observation",
   "type": "object",
   "additionalProperties": false,
-  "required": ["chat", "activity", "prompt", "composer", "detectors", "lastMessage", "lastResponse", "link", "name", "chatType", "promptType", "workspace", "controls", "diagnostics"],
+  "required": ["chat", "activity", "prompt", "composer", "detectors", "lastMessage", "lastResponse", "link", "name", "chatType", "promptType", "workspace", "controls", "diagnostics", "search"],
   "properties": {
     "chat": {"enum": ["NEW", "UNKNOWN"]},
     "activity": {"enum": ["IDLE", "WORKING", "UNKNOWN"]},
@@ -17,9 +17,13 @@
     "chatType": {"enum": ["CHATGPT_DESKTOP", "CODEX_DESKTOP", "CHATGPT_WEB", "UNKNOWN"]},
     "promptType": {"enum": ["CHAT", "WORK", "UNKNOWN"]},
     "workspace": {"enum": ["CHATGPT", "CODEX", "UNKNOWN"]},
+    "search": {"type": "object", "additionalProperties": false, "required": ["open", "query", "items"], "properties": {
+      "open": {"type": ["boolean", "null"]}, "query": {"type": ["string", "null"], "maxLength": 500},
+      "items": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 400}}
+    }},
     "controls": {
       "type": "object", "additionalProperties": false,
-      "required": ["composerVisible", "voiceVisible", "sendVisible", "sendEnabled", "stopVisible", "newChatVisible", "chatMenuVisible", "attachmentsVisible", "archiveVisible", "deleteVisible", "chatModeVisible", "workModeVisible", "effortVisible", "copyReplyVisible"],
+      "required": ["composerVisible", "voiceVisible", "sendVisible", "sendEnabled", "stopVisible", "newChatVisible", "chatMenuVisible", "attachmentsVisible", "archiveVisible", "deleteVisible", "chatModeVisible", "workModeVisible", "effortVisible", "copyReplyVisible", "searchVisible"],
       "properties": {
         "composerVisible": {"type": ["boolean", "null"]},
         "voiceVisible": {"type": ["boolean", "null"]},
@@ -34,19 +38,21 @@
         "chatModeVisible": {"type": ["boolean", "null"]},
         "workModeVisible": {"type": ["boolean", "null"]},
         "effortVisible": {"type": ["boolean", "null"]},
-        "copyReplyVisible": {"type": ["boolean", "null"]}
+        "copyReplyVisible": {"type": ["boolean", "null"]},
+        "searchVisible": {"type": ["boolean", "null"]}
       }
     },
     "diagnostics": {
       "type": "object", "additionalProperties": false,
-      "required": ["windowDetected", "workspaceDetected", "composerDetected", "conversationDetected", "lastMessageDetected", "lastResponseDetected"],
+      "required": ["windowDetected", "workspaceDetected", "composerDetected", "conversationDetected", "lastMessageDetected", "lastResponseDetected", "searchDetected"],
       "properties": {
         "windowDetected": {"type": ["boolean", "null"]},
         "workspaceDetected": {"type": ["boolean", "null"]},
         "composerDetected": {"type": ["boolean", "null"]},
         "conversationDetected": {"type": ["boolean", "null"]},
         "lastMessageDetected": {"type": ["boolean", "null"]},
-        "lastResponseDetected": {"type": ["boolean", "null"]}
+        "lastResponseDetected": {"type": ["boolean", "null"]},
+        "searchDetected": {"type": ["boolean", "null"]}
       }
     }
   }

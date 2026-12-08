@@ -1101,7 +1101,7 @@ def chat_action_operation(db, client, body):
     w = member(db, client, body["workflowId"])
     corr = {"agentId": body["agentId"], "conversationId": body["conversationId"],
             "ownershipEpoch": body["ownershipEpoch"]}
-    c, _ = owned_conversation(db, client, w, corr)
+    c, agent = owned_conversation(db, client, w, corr)
     p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
                    (body["promptId"], w["id"], c["id"])).fetchone()
     need(p, "promptId", "Prompt is not assigned to this conversation", "FORBIDDEN", 403)
@@ -2541,6 +2541,7 @@ def workflow_diagnostics(db, workflow, item):
             "lastMessageTruncated": isinstance(raw.get("lastMessage"), str) and len(raw["lastMessage"]) > 4000,
             "lastResponse": raw.get("lastResponse", "")[:4000] if isinstance(raw.get("lastResponse"), str) else None,
             "lastResponseTruncated": isinstance(raw.get("lastResponse"), str) and len(raw["lastResponse"]) > 4000,
+            "search": raw.get("search") if isinstance(raw.get("search"), dict) else {"open": None, "query": None, "items": []},
             "signals": raw.get("detectors") if isinstance(raw.get("detectors"), dict) else {},
             "lastMessageDetected": bool(raw.get("lastMessage")),
             "lastResponseDetected": bool(raw.get("lastResponse")),
@@ -3873,7 +3874,7 @@ def run(db, client, operation, body):
     if operation == "detector_status":
         fields(body, ("activity", "composer", "prompt", "detectors"),
                ("chat", "lastMessage", "lastResponse", "link", "name", "chatType", "promptType",
-                "workspace", "controls", "diagnostics"))
+                "workspace", "controls", "diagnostics", "search"))
         need(body["activity"] in ("IDLE", "WORKING", "UNKNOWN") and body["composer"] in ("EMPTY", "NOT_EMPTY", "UNKNOWN") and body["prompt"] in ("READY", "SUBMITTED", "UNKNOWN"), "$", "Invalid detector state")
         fields(body["detectors"], ("voice", "arrow", "stop"))
         need(all(value is None or type(value) is bool for value in body["detectors"].values()), "detectors", "Invalid detector values")
@@ -3892,13 +3893,21 @@ def run(db, client, operation, body):
                          "newChatVisible", "chatMenuVisible", "attachmentsVisible", "archiveVisible", "deleteVisible",
                          "chatModeVisible", "workModeVisible", "effortVisible", "copyReplyVisible")
         if "controls" in body:
-            fields(body["controls"], control_names)
+            fields(body["controls"], control_names, ("searchVisible",))
             need(all(value is None or type(value) is bool for value in body["controls"].values()), "controls", "Invalid chat control values")
         diagnostic_names = ("windowDetected", "workspaceDetected", "composerDetected", "conversationDetected",
                             "lastMessageDetected", "lastResponseDetected")
         if "diagnostics" in body:
-            fields(body["diagnostics"], diagnostic_names)
+            fields(body["diagnostics"], diagnostic_names, ("searchDetected",))
             need(all(value is None or type(value) is bool for value in body["diagnostics"].values()), "diagnostics", "Invalid detailed test result")
+        if "search" in body:
+            fields(body["search"], ("open", "query", "items"))
+            need(body["search"]["open"] is None or type(body["search"]["open"]) is bool, "search.open", "Invalid search detector state")
+            need(body["search"]["query"] is None or isinstance(body["search"]["query"], str) and len(body["search"]["query"]) <= 500,
+                 "search.query", "Invalid search query observation")
+            need(isinstance(body["search"]["items"], list) and len(body["search"]["items"]) <= 12 and
+                 all(isinstance(item, str) and len(item) <= 400 for item in body["search"]["items"]),
+                 "search.items", "Invalid search result observations")
         # Fresh authenticated detector telemetry also proves the client is online.
         # The command-poll timer pauses while a long workflow command runs, but the
         # detector timer continues reporting during that time.

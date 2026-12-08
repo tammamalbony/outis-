@@ -73,8 +73,12 @@ internal static partial class DesktopChatAdapter
             controls["Workspace switcher"] = workspaceState.Button is null ? "Not detected" : "Visible";
             var workspace = workspaceState.Workspace;
             var conversation = ReadConversation(window);
+            SearchSnapshot? search;
+            try { search = ObserveSearch(window); }
+            catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException)
+            { search = new(null, null, []); }
             return new("Detected", controls, workspace == "Codex" ? "Unknown" : DetectChatMode(window),
-                workspace, conversation);
+                workspace, conversation, search);
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or COMException or
             System.ComponentModel.Win32Exception)
@@ -83,7 +87,85 @@ internal static partial class DesktopChatAdapter
         }
     }
 
-    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace, ConversationSnapshot? Conversation = null);
+    internal sealed record SearchSnapshot(bool? Open, string? Query, string[] Items);
+    internal sealed record DesktopSignals(string Window, Dictionary<string, string> Controls, string Mode, string Workspace,
+        ConversationSnapshot? Conversation = null, SearchSnapshot? Search = null);
+
+    private static SearchSnapshot ObserveSearch(AutomationElement window)
+    {
+        AutomationElement? field = null;
+        foreach (var name in new[] { "Search chats", "Search ChatGPT", "Search", "Command menu" })
+        {
+            var combo = window.FindAll(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                new PropertyCondition(AutomationElement.NameProperty, name),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            var edits = window.FindAll(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                new PropertyCondition(AutomationElement.NameProperty, name),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            var count = combo.Count + edits.Count;
+            if (count > 1) return new(null, null, []);
+            if (count == 1) { field = combo.Count == 1 ? combo[0] : edits[0]; break; }
+        }
+        if (field is null) return new(false, null, []);
+        string? query = null;
+        if (field.TryGetCurrentPattern(ValuePattern.Pattern, out var valuePattern))
+            query = ((ValuePattern)valuePattern).Current.Value;
+        else if (field.TryGetCurrentPattern(TextPattern.Pattern, out var textPattern))
+            query = ((TextPattern)textPattern).DocumentRange.GetText(500).TrimEnd('\r', '\n');
+        var items = new List<string>();
+        var bounds = field.Current.BoundingRectangle;
+        var scope = TreeWalker.ControlViewWalker.GetParent(field);
+        var containers = new List<AutomationElement>();
+        for (var depth = 0; depth < 8 && scope is not null && !scope.Equals(window); depth++)
+        {
+            if (scope.Current.ControlType == ControlType.Document) break;
+            containers.Add(scope);
+            if (scope.Current.ControlType == ControlType.Window) break;
+            scope = TreeWalker.ControlViewWalker.GetParent(scope);
+        }
+        var resultTypes = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
+        var observedRows = new List<AutomationElement>();
+        foreach (var container in containers)
+        {
+            var rows = container.FindAll(TreeScope.Descendants, new AndCondition(resultTypes,
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+            foreach (var row in rows.Cast<AutomationElement>().OrderBy(item => item.Current.BoundingRectangle.Top))
+            {
+                var state = row.Current;
+                if (!IsInsideSearchResults(bounds, state.BoundingRectangle) || !IsSearchResultRow(row, container)) continue;
+                if (observedRows.Any(previous => IsWithin(row, previous) || IsWithin(previous, row))) continue;
+                observedRows.Add(row);
+                var parts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(state.Name)) parts.Add(state.Name.Trim());
+                foreach (AutomationElement child in row.FindAll(TreeScope.Descendants,
+                             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)))
+                {
+                    var childName = child.Current.Name?.Trim();
+                    if (!string.IsNullOrWhiteSpace(childName) && !parts.Contains(childName, StringComparer.Ordinal)) parts.Add(childName);
+                }
+                var item = string.Join(" · ", parts).Trim();
+                if (item.Length > 400) item = item[..400];
+                if (item.Length > 0 && !items.Contains(item, StringComparer.Ordinal)) items.Add(item);
+                if (items.Count >= 12)
+                {
+                    if (query is { Length: > 500 }) query = query[..500];
+                    return new(true, query, items.ToArray());
+                }
+            }
+            if (items.Count > 0) break;
+        }
+        if (query is { Length: > 500 }) query = query[..500];
+        return new(true, query, items.ToArray());
+    }
 
     public static string OpenNewChat() => OpenNewChat(false);
 
@@ -324,14 +406,34 @@ internal static partial class DesktopChatAdapter
         var shortcut = IsInChatsGroup(firstMatch) ? SearchResultShortcut(firstMatch.Current.Name, query) : null;
         if (!ActivateSearchResult(firstMatch, window, handle, query, shortcut))
             return "The exact search result was detected, but Windows would not focus, invoke, or click the verified row.";
-        for (var attempt = 0; attempt < 20; attempt++)
+        for (var attempt = 0; attempt < 40; attempt++)
         {
             Thread.Sleep(100);
             if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
                 return results.Count == 1 ? "Opened the exact chat title match." :
                     "Opened the first exact-title match.";
         }
-        return $"Activation was requested for the exact match, but search did not close or the chat title could not be verified.";
+
+        // Some ChatGPT builds expose a result shortcut or Invoke pattern that only
+        // highlights the row. If Search is still open with the same query, click the
+        // already verified first matching row and verify the resulting title again.
+        var currentField = FindChatSearchField(window);
+        if (currentField is not null && SearchFieldMatches(currentField, query) &&
+            !firstMatch.Current.IsOffscreen && firstMatch.Current.IsEnabled)
+        {
+            SetForegroundWindow(handle);
+            if (ClickVisibleControl(firstMatch, handle))
+            {
+                for (var attempt = 0; attempt < 40; attempt++)
+                {
+                    Thread.Sleep(100);
+                    if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
+                        return results.Count == 1 ? "Opened the exact chat title match." :
+                            "Opened the first exact-title match.";
+                }
+            }
+        }
+        return "The matching result was activated, but neither its shortcut nor click opened a chat with the exact requested title.";
     }
 
     private static string? ReadSearchAbsence(AutomationElement window, List<AutomationElement> containers,
@@ -384,30 +486,36 @@ internal static partial class DesktopChatAdapter
         if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
             string.Equals(title?.Trim(), expected, StringComparison.Ordinal))
             return true;
-        // A command-menu ListItem may expose its preview as the first Text child;
-        // its full accessible row name still starts with the chat title and contains
-        // the row's own Alt+N selection shortcut.
-        return inChatsGroup && SearchResultShortcut(rowName, expected) is not null;
+        // ChatGPT's search row can append a separator and preview immediately after
+        // the exact title (for example, "<title>\\ Alt+1 ...prompt preview...").
+        // Treat that as the title result only inside the Chats group. The opened
+        // conversation is still checked against the exact title before success.
+        return inChatsGroup && HasSearchTitlePrefix(rowName, expected);
     }
 
     internal static int? SearchResultShortcut(string? rowName, string expected)
     {
         var label = rowName?.TrimStart();
-        if (string.IsNullOrEmpty(expected) || label is null ||
-            !label.StartsWith(expected, StringComparison.Ordinal)) return null;
+        if (label is null || !HasSearchTitlePrefix(label, expected)) return null;
 
         var suffix = label[expected.Length..];
-        if (suffix.Length > 0 && !char.IsWhiteSpace(suffix[0])) return null;
-
-        // Command-menu rows include project/context text between the exact title and
-        // the Alt+N accelerator (for example, “<title> exact-conversa… Alt+1 …”).
-        // Read the accelerator from that row instead of requiring it immediately after
-        // the title. The shortcut is row evidence that the title prefix belongs to a
-        // selectable chat result, rather than a preview from another chat.
+        // The accessible row may put a slash/backslash separator directly after the
+        // title, then expose the row's Alt+N accelerator before its message preview.
         var match = System.Text.RegularExpressions.Regex.Match(suffix,
-            @"^\s+[^\r\n]{0,120}?\bAlt\s*\+\s*([1-9])(?=\s|$)",
+            @"^[^\r\n]{0,140}?\bAlt\s*\+\s*([1-9])(?=\s|$)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value[0] - '0' : null;
+    }
+
+    private static bool HasSearchTitlePrefix(string? label, string expected)
+    {
+        label = label?.TrimStart();
+        if (string.IsNullOrEmpty(expected) || label is null ||
+            !label.StartsWith(expected, StringComparison.Ordinal)) return false;
+
+        if (label.Length == expected.Length) return true;
+        var boundary = label[expected.Length];
+        return !char.IsLetterOrDigit(boundary) && boundary != '_';
     }
 
     private static bool IsInChatsGroup(AutomationElement row)

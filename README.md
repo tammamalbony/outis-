@@ -1,8 +1,8 @@
 # AgentSync 2
 
-AgentSync 2 coordinates TODO workflows across a paired Chrome profile, the Windows Desktop app and a local Python server. Chrome submits a TODO, Desktop handles coordinator planning, and the paired profile runs the task chats. The extension also has a separate Workspace for local batches. AgentSyncTest is the integration-test repository.
+AgentSync provides a local workflow server, a Windows Desktop chat tool, and a paired Chrome chat tool. The server owns workflow state and decisions; Desktop and Chrome report detections and perform authorized chat actions. Desktop also includes manual ChatGPT tests.
 
-Follow [START-HERE.md](START-HERE.md) for current build and launch paths. Checked-in `releases` folders are historical snapshots. In Chrome, use **Reload** on the existing unpacked extension after rebuilding; for a first install, load `.output/chrome-mv3`. See the [Windows guide](desktop/README.md) and [recorded checks and pending live tests](docs/PENDING-TESTS.md).
+Follow [START-HERE.md](START-HERE.md) for the canonical checkout, current build commands, Desktop/server launch steps, and Chrome extension path. Generated release and debug bundles are not stored in Git. See the [Windows guide](desktop/README.md) and [recorded checks and pending live tests](docs/PENDING-TESTS.md).
 
 ## Build the extension on Windows (CMD)
 
@@ -15,8 +15,6 @@ pnpm verify
 ```
 
 Open chrome://extensions, enable Developer mode, choose **Load unpacked**, and select .output/chrome-mv3. Click the extension toolbar icon to open the side panel. Use pnpm dev for development.
-
-For a ready-to-load build, select [`releases/AgentSync-v2-Chrome-Extension`](releases/AgentSync-v2-Chrome-Extension) in Chrome's **Load unpacked** dialog. This build is generated from the AgentSync source in this repository.
 
 The side panel opens to **Quick guide**, with persistent workflow and optional Local MCP diagrams. Other tabs are **Workspace**, **GitHub**, **ChatGPT test wizard**, **ChatGPT bridge**, **History**, **Permissions**, **Timing settings**, and **Settings**. The test wizard opens or watches a ChatGPT tab and reports its URL, composer, enabled voice/arrow/stop/pause controls, submission detection, and the voice → arrow → stop → voice sequence. GitHub contains repository prompts and a resumable four-step setup wizard, plus the selected feature team's GitHub actions. History contains saved task/chat records, execution history and events. Settings shows recent local error logs and a confirmed action to clear AgentSync's local database and preferences. Clearing data disables the registered-chat bridge first; granted Chrome site permissions remain enabled. Permissions shows optional ChatGPT, GitHub API, clipboard-write, and active-tab access.
 

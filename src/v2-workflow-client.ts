@@ -72,9 +72,10 @@ export class ExtensionWorkflowClient {
         chatType:'UNKNOWN',promptType:'UNKNOWN',workspace:'UNKNOWN',
         controls:{composerVisible:null,voiceVisible:null,sendVisible:null,sendEnabled:null,stopVisible:null,
           newChatVisible:null,chatMenuVisible:null,attachmentsVisible:null,archiveVisible:null,deleteVisible:null,
-          chatModeVisible:null,workModeVisible:null,effortVisible:null,copyReplyVisible:null},
+          chatModeVisible:null,workModeVisible:null,effortVisible:null,copyReplyVisible:null,searchVisible:null},
+        search:{open:null,query:null,items:[]},
         diagnostics:{windowDetected:null,workspaceDetected:null,composerDetected:null,conversationDetected:null,
-          lastMessageDetected:null,lastResponseDetected:null},
+          lastMessageDetected:null,lastResponseDetected:null,searchDetected:null},
       });
     }catch{/* Detector reporting must not interrupt workflow execution. */}
     if(!this.executor){

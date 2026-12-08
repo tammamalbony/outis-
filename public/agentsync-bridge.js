@@ -320,7 +320,31 @@
     const latestUserMessageRaw=fullTextOf(userMessages().at(-1));
     const latestUserMessage=latestUserMessageRaw.slice(0,40_000);
     const latestUserMessageTruncated=latestUserMessageRaw.length>40_000;
-    return {href:location.href,hasConversationUrl:conversation,conversationUrl:conversation?cleanUrl():'',pageLoaded,composerVisible:visible,composerText:visible?composerText(input).slice(0,5000):'',composerTextTruncated:visible&&composerText(input).length>5000,composerEmpty:visible&&!text,composerLength:text.length,composerMode,effort:effortLevel(),voiceVisible:Boolean(voice),voiceEnabled:enabledButton(voice),arrowVisible:Boolean(arrow),arrowEnabled:enabledButton(arrow),stopVisible:Boolean(stop),stopEnabled:enabledButton(stop),pauseVisible:Boolean(pause),pauseEnabled:enabledButton(pause),userMessageCount:userMessages().length,latestUserMessage,latestUserMessageTruncated,latestReplyText,latestReplyTruncated,latestReplyFirstLine:replyFirstLine.slice(0,500),latestReplyCopyStatus,state,observedAt:new Date().toISOString()};
+    const search=readSearchSnapshot();
+    return {href:location.href,hasConversationUrl:conversation,conversationUrl:conversation?cleanUrl():'',pageLoaded,composerVisible:visible,composerText:visible?composerText(input).slice(0,5000):'',composerTextTruncated:visible&&composerText(input).length>5000,composerEmpty:visible&&!text,composerLength:text.length,composerMode,effort:effortLevel(),voiceVisible:Boolean(voice),voiceEnabled:enabledButton(voice),arrowVisible:Boolean(arrow),arrowEnabled:enabledButton(arrow),stopVisible:Boolean(stop),stopEnabled:enabledButton(stop),pauseVisible:Boolean(pause),pauseEnabled:enabledButton(pause),userMessageCount:userMessages().length,latestUserMessage,latestUserMessageTruncated,latestReplyText,latestReplyTruncated,latestReplyFirstLine:replyFirstLine.slice(0,500),latestReplyCopyStatus,search,state,observedAt:new Date().toISOString()};
+  }
+
+  function readSearchSnapshot(){
+    const visibleNodes=selector=>[...document.querySelectorAll(selector)].filter(isVisible);
+    const fields=visibleNodes('input,[role="searchbox"],[role="combobox"]')
+      .filter(node=>/search/i.test(`${node.getAttribute('placeholder')||''} ${node.getAttribute('aria-label')||''} ${node.getAttribute('title')||''}`));
+    const labeledDialogs=visibleNodes('[role="dialog"]')
+      .filter(node=>/search/i.test(`${node.getAttribute('aria-label')||''} ${node.getAttribute('data-testid')||''}`));
+    const open=fields.length>0||labeledDialogs.length>0;
+    if(!open)return {open:document.readyState==='complete'?false:null,query:null,items:[]};
+    const field=fields[0];
+    const query=field?(field instanceof HTMLInputElement||field instanceof HTMLTextAreaElement?field.value:textOf(field)).trim().slice(0,500):null;
+    const root=field?.closest('[role="dialog"]')||labeledDialogs[0]||field?.parentElement;
+    const items=[];
+    if(root){
+      for(const row of root.querySelectorAll('[role="option"],[role="listitem"],[role="link"]')){
+        if(!isVisible(row))continue;
+        const value=normalizeText(textOf(row)).slice(0,300);
+        if(value&&!items.includes(value))items.push(value);
+        if(items.length>=12)break;
+      }
+    }
+    return {open:true,query,items};
   }
 
   document.addEventListener('click',event=>{

@@ -9,9 +9,10 @@ export type CommonChatObservation = {
   controls:{composerVisible:boolean|null;voiceVisible:boolean|null;sendVisible:boolean|null;sendEnabled:boolean|null;
     stopVisible:boolean|null;newChatVisible:boolean|null;chatMenuVisible:boolean|null;attachmentsVisible:boolean|null;
     archiveVisible:boolean|null;deleteVisible:boolean|null;chatModeVisible:boolean|null;workModeVisible:boolean|null;
-    effortVisible:boolean|null;copyReplyVisible:boolean|null};
+    effortVisible:boolean|null;copyReplyVisible:boolean|null;searchVisible:boolean|null};
+  search:{open:boolean|null;query:string|null;items:string[]};
   diagnostics:{windowDetected:boolean|null;workspaceDetected:boolean|null;composerDetected:boolean|null;
-    conversationDetected:boolean|null;lastMessageDetected:boolean|null;lastResponseDetected:boolean|null};
+    conversationDetected:boolean|null;lastMessageDetected:boolean|null;lastResponseDetected:boolean|null;searchDetected:boolean|null};
 };
 
 export type ChromeSnapshot = {
@@ -20,6 +21,7 @@ export type ChromeSnapshot = {
   state:string; latestUserMessage:string; latestUserMessageTruncated:boolean;
   latestReplyText:string; latestReplyTruncated:boolean; conversationUrl:string; hasConversationUrl:boolean; userMessageCount:number;
   composerMode?:'CHAT'|'WORK'|'UNKNOWN'; effort?:'LOW'|'MEDIUM'|'HIGH'|'UNKNOWN';
+  search?:{open:boolean|null;query:string|null;items:string[]};
 };
 
 export function commonChromeObservation(s:ChromeSnapshot, attemptedPrompt?:string):CommonChatObservation {
@@ -48,9 +50,11 @@ export function commonChromeObservation(s:ChromeSnapshot, attemptedPrompt?:strin
       sendVisible:known?s.arrowVisible:null,sendEnabled:known?s.arrowEnabled:null,
       stopVisible:known?(s.stopVisible||s.pauseVisible):null,newChatVisible:null,chatMenuVisible:null,
       attachmentsVisible:null,archiveVisible:null,deleteVisible:null,chatModeVisible:null,workModeVisible:null,
-      effortVisible:s.effort!==undefined&&s.effort!=='UNKNOWN',copyReplyVisible:null},
+      effortVisible:s.effort!==undefined&&s.effort!=='UNKNOWN',copyReplyVisible:null,
+      searchVisible:s.search?.open??null},
+    search:{open:s.search?.open??null,query:s.search?.query??null,items:(s.search?.items??[]).slice(0,12)},
     diagnostics:{windowDetected:s.pageLoaded,workspaceDetected:null,composerDetected:known?s.composerVisible:null,
       conversationDetected:s.hasConversationUrl||isNew,lastMessageDetected:!s.latestUserMessageTruncated&&!!s.latestUserMessage,
-      lastResponseDetected:responseKnown}
+      lastResponseDetected:responseKnown,searchDetected:s.search?.open??null}
   };
 }

@@ -5,7 +5,8 @@ internal sealed record CommonChatDetectors(bool? voice, bool? arrow, bool? stop)
 internal sealed record CommonChatObservation(string chat, string activity, string prompt, string composer,
     CommonChatDetectors detectors, string? lastMessage, string? lastResponse, string? link, string? name,
     string chatType, string promptType, string workspace,
-    Dictionary<string, bool?> controls, Dictionary<string, bool?> diagnostics);
+    Dictionary<string, bool?> controls, Dictionary<string, bool?> diagnostics,
+    object search);
 
 internal static class DesktopChatObservation
 {
@@ -62,7 +63,7 @@ internal static class DesktopChatObservation
             ["chatMenuVisible"] = Visible("Chat menu"), ["attachmentsVisible"] = Visible("Attachments"),
             ["archiveVisible"] = null, ["deleteVisible"] = null, ["chatModeVisible"] = Visible("Chat mode"),
             ["workModeVisible"] = Visible("Work mode"), ["effortVisible"] = Visible("Effort"),
-            ["copyReplyVisible"] = Visible("Copy reply")
+            ["copyReplyVisible"] = Visible("Copy reply"), ["searchVisible"] = signals.Search?.Open
         };
         var diagnostics = new Dictionary<string, bool?>
         {
@@ -71,10 +72,12 @@ internal static class DesktopChatObservation
             ["composerDetected"] = Visible("Composer"),
             ["conversationDetected"] = conversation is null ? null : conversation.IsNew || !string.IsNullOrWhiteSpace(conversation.Title),
             ["lastMessageDetected"] = conversation is null ? null : conversation.LastMessage is not null,
-            ["lastResponseDetected"] = conversation is null ? null : conversation.LastResponse is not null
+            ["lastResponseDetected"] = conversation is null ? null : conversation.LastResponse is not null,
+            ["searchDetected"] = signals.Search?.Open
         };
         return new(conversation?.IsNew == true ? "NEW" : "UNKNOWN", activity, prompt, composerState,
             new(voice, arrow, stop), conversation?.LastMessage, conversation?.LastResponse, null, conversation?.Title,
-            chatType, promptType, workspace, controls, diagnostics);
+            chatType, promptType, workspace, controls, diagnostics,
+            new { open = signals.Search?.Open, query = signals.Search?.Query, items = signals.Search?.Items ?? [] });
     }
 }

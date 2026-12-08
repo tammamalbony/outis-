@@ -3,6 +3,7 @@ node_modules/
 .wxt/
 .env*
 .verification/
+/releases/
 
 **/bin/
 **/obj/

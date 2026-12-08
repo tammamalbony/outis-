@@ -54,6 +54,8 @@ public partial class MainWindow
         {
             ("Conversation", "\uE8BD", snapshot => snapshot.Conversation is { IsNew: true }
                 ? "New chat" : snapshot.Conversation?.Title ?? "Not detected"),
+            ("Search", "\uE721", snapshot => snapshot.Search?.Open is null ? "Unknown" :
+                snapshot.Search.Open.Value ? $"Open · {snapshot.Search.Items.Length} items" : "Closed"),
             ("Last message", "\uE724", snapshot => snapshot.Conversation?.LastMessage is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Last response", "\uE8F2", snapshot => snapshot.Conversation?.LastResponse is not null ? "Detected" : snapshot.Conversation?.IsNew == true ? "None yet" : "Not detected"),
             ("Window", "\uE770", snapshot => snapshot.Window),
@@ -100,13 +102,21 @@ public partial class MainWindow
                 System.Windows.Automation.AutomationProperties.SetName(tile, $"{label}: {status}");
             });
         }
+        var searchDetails = Text("Search panel: waiting for detector.", 11, Muted);
+        searchDetails.TextWrapping = TextWrapping.Wrap;
         updateTestStatus = snapshot =>
         {
             lastTestSnapshot = snapshot;
             lastTestObservation = DateTimeOffset.UtcNow;
             foreach (var update in updates) update(snapshot);
+            var search = snapshot.Search;
+            var searchState = search?.Open switch { true => "open", false => "closed", null => "unknown" };
+            searchDetails.Text = search?.Open == true
+                ? $"Search query: {search.Query ?? "(empty or unavailable)"}\n" +
+                  (search.Items.Length == 0 ? "No result items detected." : string.Join("\n", search.Items.Select((item, index) => $"{index + 1}. {item}")))
+                : $"Search panel: {searchState}";
         };
-        var live = Card(Stack(ChatTestCaption("\uE770", "ChatGPT Desktop"), tiles), 14);
+        var live = Card(Stack(ChatTestCaption("\uE770", "ChatGPT Desktop"), tiles, searchDetails), 14);
         live.Margin = new Thickness(0, 0, 0, 9);
         var diagnostics = new StackPanel();
         var diagnosticStatus = Text("Scan to see the controls Windows exposes.", 13, Muted);
