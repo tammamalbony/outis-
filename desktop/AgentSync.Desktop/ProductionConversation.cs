@@ -34,8 +34,11 @@ internal static class ProductionConversation
             return new(false, false, false, false, false, null, null, null);
         if (reopen)
         {
-            var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: true);
-            if (!search.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal))
+            // Exact-title results are ranked by activity when duplicate titles exist.
+            // Other visible search results do not make this target ambiguous; verify
+            // the selected conversation against the server-issued prompt below.
+            var search = DesktopChatAdapter.Search(command.ExactTitle, verifyAbsence: false, requireUnique: false);
+            if (!IsOpenedExactTitleResult(search))
                 return new(false, false, false, false, false, null, null, null);
         }
         var snapshot = DesktopChatAdapter.Observe();
@@ -55,6 +58,11 @@ internal static class ProductionConversation
             DesktopPromptRecovery.Same(chat.LastResponse, command.PreviousResponse);
         return new(verified, verified, false, generating, idle, composer.Detail, chat.LastMessage, chat.LastResponse);
     }
+
+    private static bool IsOpenedExactTitleResult(string result) =>
+        result.StartsWith("Opened the exact chat title match.", StringComparison.Ordinal) ||
+        result.StartsWith("Opened the latest exact title match.", StringComparison.Ordinal) ||
+        result.StartsWith("Opened the top exact match.", StringComparison.Ordinal);
 
     internal static ProductionChatObservation ObserveNewDraft(bool requireKnownWorkspace)
     {
