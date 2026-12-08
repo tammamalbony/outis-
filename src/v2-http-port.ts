@@ -215,6 +215,7 @@ export const v2HttpPort:WorkerServerPort={
       if(typeof owned.providerReference==='string')baseCommand.conversationUrl=owned.providerReference;
       let ready:PromptCommand;
       if(current){const record=await readRecord(c,baseCommand.workflowId,'PROMPT',baseCommand.promptId);
+        baseCommand.serverPromptState=typeof current.state==='string'?current.state:undefined;
         baseCommand.prompt=string(record.content);baseCommand.promptFingerprint=string(record.fingerprint);ready=baseCommand;
       }else{
         if(row.dispatchAllowed!==true)continue;
@@ -301,13 +302,25 @@ export const v2HttpPort:WorkerServerPort={
     return result.nextAction as import('./v2-worker-port').ChatAction;
   },
   async bindConversation(client,command,url,key){
-    const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'VERIFIED_CONVERSATION',url,observedAt:new Date().toISOString()}),key+':evidence');
+    const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({kind:'VERIFIED_CONVERSATION',url}),key+':evidence');
     await mutate(c,'conversation',key,{workflowId:command.workflowId,agentId:command.agentId,conversationId:command.conversationId,
       ownershipEpoch:command.ownershipEpoch,verifiedProviderReference:url,evidenceRef,idempotencyKey:key});
   },
   async recordSubmission(client,command,evidence:SubmissionEvidence,key){
     const c=await credential(client);await sendMessage(c,command.workflowId,'PROMPT_SUBMISSION',{promptId:command.promptId,agentId:command.agentId,
       conversationId:command.conversationId,stage:command.stage,promptFingerprint:command.promptFingerprint,submissionState:evidence.state},correlation(command),key);
+  },
+  async reconcileSubmission(client,command,evidence){
+    const c=await credential(client);
+    const key=command.promptId+':verified-existing-turn';
+    const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({
+      ...evidence,promptFingerprint:command.promptFingerprint,stable:true,
+    }),key+':evidence');
+    const receipt=await sendMessage(c,command.workflowId,'RECOVERY_REPORT',{
+      scope:'PROMPT',action:'SUBMISSION_CONFIRMED',outcome:'RECONCILED',evidenceRefs:[evidenceRef],retryAllowed:false,
+    },correlation(command),key);
+    if(receipt.promptState!=='SUBMITTED'||receipt.retryAllowed!==false)
+      throw new Error('Server did not confirm the existing send.');
   },
   async storeResponse(client,command,capture:RawCapture,key):Promise<ResponseReceipt>{
     const c=await credential(client);const result=await mutate(c,'record',key,{workflowId:command.workflowId,kind:'RESPONSE',content:capture.body,

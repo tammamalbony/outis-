@@ -9,6 +9,7 @@ export interface WorkerBrowserPort {
   // A fresh tab must not be reused from unrelated browser history.
   prepare(command: PromptCommand): Promise<{tabId: number; url: string}>;
   recoverOpening?(command: PromptCommand): Promise<{tabId: number; url: string}|undefined>;
+  findSubmitted?(command: PromptCommand): Promise<WorkerPage|undefined>;
   // Exactly one attempt; no automatic retry, navigation, reload or draft overwrite.
   submit(command: PromptCommand, tabId: number, expectedUrl: string): Promise<void>;
   prepareDraft(command: PromptCommand, tabId: number, expectedUrl: string): Promise<WorkerPage>;
@@ -108,11 +109,18 @@ export class WorkerExecutor {
       const other=(await this.journal.list()).find(item=>item.command.conversationId===c.conversationId &&
         item.command.promptId!==c.promptId && item.phase!=='ACKED');
       if(other) throw new Error('Previous conversation command is unresolved.');
-      if(!j){j={command:c,phase:'PREPARED'};await this.journal.put(j);}
+      const serverHasSendIntent=['SUBMISSION_PENDING','RECONCILING','SUBMITTED'].includes(c.serverPromptState??'');
+      if(!j){j={command:c,phase:serverHasSendIntent?'ATTEMPTED':'PREPARED',url:c.conversationUrl};await this.journal.put(j);}
+      if(serverHasSendIntent&&['PREPARED','OPENING','INTENDED'].includes(j.phase)){
+        j.phase='ATTEMPTED';await this.journal.put(j);
+      }
       const save=async()=>{await this.journal.put(j!);};
       const authorize=async(action:'submit'|'observe')=>{
         const g=await this.server.authorize(client,c,action);assertGrant(c,g,action);
-        if(j!.url&&j!.url!==home&&(!g.conversationUrl||exactConversation(g.conversationUrl)!==exactConversation(j!.url)))
+        const unboundInitialization=action==='observe'&&!g.conversationUrl&&serverHasSendIntent&&
+          c.stage==='A_INITIALIZE'&&j!.phase==='ATTEMPTED';
+        if(!unboundInitialization&&j!.url&&j!.url!==home&&
+          (!g.conversationUrl||exactConversation(g.conversationUrl)!==exactConversation(j!.url)))
           throw new Error('Server does not authorize the saved provider URL.');
         return g;
       };
@@ -177,17 +185,26 @@ export class WorkerExecutor {
       }
       if(j.phase==='ATTEMPTED'||j.phase==='CONFIRMED'){
         await authorize('observe');
-        const page=await this.browser.observe(c,j.tabId!,j.url===home?undefined:j.url);
-        j.tabId=page.tabId;await save();
+        const page=j.tabId===undefined
+          ?await this.browser.findSubmitted?.(c)
+          :await this.browser.observe(c,j.tabId,j.url===home?undefined:j.url);
+        if(!page)return;
+        j.tabId=page.tabId;
+        if(!j.url)j.url=page.url;
+        await save();
         const expectedUrl=j.url;
         if(!expectedUrl){await report('The saved conversation URL is missing; response monitoring remains blocked.');return;}
         const identityMatched=expectedUrl===home?page.url===home||/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+\/?$/.test(page.url):exactConversation(page.url)===exactConversation(expectedUrl);
         if(!identityMatched){await report('Observed chat identity changed while waiting for the response.');return;}
-        const next=await this.server.chatAction(client,c,{identityMatched,
-          ...(sameText(page.latestUser,c.prompt)?{lastPromptFingerprint:c.promptFingerprint}:{}),
-          responseStable:page.complete&&page.state==='IDLE'},c.promptId+':wait-decision');
-        if(next==='RECONCILE_SUBMISSION'){await report('Server requested submission reconciliation; no prompt was resent.');return;}
-        if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response monitoring.');
+        if(c.serverPromptState!=='RECONCILING'){
+          const observation={identityMatched,
+            ...(sameText(page.latestUser,c.prompt)?{lastPromptFingerprint:c.promptFingerprint}:{}),
+            responseStable:page.complete&&page.state==='IDLE'};
+          const next=await this.server.chatAction(client,c,observation,
+            c.promptId+':wait-decision:'+await fingerprint(JSON.stringify(observation)));
+          if(next==='RECONCILE_SUBMISSION')return;
+          if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response monitoring.');
+        }
         if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
         if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
           if(j.candidate){delete j.candidate;await save();}
@@ -207,7 +224,12 @@ export class WorkerExecutor {
           if(c.stage==='A_INITIALIZE') await this.server.bindConversation(client,c,url,c.promptId+':bind');
           j.url=url;
           if(!j.submission){j.submission={state:'CONFIRMED',observedAt:page.observedAt,conversationUrl:url};await save();}
-          await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
+          if(c.serverPromptState==='RECONCILING'){
+            if(!this.server.reconcileSubmission)throw new Error('Server reconciliation is unavailable.');
+            await this.server.reconcileSubmission(client,c,{url,userId:page.latestUserId,replyId:page.replyId,responseFingerprint:hash});
+          }else if(c.serverPromptState!=='SUBMITTED'){
+            await this.server.recordSubmission(client,c,j.submission,c.promptId+':confirmed');
+          }
           j.phase='CONFIRMED';await save();
         }
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};

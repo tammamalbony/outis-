@@ -27,10 +27,14 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     return inputs.length===1?inputs[0]:null;
   };
   const value=(e:HTMLElement|null)=>e instanceof HTMLTextAreaElement||e instanceof HTMLInputElement?e.value:e?.innerText??'';
-  const messages=()=>Array.from(document.querySelectorAll<HTMLElement>('[data-message-author-role="user"],[data-message-author-role="assistant"]'))
-    .filter(e=>!e.parentElement?.closest('[data-message-author-role="user"],[data-message-author-role="assistant"]'));
-  const id=(e:HTMLElement|undefined)=>e?.getAttribute('data-message-id')||e?.getAttribute('data-dil-message-id')||'';
-  const text=(e:HTMLElement|undefined)=>e?.innerText??'';
+  const messageSelector='[data-message-author-role="user"],[data-message-author-role="assistant"],[data-user-message-bubble="true"],[data-dil-response]';
+  const messages=()=>Array.from(document.querySelectorAll<HTMLElement>(messageSelector))
+    .filter(e=>!e.parentElement?.closest(messageSelector));
+  const role=(e:HTMLElement|undefined)=>e?.dataset.messageAuthorRole||
+    (e?.hasAttribute('data-user-message-bubble')?'user':e?.hasAttribute('data-dil-response')?'assistant':'');
+  const id=(e:HTMLElement|undefined,index:number)=>e?.getAttribute('data-message-id')||
+    e?.getAttribute('data-dil-message-id')||(e?role(e)+'-turn-'+index:'');
+  const text=(e:HTMLElement|undefined)=>(e?.innerText||e?.textContent||'').trim();
   const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
   const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send(?: (?:prompt|message))?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
   const stop=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
@@ -43,18 +47,20 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const snapshot=():PageEvidence=>{
     const url=canonical();
     const nodes=messages();
-    const user=nodes.filter(n=>n.dataset.messageAuthorRole==='user').at(-1);
-    const reply=nodes.at(-1)?.dataset.messageAuthorRole==='assistant'?nodes.at(-1):undefined;
+    const user=nodes.filter(n=>role(n)==='user').at(-1);
+    const reply=role(nodes.at(-1))==='assistant'?nodes.at(-1):undefined;
+    const userId=user?id(user,nodes.indexOf(user)):'';
+    const replyId=reply?id(reply,nodes.indexOf(reply)):'';
     const draft=!!value(composer()).trim();
     const state=blocked()?'BLOCKED':stop()?'GENERATING':
       document.readyState==='complete'&&visible(composer())&&(voice()||sendReady())?
       (url==='https://chatgpt.com/'&&!nodes.length?'NEW':/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+$/.test(url)?'IDLE':'UNKNOWN'):'UNKNOWN';
     // Do not truncate. If too large, capture is blocked instead of persisting a partial reply.
     const latestUser=text(user),body=text(reply);
-    const complete=state==='IDLE'&&!!id(user)&&!!id(reply)&&!!reply&&!!user&&
+    const complete=state==='IDLE'&&!!userId&&!!replyId&&!!reply&&!!user&&
       nodes.indexOf(reply)>nodes.indexOf(user)&&new TextEncoder().encode(body).length<=250_000;
     return {url,state,draft,latestUser:latestUser.length<=40_000?latestUser:'',
-      latestUserId:id(user),reply:complete?body:'',replyId:id(reply),
+      latestUserId:userId,reply:complete?body:'',replyId,
       replyAfterUser:!!reply&&!!user&&nodes.indexOf(reply)>nodes.indexOf(user),complete,observedAt:new Date().toISOString()};
   };
   const draftFingerprint=async(text:string)=>Array.from(
@@ -293,6 +299,27 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
     if(!selected)return;
     await browser.storage.session.set({[sessionKey(command.promptId)]:selected.tabId});
     return {tabId:selected.tabId,url:home};
+  },
+  async findSubmitted(command){
+    await requireAccess();
+    const matchesPrompt=(page:WorkerPage)=>page.latestUserId&&
+      page.latestUser.replace(/\r\n/g,'\n').trim()===command.prompt.replace(/\r\n/g,'\n').trim();
+    if(command.conversationUrl){
+      const url=exactConversation(command.conversationUrl);
+      const page=await inspect(await openExact(url),url,null,command.leaseExpiresAt);
+      return page.url===url&&matchesPrompt(page)?page:undefined;
+    }
+    const matches=new Map<string,WorkerPage>();
+    for(const tab of await browser.tabs.query({url:'https://chatgpt.com/c/*'})){
+      if(tab.id===undefined||tab.incognito||tab.pendingUrl||tab.status!=='complete'||!tab.url)continue;
+      try{
+        const url=exactConversation(tab.url);
+        await checkLegacy(url);
+        const page=await inspect(tab.id,url,null,command.leaseExpiresAt);
+        if(page.url===url&&matchesPrompt(page))matches.set(url,page);
+      }catch{ /* Unreadable or unrelated tabs cannot prove submission. */ }
+    }
+    if(matches.size===1)return matches.values().next().value;
   },
   async submit(command,tabId,expectedUrl){
     await requireAccess();

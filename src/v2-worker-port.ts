@@ -23,6 +23,7 @@ export interface Correlation {
   ownershipEpoch: number;
 }
 export interface PromptCommand extends Correlation {
+  serverPromptState?: string;
   commandId: string;
   ownerClientId: string;
   stateVersion: number;
@@ -123,6 +124,9 @@ export interface WorkerServerPort {
   chatAction(client:ClientIdentity,command:PromptCommand,observation:Record<string,unknown>,key:string):Promise<ChatAction>;
   bindConversation(client: ClientIdentity, command: PromptCommand, url: string, key: string): Promise<void>;
   recordSubmission(client: ClientIdentity, command: PromptCommand, evidence: SubmissionEvidence, key: string): Promise<void>;
+  reconcileSubmission?(client: ClientIdentity, command: PromptCommand, evidence: {
+    url:string; userId:string; replyId:string; responseFingerprint:string;
+  }): Promise<void>;
   storeResponse(client: ClientIdentity, command: PromptCommand, capture: RawCapture, key: string): Promise<ResponseReceipt>;
   acceptResponse(client: ClientIdentity, command: PromptCommand, receipt: ResponseReceipt, key: string): Promise<void>;
   reportRecovery(client: ClientIdentity, command: PromptCommand, observation: RecoveryObservation, key: string): Promise<void>;
