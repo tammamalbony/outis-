@@ -261,7 +261,7 @@ internal sealed class WorkflowV2Protocol
         return await MessageAsync(command.PromptId + ":response", owned.WorkflowId, "AGENT_RESPONSE",
             new { promptId = command.PromptId, agentId = owned.AgentId, conversationId = owned.ConversationId,
                 responseRef = receipt.Reference, responseFingerprint = receipt.Fingerprint,
-                complete = true, capturedAt = capturedAt.ToString("O") }, correlation, receipt.Version, ct);
+                complete = true, capturedAt = capturedAt.ToString("O") }, correlation, expectedVersion, ct);
     }
 
     internal Task<JsonElement> AcknowledgeInitializationAsync(DesktopPromptCheckpoint checkpoint,
