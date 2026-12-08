@@ -2951,18 +2951,25 @@ def prepared_coordinator(db, command, payload, state, client_id):
     verified_reference = "desktop-title:" + title
     return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
-        AND (c.provider_ref IS NULL OR c.provider_ref=?) AND c.expires<? AND a.state IN ('INITIALIZING','INITIALIZED')
+        AND (c.provider_ref IS NULL OR c.provider_ref=?) AND c.expires<? AND a.slot='PLANNING'
         AND (
-            ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1 AND
+            (a.state IN ('INITIALIZING','INITIALIZED') AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1 AND
              EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
                      AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED','RECONCILING')))
             OR
-            ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=2 AND
+            (a.state IN ('INITIALIZING','INITIALIZED') AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=2 AND
              EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
                      AND p.stage='A_INITIALIZE' AND p.state='RESPONSE_CAPTURED') AND
              EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
                      AND p.stage='B_INSTRUCTIONS' AND p.state IN
                          ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING','RESPONSE_CAPTURED')))
+            OR
+            (a.state='READY' AND c.provider_ref IS NOT NULL AND
+             (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=3 AND
+             (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id
+              AND p.stage IN ('A_INITIALIZE','B_INSTRUCTIONS') AND p.state='RESPONSE_CAPTURED')=2 AND
+             EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                     AND p.stage='C_WORK' AND p.state IN ('PREPARED','RESPONSE_CAPTURED')))
         )""",
         (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
          payload.get("ownershipEpoch"), verified_reference, time.time())).fetchone()
