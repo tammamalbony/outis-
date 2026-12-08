@@ -146,7 +146,7 @@ internal sealed class ProductionConversationRunner
         var owned = OwnedDesktopConversation.FromCommand(command);
         var workflowId = owned.WorkflowId;
         var title = CommandTitle(command, owned);
-        await EnsureNoUnresolvedPromptAsync(workflowId);
+        await EnsureNoUnresolvedPromptAsync(owned, kind == "PREPARE_TASK_LIST");
 
         PlanningInput? planning = kind == "PREPARE_TASK_LIST" ? PlanningInput.FromCommand(command) : null;
         var instructions = ReadinessPrompt(command);
@@ -718,7 +718,7 @@ internal sealed class ProductionConversationRunner
         {
             var snapshot = DesktopChatAdapter.Observe();
             var ready = DesktopChatService.IsCodexWorkspace(snapshot) &&
-                snapshot.Conversation is { IsNew: false } chat && DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, title) &&
+                snapshot.Conversation is { IsNew: false } chat && DesktopChatAdapter.ContainsSearchTitle(chat.Title, title) &&
                 snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
             return (ready, "Waiting for the exact coordinator chat to become idle; no prompt will be resent.");
         }, TimeSpan.FromMinutes(6), TimeSpan.FromMilliseconds(1500), null, cancellationToken);
@@ -732,7 +732,7 @@ internal sealed class ProductionConversationRunner
             ReadinessPrompt(command).Expected;
         bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
-            DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, title) && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
+            DesktopChatAdapter.ContainsSearchTitle(chat.Title, title) && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
         if (!Valid(first) || !Valid(second) || first.Conversation != second.Conversation)
             throw new IOException("The exact coordinator title, submitted prompt and stable expected reply could not all be verified. No recovery was performed and nothing was resent.");
         return $"Coordinator recovery inspection | Workflow {workflowId}\nChat: {title}\nStage: {stage}\nServer prompt state: {ReadRecoveryText(prompts[0], "state")}\n" +
@@ -882,6 +882,14 @@ internal sealed class ProductionConversationRunner
             createChat = false;
             await report("The server confirms this prompt was already submitted. Finding the existing chat and resuming response capture without resending.");
         }
+        var recoveringPlanningIdentity = serverPromptState == "RECONCILING" &&
+            owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE;
+        if (recoveringPlanningIdentity)
+        {
+            createChat = false;
+            if (checkpoint.Phase == DesktopPromptPhase.Prepared)
+                checkpoint = journal.AdoptServerConfirmedSubmission(checkpoint);
+        }
         if (!createChat && checkpoint.Phase == DesktopPromptPhase.Prepared)
         {
             var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
@@ -893,8 +901,20 @@ internal sealed class ProductionConversationRunner
         {
             if (createChat || checkpoint.Phase is not (DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted))
                 throw new IOException("Uncertain submission does not match a durable existing-chat send intent. No resend is allowed.");
-            if (!await WaitForExistingTurnAsync(checkpoint, owned))
+            var recovered = await WaitForExistingTurnAsync(checkpoint, owned);
+            if (recovered is null)
                 throw new IOException("The exact submitted prompt and stable response could not be confirmed. Submission remains uncertain.");
+            if (recoveringPlanningIdentity)
+            {
+                var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
+                {
+                    identityMatched = true, idle = true, composerEmpty = true, responseStable = true,
+                    lastPromptFingerprint = checkpoint.Command.Fingerprint,
+                    responseFingerprint = DesktopPromptJournal.Fingerprint(recovered.LastResponse!)
+                }, cancellationToken);
+                if (action != "CAPTURE_RESPONSE")
+                    throw new IOException("The server did not authorize recovery from the observed Planning turn.");
+            }
             var evidence = await protocol.RecordEvidenceAsync(prompt.Reference + ":submission-reconciliation", owned.WorkflowId,
                 $"Observed the exact registered chat idle twice with an empty composer, the intended prompt fingerprint {checkpoint.Command.Fingerprint}, and the same new response. No prompt was sent during reconciliation.",
                 CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
@@ -1092,7 +1112,7 @@ internal sealed class ProductionConversationRunner
                     TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken) : null;
                 cancellationToken.ThrowIfCancellationRequested();
                 var recovered = submission is { Ready: true } ||
-                    (!createChat && await WaitForExistingTurnAsync(checkpoint, owned));
+                    (!createChat && await WaitForExistingTurnAsync(checkpoint, owned) is not null);
                 if (!recovered)
                 {
                     await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
@@ -1110,7 +1130,7 @@ internal sealed class ProductionConversationRunner
             var confirmed = observed.Idle && !observed.Generating && observed.Draft == "" &&
                 DesktopPromptRecovery.SameVisiblePrompt(observed.LastPrompt, body);
             if (!confirmed && !createChat)
-                confirmed = await WaitForExistingTurnAsync(checkpoint, owned);
+                confirmed = await WaitForExistingTurnAsync(checkpoint, owned) is not null;
             if (!confirmed)
                 throw new IOException("Send intent is unresolved. Inspect the exact chat; no automatic retry is allowed.");
             var state = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
@@ -1343,7 +1363,7 @@ internal sealed class ProductionConversationRunner
         var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
-        var exact = chat is not null && DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, checkpoint.Command.ExactTitle) && !chat.IsNew;
+        var exact = chat is not null && DesktopChatAdapter.ContainsSearchTitle(chat.Title, checkpoint.Command.ExactTitle) && !chat.IsNew;
         var common = DesktopChatObservation.FromSignals(snapshot, composer, checkpoint.Command.Body);
         var idle = common.activity == "IDLE";
         return new(DesktopChatService.IsUsableWindow(snapshot, owned.Slot != "PLANNING") && chat is not null && composer.Supported,
@@ -1351,7 +1371,7 @@ internal sealed class ProductionConversationRunner
             common.activity == "WORKING", idle, composer.Supported ? composer.Detail : null, chat?.LastMessage, chat?.LastResponse);
     }
 
-    private async Task<bool> WaitForExistingTurnAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
+    private async Task<ProductionChatObservation?> WaitForExistingTurnAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
         ProductionChatObservation? prior = null;
         var searchAttempted = false;
@@ -1370,8 +1390,8 @@ internal sealed class ProductionConversationRunner
             var visibleTitle = await Task.Run(() => DesktopChatAdapter.ReadCurrentConversation()?.Title, cancellationToken);
             var planningRename = checkpoint.Command.Role == "PLANNING" &&
                 checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE;
-            var reopen = !planningRename &&
-                !string.Equals(visibleTitle, checkpoint.Command.ExactTitle, StringComparison.Ordinal) && !searchAttempted;
+            var reopen = !DesktopChatAdapter.ContainsSearchTitle(visibleTitle, checkpoint.Command.ExactTitle) &&
+                !searchAttempted;
             if (reopen) searchAttempted = true;
             var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
             var retryingPlanningRename = planningRename && checkpoint.Command.PreviousPrompt == checkpoint.Command.Body &&
@@ -1381,17 +1401,17 @@ internal sealed class ProductionConversationRunner
                 (planningRename || !DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command) ||
                  checkpoint.Command.ExpectedAcknowledgment is null ||
                  DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.ExpectedAcknowledgment));
-            if (current.Readable && (current.ExactUniqueTitle || planningRename) && current.Idle && !current.Generating && current.Draft == "" &&
+            if (current.Readable && current.ExactUniqueTitle && current.Idle && !current.Generating && current.Draft == "" &&
                 DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
             {
-                if (prior is not null && MatchesRecoveredTurn(checkpoint.Command, prior, current)) return true;
+                if (prior is not null && MatchesRecoveredTurn(checkpoint.Command, prior, current)) return current;
                 prior = current;
             }
             else prior = null;
             await report("Checking the registered chat for the sent prompt and an idle, stable response; no prompt will be resent.");
             await Task.Delay(1500, cancellationToken);
         }
-        return false;
+        return null;
     }
 
     internal static bool MatchesRecoveredTurn(DesktopPromptCommand command, ProductionChatObservation first, ProductionChatObservation second)
@@ -1435,14 +1455,15 @@ internal sealed class ProductionConversationRunner
         return value;
     }
 
-    private async Task EnsureNoUnresolvedPromptAsync(string workflow)
+    private async Task EnsureNoUnresolvedPromptAsync(OwnedDesktopConversation owned, bool recoverPlanningIdentity)
     {
-        var status = await client.StatusAsync(workflow, cancellationToken);
+        var status = await client.StatusAsync(owned.WorkflowId, cancellationToken);
         if (!status.TryGetProperty("ownedConversations", out var conversations) || conversations.ValueKind != JsonValueKind.Array) return;
         foreach (var conversation in conversations.EnumerateArray())
             if (conversation.TryGetProperty("prompts", out var prompts) && prompts.ValueKind == JsonValueKind.Array &&
-                prompts.EnumerateArray().Any(p => p.TryGetProperty("state", out var state) &&
-                    state.ValueKind == JsonValueKind.String && state.GetString() == "RECONCILING"))
+                prompts.EnumerateArray().Any(p => ReadRecoveryText(p, "state") == "RECONCILING" &&
+                    !(recoverPlanningIdentity && ReadRecoveryText(conversation, "conversationId") == owned.ConversationId &&
+                      ReadRecoveryText(p, "stage") == "A_INITIALIZE")))
                 throw new IOException("A prompt is in server recovery reconciliation. Resolve it explicitly before running another stage.");
     }
 

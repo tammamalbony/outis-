@@ -1850,8 +1850,20 @@ def apply_message(db, client, body):
         need(set(corr) <= {"agentId", "conversationId", "ownershipEpoch", "promptId", "taskId", "roundId", "executionId", "blockerMessageId"},
              "correlation", "Unexpected correlation")
         prompt = prompt_for(db, w, c, corr)
-        need(p["scope"] == "PROMPT" and prompt["state"] == "RECONCILING" and c["provider_ref"],
-             "payload.scope", "Exact registered uncertain prompt required")
+        planning_observed = False
+        if not c["provider_ref"] and a["slot"] == "PLANNING" and prompt["stage"] == "A_INITIALIZE":
+            expected_reply = planning_expected_response_for_agent(db, w["id"], a["id"])
+            action = db.execute("""SELECT body FROM v2_chat_actions WHERE prompt_id=? AND client_id=?
+                AND action='CAPTURE_RESPONSE' ORDER BY rowid DESC LIMIT 1""", (prompt["id"], client["id"])).fetchone()
+            observed = json.loads(action["body"]).get("observation", {}) if action else {}
+            planning_observed = bool(expected_reply and observed.get("identityMatched") is True
+                and observed.get("idle") is True and observed.get("composerEmpty") is True
+                and observed.get("responseStable") is True
+                and observed.get("lastPromptFingerprint") == prompt["fingerprint"]
+                and observed.get("responseFingerprint") == digest(expected_reply))
+        need(p["scope"] == "PROMPT" and prompt["state"] == "RECONCILING" and
+             (c["provider_ref"] or planning_observed),
+             "payload.scope", "Verified uncertain prompt required")
         need(p["evidenceRefs"] and not p["retryAllowed"], "payload", "Evidence required; no resend authorization")
         for ref in p["evidenceRefs"]:
             evidence(db, w, ref, client)
@@ -2943,7 +2955,7 @@ def prepared_coordinator(db, command, payload, state, client_id):
         AND (
             ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1 AND
              EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
-                     AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED')))
+                     AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED','RECONCILING')))
             OR
             ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=2 AND
              EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id

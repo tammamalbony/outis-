@@ -409,7 +409,7 @@ internal static partial class DesktopChatAdapter
         for (var attempt = 0; attempt < 40; attempt++)
         {
             Thread.Sleep(100);
-            if (FindChatSearchField(window) is null && HasSearchTitlePrefix(ReadConversation(window).Title, query))
+            if (FindChatSearchField(window) is null && ContainsSearchTitle(ReadConversation(window).Title, query))
                 return results.Count == 1 ? "Opened the exact chat title match." :
                     "Opened the first exact-title match.";
         }
@@ -427,13 +427,13 @@ internal static partial class DesktopChatAdapter
                 for (var attempt = 0; attempt < 40; attempt++)
                 {
                     Thread.Sleep(100);
-                    if (FindChatSearchField(window) is null && HasSearchTitlePrefix(ReadConversation(window).Title, query))
+                    if (FindChatSearchField(window) is null && ContainsSearchTitle(ReadConversation(window).Title, query))
                         return results.Count == 1 ? "Opened the exact chat title match." :
                             "Opened the first exact-title match.";
                 }
             }
         }
-        return "The matching result was activated, but neither its shortcut nor click opened a chat whose title starts with the complete query.";
+        return "The matching result was activated, but neither its shortcut nor click opened a chat whose title contains the complete query.";
     }
 
     private static string? ReadSearchAbsence(AutomationElement window, List<AutomationElement> containers,
@@ -484,33 +484,33 @@ internal static partial class DesktopChatAdapter
     internal static bool HasExactSearchTitle(string? rowName, string? title, string expected, bool inChatsGroup = false)
     {
         if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
-            HasSearchTitlePrefix(title, expected))
+            ContainsSearchTitle(title, expected))
             return true;
         // ChatGPT's search row can append a separator and preview immediately after
         // the exact title (for example, "<title>\\ Alt+1 ...prompt preview...").
         // Treat that as the title result only inside the Chats group. The opened
-        // conversation must still start with the complete query.
-        return inChatsGroup && HasSearchTitlePrefix(rowName, expected);
+        // conversation must still contain the complete query.
+        return inChatsGroup && SearchResultShortcut(rowName, expected) is not null;
     }
 
     internal static int? SearchResultShortcut(string? rowName, string expected)
     {
         var label = rowName?.TrimStart();
-        if (label is null || !HasSearchTitlePrefix(label, expected)) return null;
+        if (label is null || !ContainsSearchTitle(label, expected)) return null;
 
-        var suffix = label[expected.Length..];
         // The accessible row may put a slash/backslash separator directly after the
         // title, then expose the row's Alt+N accelerator before its message preview.
-        var match = System.Text.RegularExpressions.Regex.Match(suffix,
-            @"^[^\r\n]{0,140}?\bAlt\s*\+\s*([1-9])(?=\s|$)",
+        var match = System.Text.RegularExpressions.Regex.Match(label,
+            @"\bAlt\s*\+\s*([1-9])(?=\s|$)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        return match.Success ? match.Groups[1].Value[0] - '0' : null;
+        return match.Success && ContainsSearchTitle(label[..match.Index], expected)
+            ? match.Groups[1].Value[0] - '0' : null;
     }
 
-    internal static bool HasSearchTitlePrefix(string? label, string expected)
+    internal static bool ContainsSearchTitle(string? label, string expected)
     {
         label = label?.TrimStart();
-        return !string.IsNullOrEmpty(expected) && label?.StartsWith(expected, StringComparison.Ordinal) == true;
+        return !string.IsNullOrEmpty(expected) && label?.Contains(expected, StringComparison.Ordinal) == true;
     }
 
     private static bool IsInChatsGroup(AutomationElement row)

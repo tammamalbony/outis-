@@ -47,7 +47,7 @@ internal static class ProductionConversation
         var recheck = DesktopChatAdapter.ReadCurrentConversation();
         var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
         if (chat != recheck || !DesktopChatService.IsUsableWindow(snapshot, command.Role != "PLANNING") || chat is null ||
-            (!planningRename && !DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, command.ExactTitle)) || chat.IsNew || !composer.Supported)
+            (!planningRename && !DesktopChatAdapter.ContainsSearchTitle(chat.Title, command.ExactTitle)) || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var common = DesktopChatObservation.FromSignals(snapshot, composer, command.Body);
         var idle = common.activity == "IDLE";
@@ -57,7 +57,7 @@ internal static class ProductionConversation
         var verified = DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.Body) ||
             DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.PreviousPrompt) &&
             DesktopPromptRecovery.Same(chat.LastResponse, command.PreviousResponse);
-        return new(verified, verified && DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, command.ExactTitle), false, generating, idle, composer.Detail,
+        return new(verified, verified && DesktopChatAdapter.ContainsSearchTitle(chat.Title, command.ExactTitle), false, generating, idle, composer.Detail,
             chat.LastMessage, chat.LastResponse);
     }
 

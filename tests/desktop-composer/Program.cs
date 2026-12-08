@@ -52,6 +52,8 @@ internal static class Program
             "A nested exact title should match even when Windows adds a preview to the row.");
         Require(DesktopChatAdapter.HasExactSearchTitle(expectedTitle + "/ notes", expectedTitle + "/ notes", expectedTitle),
             "A visible title can have a suffix after the complete query.");
+        Require(DesktopChatAdapter.HasExactSearchTitle(null, "Old / " + expectedTitle + "/ notes", expectedTitle),
+            "A visible title can contain the complete name between a prefix and suffix.");
         const string observedRow = "AgentSync test 123 Alt+1 …xactly: AgentSync test 123. Reply with only this code.";
         Require(DesktopChatAdapter.HasExactSearchTitle(observedRow, null, expectedTitle, inChatsGroup: true),
             "Match the observed Windows combined title, shortcut, and excerpt label.");
