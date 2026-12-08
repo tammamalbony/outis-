@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace AgentSync.Desktop;
@@ -123,7 +125,12 @@ internal sealed class WorkflowV2Protocol
     private static DesktopRecordReceipt RecordReceipt(JsonElement result, string body)
     {
         var fingerprint = WorkflowV2Client.RequiredString(result, "fingerprint");
-        if (fingerprint != DesktopPromptJournal.Fingerprint(body))
+        // The server fingerprints the exact UTF-8 record bytes. Desktop prompt
+        // fingerprints normalize CRLF to LF so prompt identity is portable across
+        // Windows and Unix. Accept either representation when validating a receipt;
+        // keep the server's exact fingerprint for the AGENT_RESPONSE message.
+        var exactFingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
+        if (fingerprint != exactFingerprint && fingerprint != DesktopPromptJournal.Fingerprint(body))
             throw new IOException("Server record fingerprint does not match exact content.");
         return new(WorkflowV2Client.RequiredString(result, "ref"), fingerprint, Version(result));
     }

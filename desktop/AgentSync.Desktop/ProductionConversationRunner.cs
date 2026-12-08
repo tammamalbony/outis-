@@ -1005,9 +1005,22 @@ internal sealed class ProductionConversationRunner
         // not reliable evidence because Codex thread IDs differ from server conversation IDs.
         if (!(owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE))
             RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
-        var observation = await ObserveExactAsync(checkpoint, initialCoordinatorPrompt);
-        await protocol.RegisterVerifiedConversationAsync(checkpoint, owned, observation,
-            CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+        // CaptureStableResponseAsync has already selected and verified this chat.
+        // If a prior attempt registered it, continue from the server receipt without
+        // navigating back through Search. Otherwise do a read-only check of the
+        // currently selected chat, register it once, and send the captured response.
+        var chatState = await client.ChatStateAsync(owned.WorkflowId, owned.ConversationId, cancellationToken);
+        var registeredReference = chatState.TryGetProperty("providerReference", out var providerReference) &&
+            providerReference.ValueKind == JsonValueKind.String ? providerReference.GetString() : null;
+        var expectedReference = "desktop-title:" + checkpoint.Command.ExactTitle;
+        if (registeredReference is not null && registeredReference != expectedReference)
+            throw new IOException("Server-registered Planning chat title differs from the captured command.");
+        if (registeredReference is null)
+        {
+            var observation = await ObserveExactAsync(checkpoint, initialCoordinatorPrompt, reopen: false);
+            await protocol.RegisterVerifiedConversationAsync(checkpoint, owned, observation,
+                CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+        }
         var saved = await protocol.PersistCapturedResponseAsync(checkpoint, owned,
             CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
         return journal.Transition(checkpoint, DesktopPromptPhase.Reported,
@@ -1164,7 +1177,7 @@ internal sealed class ProductionConversationRunner
     private async Task<bool> WaitForExistingTurnAsync(DesktopPromptCheckpoint checkpoint, OwnedDesktopConversation owned)
     {
         ProductionChatObservation? prior = null;
-        var reopened = false;
+        var searchAttempted = false;
         var nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
         for (var attempt = 0; attempt < 240; attempt++)
         {
@@ -1177,8 +1190,10 @@ internal sealed class ProductionConversationRunner
                     expectedVersion = CurrentVersion(status), idempotencyKey = Guid.NewGuid().ToString("N") }, cancellationToken);
                 nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
             }
-            var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen: !reopened), cancellationToken);
-            reopened = current.Readable && current.ExactUniqueTitle;
+            var visibleTitle = await Task.Run(() => DesktopChatAdapter.ReadCurrentConversation()?.Title, cancellationToken);
+            var reopen = !string.Equals(visibleTitle, checkpoint.Command.ExactTitle, StringComparison.Ordinal) && !searchAttempted;
+            if (reopen) searchAttempted = true;
+            var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
             var responseMatches = current.LastResponse is not null &&
                 !DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.PreviousResponse) &&
                 (!DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command) ||
