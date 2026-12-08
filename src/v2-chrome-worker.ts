@@ -34,7 +34,14 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     (e?.hasAttribute('data-user-message-bubble')?'user':e?.hasAttribute('data-dil-response')?'assistant':'');
   const id=(e:HTMLElement|undefined,index:number)=>e?.getAttribute('data-message-id')||
     e?.getAttribute('data-dil-message-id')||(e?role(e)+'-turn-'+index:'');
-  const text=(e:HTMLElement|undefined)=>(e?.innerText||e?.textContent||'').trim();
+  const text=(e:HTMLElement|undefined)=>{
+    const body=(e?.innerText||e?.textContent||'').trim();
+    if(role(e)!=='user')return body;
+    const toggle=Array.from(e?.querySelectorAll<HTMLElement>('button,[role="button"]')??[])
+      .map(button=>button.innerText.trim())
+      .find(label=>/^Show (?:more|less)$/.test(label)&&body.endsWith('\n'+label));
+    return toggle?body.slice(0,-toggle.length).trimEnd():body;
+  };
   const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
   const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send(?: (?:prompt|message))?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
   const stop=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
