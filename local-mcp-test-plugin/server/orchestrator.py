@@ -420,13 +420,15 @@ def planning_decision_base_branch(db, workflow_id):
         option = next(item for item in blocker["options"] if item["optionId"] == option_id)
     except (KeyError, TypeError, ValueError, StopIteration):
         return None
-    # A branch override is accepted only when the user-selected option names that
-    # exact branch explicitly (for example, optionId=develop, label="Use develop").
-    if option.get("label") != f"Use {option_id}" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", option_id):
+    # Require the selected option to explicitly name the branch in its label.
+    branch = option_id
+    if option_id.startswith("use-") and option.get("label") == f"Use {option_id[4:]}":
+        branch = option_id[4:]
+    if option.get("label") != f"Use {branch}" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch):
         return None
-    if option_id.endswith(("/", ".")) or ".." in option_id or "//" in option_id or "@{" in option_id:
+    if branch.endswith(("/", ".")) or ".." in branch or "//" in branch or "@{" in branch:
         return None
-    return option_id
+    return branch
 
 
 def desktop_a0_plan_prompt(workflow_id, task, summary, decision=None):
