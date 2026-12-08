@@ -749,15 +749,53 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(exc)})
 
 
+def watch_desktop(stop: threading.Event, executable: Path) -> None:
+    while not stop.is_set():
+        delay = 10
+        try:
+            running = subprocess.run(
+                ["tasklist.exe", "/FI", f"IMAGENAME eq {executable.name}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, errors="replace", timeout=5, check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if not any(line.casefold().startswith(f'"{executable.name.casefold()}",')
+                       for line in running.stdout.splitlines()):
+                with orchestrator.transaction(DB) as db:
+                    clients = db.execute("""SELECT DISTINCT d.* FROM v2_clients d
+                        JOIN v2_commands c ON c.client_id=d.id
+                        WHERE d.kind='DESKTOP' AND d.revoked=0 AND c.acked=0""").fetchall()
+                    needed = any(
+                        command["kind"] != "USER_DECISION_REQUIRED"
+                        and (command["dispatchAllowed"] or command["reclaimable"])
+                        for client in clients
+                        for command in orchestrator.run(db, client, "commands", {})["commands"]
+                    )
+                if needed and not stop.is_set():
+                    delay = 60
+                    subprocess.Popen([str(executable)], cwd=executable.parent)
+                    mcp_server.record_activity("desktop_started", "Pending workflow command")
+        except (OSError, sqlite3.Error, subprocess.SubprocessError, orchestrator.Rejected) as error:
+            mcp_server.record_activity("desktop_start_check_failed", str(error))
+            delay = 60
+        stop.wait(delay)
+
+
 def main() -> None:
     mcp_server.init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    stop = threading.Event()
+    desktop = Path(__file__).resolve().parent.parent / "AgentSync.Desktop.exe"
+    watcher = None
+    if os.name == "nt" and desktop.is_file():
+        watcher = threading.Thread(target=watch_desktop, args=(stop, desktop), daemon=True)
+        watcher.start()
     print(f"AgentSync Desktop MCP: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("Dashboard stopped.", flush=True)
     finally:
+        stop.set()
         server.server_close()
 
 
