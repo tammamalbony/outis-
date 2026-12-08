@@ -1180,9 +1180,10 @@ def chat_action_operation(db, client, body):
     elif p["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
         planning_rename = p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING"
         exact_submitted_prompt = observation.get("lastPromptFingerprint") == prompt_fp and (identity or planning_rename)
-        if (p["state"] == "SUBMISSION_PENDING" and p["stage"] == "B_INSTRUCTIONS" and
+        if (p["state"] in ("SUBMISSION_PENDING", "RECONCILING") and p["stage"] == "B_INSTRUCTIONS" and
                 observation.get("chatPresent") is True and identity and idle and
-                observation.get("composerEmpty") is True and observation.get("responseStable") is True):
+                (observation.get("composerEmpty") is True or client["kind"] == "EXTENSION" and
+                 observation.get("draftFingerprint") == prompt_fp) and observation.get("responseStable") is True):
             previous = db.execute("""SELECT p.fingerprint AS prompt_fingerprint,r.fingerprint AS response_fingerprint
                 FROM v2_prompts p JOIN v2_responses r ON r.id=p.response_ref
                 WHERE p.conversation_id=? AND p.stage='A_INITIALIZE' AND p.state='RESPONSE_CAPTURED'
@@ -1199,7 +1200,9 @@ def chat_action_operation(db, client, body):
                 # prompt and a stable idle response are sufficient to capture that
                 # existing turn; no new send is authorized here.
                 action = "CAPTURE_RESPONSE"
-            elif safe_previous_turn and submitted_action:
+            elif safe_previous_turn and submitted_action and not db.execute(
+                    "SELECT 1 FROM v2_chat_actions WHERE prompt_id=? AND action='SUBMIT_PROMPT_NOT_DELIVERED'",
+                    (p["id"],)).fetchone():
                 # The chat is still exactly on its server-captured previous turn. Preserve
                 # the old one-use authorization as audit evidence, but permit one fresh
                 # server-authorized attempt after a client restart or interrupted send.
@@ -1210,7 +1213,7 @@ def chat_action_operation(db, client, body):
                          {"promptId": p["id"], "stage": p["stage"],
                           "previousPromptFingerprint": previous["prompt_fingerprint"],
                           "previousResponseFingerprint": previous["response_fingerprint"]})
-                action = "PREPARE_DRAFT"
+                action = "SUBMIT_PROMPT" if observation.get("draftFingerprint") == prompt_fp else "PREPARE_DRAFT"
             else:
                 action = "RECONCILE_SUBMISSION"
         elif not exact_submitted_prompt:

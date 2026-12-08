@@ -15,7 +15,7 @@ type PageEvidence=Omit<WorkerPage,'tabId'>;
  * helper inside this function. Unknown provider markup fails closed.
  * The submit branch performs one click only, and never clears an existing draft.
  */
-async function pageOperation(expected:string, prompt:string|null, expiresAt:string, draftOnly = false):Promise<PageEvidence> {
+async function pageOperation(expected:string, prompt:string|null, expiresAt:string, draftOnly = false, expectedDraft?:string|null):Promise<PageEvidence> {
   const canonical=()=>location.origin==='https://chatgpt.com'&&!location.search&&!location.hash
     ? location.origin+(location.pathname==='/'?'/':location.pathname.replace(/\/$/,'')) : '';
   const visible=(e:HTMLElement|null)=>!!e&&e.getClientRects().length>0;
@@ -66,18 +66,22 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const draftFingerprint=async(text:string)=>Array.from(
     new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),v=>v.toString(16).padStart(2,'0')
   ).join('');
+  const editorText=(text:string)=>text.replace(/\r\n/g,'\n').replace(/\n{2,}/g,'\n');
+  const currentDraft=()=>value(composer());
+  const draftMatches=(text:string)=>editorText(currentDraft())===editorText(text);
   if(prompt===null){
     const page=snapshot();
-    return page.draft?{...page,draftFingerprint:await draftFingerprint(value(composer()).replace(/\r\n/g,'\n'))}:page;
+    if(!page.draft)return page;
+    const verified=typeof expectedDraft==='string'&&draftMatches(expectedDraft)?expectedDraft:currentDraft();
+    return {...page,draftFingerprint:await draftFingerprint(verified)};
   }
   const before=snapshot();
-  const currentDraft=()=>value(composer()).replace(/\r\n/g,'\n');
   if(canonical()!==expected||!(Date.parse(expiresAt)>Date.now())||
     before.state!==(expected==='https://chatgpt.com/'?'NEW':'IDLE')||blocked()||
-    before.draft&&currentDraft()!==prompt)
+    before.draft&&!draftMatches(prompt))
     throw new Error('Conversation is not eligible for submission.');
   const input=composer();
-  if(!input||!visible(input)||input.getAttribute('aria-disabled')==='true'||(before.draft&&currentDraft()!==prompt)||(!before.draft&&value(input).trim()))
+  if(!input||!visible(input)||input.getAttribute('aria-disabled')==='true'||(before.draft&&!draftMatches(prompt))||(!before.draft&&value(input).trim()))
     throw new Error('Composer unavailable or has an existing draft.');
   if(!before.draft){
     input.focus();
@@ -91,14 +95,14 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     }else throw new Error('Unsupported composer.');
   }
   if(draftOnly){
-    if(canonical()!==expected||currentDraft()!==prompt.replace(/\r\n/g,'\n'))
+    if(canonical()!==expected||!draftMatches(prompt))
       throw new Error('Could not verify the recovery draft.');
-    return {...snapshot(),draftFingerprint:await draftFingerprint(currentDraft())};
+    return {...snapshot(),draftFingerprint:await draftFingerprint(prompt)};
   }
   const deadline=Math.min(Date.now()+4000,Date.parse(expiresAt));
   while(Date.now()<deadline){
     if(canonical()!==expected||blocked()||stop()||snapshot().latestUserId!==before.latestUserId||
-      value(composer()).replace(/\r\n/g,'\n')!==prompt.replace(/\r\n/g,'\n'))
+      !draftMatches(prompt))
       throw new Error('Page, draft or message identity changed before Send.');
     const send=buttons().filter(b=>b.dataset.testid==='send-button'||/^send(?: (?:prompt|message))?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
     if(send.length===1&&canonical()===expected&&Date.now()<deadline){
@@ -109,8 +113,8 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   }
   throw new Error('Send button was not verified; draft preserved.');
 }
-async function inspect(tabId:number,expected:string,prompt:string|null,expiresAt:string,draftOnly=false):Promise<WorkerPage>{
-  const result=await browser.scripting.executeScript({target:{tabId},func:pageOperation,args:[expected,prompt,expiresAt,draftOnly]});
+async function inspect(tabId:number,expected:string,prompt:string|null,expiresAt:string,draftOnly=false,expectedDraft?:string):Promise<WorkerPage>{
+  const result=await browser.scripting.executeScript({target:{tabId},func:pageOperation,args:[expected,prompt,expiresAt,draftOnly,expectedDraft??null]});
   const page=result[0]?.result as PageEvidence|undefined;
   if(!page)throw new Error('No page evidence returned.');
   return {...page,tabId};
@@ -291,7 +295,7 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
       tab.id!==undefined&&tab.url===home&&!tab.pendingUrl&&!tab.incognito&&
       (saved!==undefined?tab.id===saved:!claimed.has(tab.id))
     );
-    const pages=await Promise.all(candidates.map(tab=>inspect(tab.id!,home,null,command.leaseExpiresAt)));
+    const pages=await Promise.all(candidates.map(tab=>inspect(tab.id!,home,null,command.leaseExpiresAt,false,command.prompt)));
     const fresh=pages.filter(page=>page.url===home&&page.state==='NEW'&&!page.latestUserId);
     const drafted=fresh.filter(page=>page.draftFingerprint===command.promptFingerprint);
     const selected=drafted.length===1?drafted[0]:
@@ -306,8 +310,8 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
       page.latestUser.replace(/\r\n/g,'\n').trim()===command.prompt.replace(/\r\n/g,'\n').trim();
     if(command.conversationUrl){
       const url=exactConversation(command.conversationUrl);
-      const page=await inspect(await openExact(url),url,null,command.leaseExpiresAt);
-      return page.url===url&&matchesPrompt(page)?page:undefined;
+      const page=await inspect(await openExact(url),url,null,command.leaseExpiresAt,false,command.prompt);
+      return page.url===url?page:undefined;
     }
     const matches=new Map<string,WorkerPage>();
     for(const tab of await browser.tabs.query({url:'https://chatgpt.com/c/*'})){
@@ -346,7 +350,7 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
       try{current=await browser.tabs.get(tabId);}catch{/* closed tab */}
       if(current&&!matchesConversation(current,url))throw new Error('Saved tab changed; do not inspect a different chat.');
       if(!current)tabId=await openExact(url);
-      const page=await inspect(tabId,url,null,command.leaseExpiresAt);
+      const page=await inspect(tabId,url,null,command.leaseExpiresAt,false,command.prompt);
       if(exactConversation(page.url)!==url)throw new Error('Page evidence URL mismatch.');
       return page;
     }
@@ -356,7 +360,7 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
     const tab=await browser.tabs.get(tabId);
     if(tab.incognito||tab.pendingUrl||!tab.url)throw new Error('Provisional tab is not ready.');
     if(tab.url!==home)await checkLegacy(exactConversation(tab.url));
-    const page=await inspect(tabId,tab.url,null,command.leaseExpiresAt);
+    const page=await inspect(tabId,tab.url,null,command.leaseExpiresAt,false,command.prompt);
     if(page.url!==home&&page.latestUser!==command.prompt)throw new Error('Provisional conversation does not contain the exact initialization prompt.');
     if(provisional===undefined){
       if(page.url===home&&(page.state!=='NEW'||page.latestUserId||page.draftFingerprint!==command.promptFingerprint))

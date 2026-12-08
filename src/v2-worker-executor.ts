@@ -202,10 +202,33 @@ export class WorkerExecutor {
             responseStable:page.complete&&page.state==='IDLE'};
           const next=await this.server.chatAction(client,c,observation,
             c.promptId+':wait-decision:'+await fingerprint(JSON.stringify(observation)));
-          if(next==='RECONCILE_SUBMISSION')return;
-          if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response monitoring.');
+          if(next==='RECONCILE_SUBMISSION'&&c.stage!=='B_INSTRUCTIONS')return;
+          if(next!=='WAIT_RESPONSE'&&next!=='CAPTURE_RESPONSE'&&next!=='RECONCILE_SUBMISSION')
+            throw new Error('Server did not authorize response monitoring.');
         }
         if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
+        if(c.stage==='B_INSTRUCTIONS'&&serverHasSendIntent&&c.serverPromptState!=='SUBMITTED'&&
+          page.state==='IDLE'&&page.draftFingerprint===c.promptFingerprint&&page.complete&&page.replyAfterUser&&
+          !sameText(page.latestUser,c.prompt)){
+          const responseFingerprint=await fingerprint(page.reply);
+          if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==responseFingerprint){
+            j.candidate={replyId:page.replyId,fingerprint:responseFingerprint,observedAt:page.observedAt};
+            await save();return;
+          }
+          if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs)return;
+          const retry=await this.server.chatAction(client,c,{chatPresent:true,identityMatched:true,idle:true,
+            responseStable:true,draftFingerprint:c.promptFingerprint,lastPromptFingerprint:await fingerprint(page.latestUser),
+            responseFingerprint},c.promptId+':verified-unsent-instructions');
+          if(retry!=='SUBMIT_PROMPT')return;
+          const grant=await authorize('submit');
+          await this.server.recordSubmission(client,c,{state:'INTENDED',observedAt:page.observedAt},c.promptId+':instructions-retry-intent');
+          j.baselineUserId=page.latestUserId;
+          delete j.candidate;
+          await save();
+          try{await this.browser.submit({...c,leaseExpiresAt:grant.leaseExpiresAt},page.tabId,exactConversation(page.url));}
+          catch(error){await report(error instanceof Error?error.message:'Authorized instructions send failed.');}
+          return;
+        }
         if(page.state!=='IDLE'||page.draft||!page.complete||!page.replyAfterUser||!page.replyId||!page.reply.trim()){
           if(j.candidate){delete j.candidate;await save();}
           return;
