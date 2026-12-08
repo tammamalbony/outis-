@@ -322,15 +322,8 @@ def initialization_prompt(workflow_id, kind, body):
     agent, conversation = body["agentId"], body["conversationId"]
     title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
     if slot == "PLANNING":
-        expected = title
-        prompt = (f"Rename this conversation to exactly: {title}. Desktop has created or selected this chat; "
-                  "the title shown in the ChatGPT interface must match exactly. If it does not match yet, retry the rename "
-                  "until it does. Do not report failure or continue to another task while the title is wrong.\n"
-                  f"AgentSync tracking conversation ID: {conversation} (internal server ID only; it is not a Codex thread ID). "
-                  "Do not search for or access a Codex chat using this ID. "
-                  f"You are the dedicated AgentSync 2 Planning conversation for workflow {workflow_id}, agent {agent}. "
-                  "Do not claim external actions or repository access. Once the conversation title is exactly correct, "
-                  f"reply with exactly this line and nothing else: {expected}")
+        expected = "done"
+        prompt = f"Rename this conversation to: {title}\nReply with exactly: {expected}"
     else:
         expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
         prompt = (f"Exact conversation title: {title}. Desktop has already created or selected this chat and verifies its visible title.\n"
@@ -348,6 +341,14 @@ def planning_title_for_agent(db, workflow_id, agent_id):
     protocol = json.loads(command["body"]).get("promptProtocol", {}) if command else {}
     title = protocol.get("conversationTitle")
     return title if isinstance(title, str) and title else None
+
+
+def planning_expected_response_for_agent(db, workflow_id, agent_id):
+    command = db.execute("""SELECT body FROM v2_commands WHERE workflow_id=? AND kind='PREPARE_TASK_LIST'
+        AND json_extract(body,'$.agentId')=? ORDER BY rowid DESC LIMIT 1""", (workflow_id, agent_id)).fetchone()
+    initialization = json.loads(command["body"]).get("initializationPrompt", {}) if command else {}
+    expected = initialization.get("expectedResponse")
+    return expected if isinstance(expected, str) and expected else None
 
 
 def readiness_prompt(workflow_id, kind, body):
@@ -1150,6 +1151,8 @@ def chat_action_operation(db, client, body):
                               (p["id"],)).fetchone()
     prior_submit = db.execute("SELECT 1 FROM v2_chat_actions WHERE prompt_id=? AND action='SUBMIT_PROMPT' LIMIT 1",
                               (p["id"],)).fetchone()
+    retry_authorization = db.execute("""SELECT body FROM v2_chat_actions WHERE prompt_id=?
+        AND action='INITIALIZATION_RETRY_AUTHORIZED' ORDER BY rowid DESC LIMIT 1""", (p["id"],)).fetchone()
     if p["state"] == "PREPARED":
         if c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is not True:
             action = "FIND_CHAT" if prior_create else "CREATE_CHAT"
@@ -1157,6 +1160,11 @@ def chat_action_operation(db, client, body):
             action = "PREPARE_DRAFT"
         elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("freshChat") is True and idle and observation.get("draftFingerprint") == prompt_fp:
             action = "RECONCILE_SUBMISSION" if prior_submit else "SUBMIT_PROMPT"
+        elif (p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING" and retry_authorization and
+              idle and observation.get("composerEmpty") is True and
+              observation.get("lastPromptFingerprint") == prompt_fp and
+              observation.get("responseFingerprint") == json.loads(retry_authorization["body"])["observation"]["responseFingerprint"]):
+            action = "PREPARE_DRAFT"
         elif c["provider_ref"] is None and p["stage"] == "A_INITIALIZE" and observation.get("chatPresent") is True and not identity:
             action = "FIND_CHAT"
         elif c["provider_ref"] is not None and not identity:
@@ -1168,7 +1176,8 @@ def chat_action_operation(db, client, body):
         else:
             raise Rejected("CONFLICT", "observation", "Chat is not ready for the next server-directed action", 409)
     elif p["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
-        exact_submitted_prompt = identity and observation.get("lastPromptFingerprint") == prompt_fp
+        planning_rename = p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING"
+        exact_submitted_prompt = observation.get("lastPromptFingerprint") == prompt_fp and (identity or planning_rename)
         if (p["state"] == "SUBMISSION_PENDING" and p["stage"] == "B_INSTRUCTIONS" and
                 observation.get("chatPresent") is True and identity and idle and
                 observation.get("composerEmpty") is True and observation.get("responseStable") is True):
@@ -1209,7 +1218,8 @@ def chat_action_operation(db, client, body):
         else:
             action = "WAIT_RESPONSE"
     elif p["state"] == "SUBMITTED":
-        if not identity or observation.get("lastPromptFingerprint") not in (None, prompt_fp):
+        planning_rename = p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING"
+        if (not identity and not planning_rename) or observation.get("lastPromptFingerprint") not in (None, prompt_fp):
             action = "RECONCILE_SUBMISSION"
         elif idle and observation.get("responseStable") is True and observation.get("lastPromptFingerprint") == prompt_fp and observation.get("responseFingerprint"):
             action = "CAPTURE_RESPONSE"
@@ -1242,7 +1252,7 @@ def retry_initialization_operation(db, client, body):
     c, agent = owned_conversation(db, client, w, corr)
     p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
                    (body["promptId"], w["id"], c["id"])).fetchone()
-    need(p and p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING" and c["provider_ref"],
+    need(p and p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING",
          "promptId", "Only a Planning initialization prompt can be retried", "CONFLICT", 409)
     key = string(body["idempotencyKey"], "idempotencyKey", 200)
     request_fingerprint = digest(encoded(body))
@@ -1264,16 +1274,17 @@ def retry_initialization_operation(db, client, body):
     need(type(observation["identityMatched"]) is bool and type(observation["idle"]) is bool and
          re.fullmatch(r"[a-f0-9]{64}", string(observation["lastPromptFingerprint"], "observation.lastPromptFingerprint", 64)) and
          re.fullmatch(r"[a-f0-9]{64}", string(observation["responseFingerprint"], "observation.responseFingerprint", 64)) and
-         observation["identityMatched"] is True and observation["idle"] is True and
+         observation["idle"] is True and
          observation["lastPromptFingerprint"] == p["fingerprint"],
-         "observation", "Exact idle registered chat turn required", "CONFLICT", 409)
+         "observation", "Exact idle server-prompt turn required", "CONFLICT", 409)
     response = db.execute("SELECT * FROM v2_responses WHERE id=? AND prompt_id=?",
                           (p["response_ref"], p["id"])).fetchone()
     need(response and response["fingerprint"] == observation["responseFingerprint"],
          "observation.responseFingerprint", "Captured response changed; reconcile it", "CONFLICT", 409)
-    expected_title = planning_title_for_agent(db, w["id"], agent["id"])
-    need(isinstance(expected_title, str) and expected_title and response["body"] != expected_title,
-         "response", "Rename response already matches the exact title or command is unavailable", "CONFLICT", 409)
+    expected_response = planning_expected_response_for_agent(db, w["id"], agent["id"])
+    need(isinstance(expected_response, str) and expected_response and
+         (response["body"] != expected_response or observation["identityMatched"] is False),
+         "response", "Reply and observed title already match; no retry is needed", "CONFLICT", 409)
     retries = db.execute("SELECT count(*) FROM v2_chat_actions WHERE prompt_id=? AND action='INITIALIZATION_RETRY_AUTHORIZED'",
                          (p["id"],)).fetchone()[0]
     need(retries < 2, "promptId", "Planning rename retry limit reached; inspect the chat manually", "CONFLICT", 409)
@@ -1737,8 +1748,11 @@ def apply_message(db, client, body):
                 if a["slot"] == "PLANNING":
                     captured = db.execute("SELECT body FROM v2_responses WHERE id=? AND prompt_id=?",
                                           (prompt["response_ref"], prompt["id"])).fetchone()
-                    need(captured and captured["body"] == planning_title_for_agent(db, w["id"], a["id"]),
-                         "payload", "Planning initialization requires the exact conversation title reply", "CONFLICT", 409)
+                    expected_response = planning_expected_response_for_agent(db, w["id"], a["id"])
+                    expected_title = planning_title_for_agent(db, w["id"], a["id"])
+                    need(captured and captured["body"] == expected_response and
+                         c["provider_ref"] == "desktop-title:" + (expected_title or ""),
+                         "payload", "Planning initialization requires the exact completion reply and verified title", "CONFLICT", 409)
                 db.execute("UPDATE v2_agents SET state='INITIALIZED' WHERE id=?", (a["id"],))
                 db.execute("UPDATE v2_conversations SET state='INITIALIZED' WHERE id=?", (c["id"],))
                 w = bump(db, w, client, "INITIALIZATION_CONFIRMED", {"agentId": a["id"]})

@@ -45,8 +45,9 @@ internal static class ProductionConversation
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
         var recheck = DesktopChatAdapter.ReadCurrentConversation();
+        var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
         if (chat != recheck || !DesktopChatService.IsUsableWindow(snapshot, command.Role != "PLANNING") || chat is null ||
-            chat.Title != command.ExactTitle || chat.IsNew || !composer.Supported)
+            (!planningRename && chat.Title != command.ExactTitle) || chat.IsNew || !composer.Supported)
             return new(false, false, false, false, false, null, null, null);
         var common = DesktopChatObservation.FromSignals(snapshot, composer, command.Body);
         var idle = common.activity == "IDLE";
@@ -56,7 +57,8 @@ internal static class ProductionConversation
         var verified = DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.Body) ||
             DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.PreviousPrompt) &&
             DesktopPromptRecovery.Same(chat.LastResponse, command.PreviousResponse);
-        return new(verified, verified, false, generating, idle, composer.Detail, chat.LastMessage, chat.LastResponse);
+        return new(verified, verified && chat.Title == command.ExactTitle, false, generating, idle, composer.Detail,
+            chat.LastMessage, chat.LastResponse);
     }
 
     private static bool IsOpenedExactTitleResult(string result) =>

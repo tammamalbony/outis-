@@ -252,7 +252,7 @@ internal sealed class WorkflowV2Protocol
         if (checkpoint.Command.Role != "PLANNING" || checkpoint.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
             checkpoint.Phase is not (DesktopPromptPhase.ResponseCaptured or DesktopPromptPhase.Reported) ||
             checkpoint.ResponseFingerprint is null ||
-            !observation.Readable || !observation.ExactUniqueTitle || !observation.Idle || observation.Generating ||
+            !observation.Readable || !observation.Idle || observation.Generating ||
             observation.Draft != "" || !DesktopPromptRecovery.SameVisiblePrompt(observation.LastPrompt, checkpoint.Command.Body) ||
             !DesktopPromptRecovery.Same(observation.LastResponse, checkpoint.Response))
             throw new IOException("A verified stable Planning initialization response is required before retrying.");

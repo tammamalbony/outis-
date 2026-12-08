@@ -210,7 +210,6 @@ internal sealed class DesktopPromptJournal
         {
             if (current.Command.Role != "PLANNING" || current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
                 current.Phase is not (DesktopPromptPhase.ResponseCaptured or DesktopPromptPhase.Reported) || current.Response is null ||
-                DesktopPromptRecovery.Same(current.Response, current.Command.ExpectedAcknowledgment) ||
                 !receipt.TryGetProperty("retryAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True ||
                 !receipt.TryGetProperty("promptId", out var promptId) || promptId.GetString() != current.Command.PromptId ||
                 !receipt.TryGetProperty("promptFingerprint", out var fingerprint) || fingerprint.GetString() != current.Command.Fingerprint ||
@@ -288,33 +287,34 @@ internal static class DesktopPromptRecovery
             // view was created during its current, continuously observed operation, not just reopen any blank chat.
             return DesktopPromptObservation.Reconcile;
 
+        var retryingPlanningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE &&
+            command.PreviousPrompt == command.Body && command.PreviousResponse is not null;
         var submitted = SameVisiblePrompt(now.LastPrompt, command.Body);
         if (journal.Phase is DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted)
         {
-            if (!now.ExactUniqueTitle || !submitted || now.Draft.Length != 0)
+            var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
+            if ((!now.ExactUniqueTitle && !planningRename) || !submitted || now.Draft.Length != 0)
                 return DesktopPromptObservation.Reconcile;
             if (now.Generating) return DesktopPromptObservation.Generating;
             if (!now.Idle || string.IsNullOrWhiteSpace(now.LastResponse) ||
-                Same(now.LastResponse, command.PreviousResponse))
+                (!retryingPlanningRename && Same(now.LastResponse, command.PreviousResponse)))
                 return DesktopPromptObservation.WaitingForStableResponse;
             // A stable response is not enough for initialization: it must match the
             // server-issued expected acknowledgment exactly.
-            var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
             if (!planningRename && RequiresExpectedAcknowledgment(command) && command.ExpectedAcknowledgment is not null &&
                 !Same(now.LastResponse, command.ExpectedAcknowledgment))
                 return DesktopPromptObservation.Reconcile;
             if (previousStableSample is null || !previousStableSample.Readable || !previousStableSample.Idle ||
-                previousStableSample.Generating || !previousStableSample.ExactUniqueTitle ||
+                previousStableSample.Generating || (!previousStableSample.ExactUniqueTitle && !planningRename) ||
                 previousStableSample.Draft != "" || !SameVisiblePrompt(previousStableSample.LastPrompt, command.Body) ||
                 !Same(previousStableSample.LastResponse, now.LastResponse))
                 return DesktopPromptObservation.WaitingForStableResponse;
             return DesktopPromptObservation.Captured;
         }
-        var retryingPlanningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE &&
-            command.PreviousPrompt == command.Body && command.PreviousResponse is not null;
         var verifiedTarget = command.Stage == DesktopPromptStage.A_INITIALIZE && !retryingPlanningRename
             ? now.NewEmptyChat && now.LastPrompt is null && now.LastResponse is null
-            : now.ExactUniqueTitle && SameVisiblePrompt(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
+            : (now.ExactUniqueTitle || retryingPlanningRename) &&
+                SameVisiblePrompt(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
         if (!verifiedTarget || !now.Idle || (submitted && !retryingPlanningRename)) return DesktopPromptObservation.Reconcile;
         if (now.Draft.Length == 0) return DesktopPromptObservation.ReadyForDraft;
         return journal.Phase == DesktopPromptPhase.DraftIntended && SameDraft(now.Draft, command.Body)

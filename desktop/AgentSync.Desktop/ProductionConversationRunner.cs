@@ -846,17 +846,20 @@ internal sealed class ProductionConversationRunner
             await report("Resuming from the response already captured by the server; no chat is created or prompt sent again.");
         }
         if (checkpoint.Phase == DesktopPromptPhase.Reported && owned.Slot == "PLANNING" &&
-            stage == DesktopPromptStage.A_INITIALIZE &&
-            !DesktopPromptRecovery.Same(checkpoint.Response, checkpoint.Command.ExpectedAcknowledgment))
+            stage == DesktopPromptStage.A_INITIALIZE)
         {
             var retryObservation = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
-            var retryReceipt = await protocol.RetryInitializationAsync(checkpoint, owned, retryObservation, cancellationToken);
-            var retryVersion = CurrentVersion(await StatusAsync(owned.WorkflowId));
-            checkpoint = Journal(owned).AuthorizeInitializationRetry(checkpoint, retryReceipt, retryVersion);
-            await report($"The captured initialization reply did not match the exact title. The server authorized rename retry {retryReceipt.GetProperty("attempt").GetInt32()} with the same prompt.");
-            return await RunPromptWithOwnershipAsync(command, owned, title, stage, body, expected,
-                body, checkpoint.Command.PreviousResponse, createChat: false, taskId: taskId,
-                roundId: roundId, executionId: executionId, blockerMessageId: blockerMessageId);
+            var replyMatched = DesktopPromptRecovery.Same(checkpoint.Response, checkpoint.Command.ExpectedAcknowledgment);
+            if (!replyMatched || !retryObservation.ExactUniqueTitle)
+            {
+                var retryReceipt = await protocol.RetryInitializationAsync(checkpoint, owned, retryObservation, cancellationToken);
+                var retryVersion = CurrentVersion(await StatusAsync(owned.WorkflowId));
+                checkpoint = Journal(owned).AuthorizeInitializationRetry(checkpoint, retryReceipt, retryVersion);
+                await report($"The captured reply or visible title did not match. The server authorized rename retry {retryReceipt.GetProperty("attempt").GetInt32()} with the same prompt.");
+                return await RunPromptWithOwnershipAsync(command, owned, title, stage, body, expected,
+                    body, checkpoint.Command.PreviousResponse, createChat: false, taskId: taskId,
+                    roundId: roundId, executionId: executionId, blockerMessageId: blockerMessageId);
+            }
         }
         if (serverPromptState == "RESPONSE_CAPTURED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
             owned.Slot == "PLANNING" && stage == DesktopPromptStage.C_WORK &&
@@ -974,7 +977,9 @@ internal sealed class ProductionConversationRunner
                 target = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
                 if (!target.Readable || target.Draft is null)
                     throw new IOException("ChatGPT observation is ambiguous; reconcile before changing the composer.");
-                if (!target.ExactUniqueTitle)
+                var retryingPlanningRename = owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE &&
+                    checkpoint.Command.PreviousPrompt == body && checkpoint.Command.PreviousResponse is not null;
+                if (!target.ExactUniqueTitle && !retryingPlanningRename)
                 {
                     if (target.Draft.Length != 0)
                         throw new IOException("Another chat contains a draft. It was preserved; clear it deliberately before continuing.");
@@ -990,6 +995,14 @@ internal sealed class ProductionConversationRunner
                 ["idle"] = target.Idle && !target.Generating,
                 ["composerEmpty"] = target.Draft == ""
             };
+            if (owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE &&
+                checkpoint.Command.PreviousPrompt == body && checkpoint.Command.PreviousResponse is not null)
+            {
+                if (DesktopPromptRecovery.SameVisiblePrompt(target.LastPrompt, body))
+                    chatObservation["lastPromptFingerprint"] = checkpoint.Command.Fingerprint;
+                if (!string.IsNullOrWhiteSpace(target.LastResponse))
+                    chatObservation["responseFingerprint"] = DesktopPromptJournal.Fingerprint(target.LastResponse);
+            }
             if (!string.IsNullOrEmpty(target.Draft)) chatObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
             var submittedTurnStable = false;
             if (serverPromptState == "SUBMISSION_PENDING" && stage == DesktopPromptStage.B_INSTRUCTIONS &&
@@ -1119,6 +1132,23 @@ internal sealed class ProductionConversationRunner
             throw new IOException("Prompt is not durably captured; no next stage will run.");
         var planningRename = owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE;
         if (!planningRename) RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, checkpoint.Response);
+        if (planningRename)
+        {
+            var retryObservation = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
+            var expectedReplyMatched = DesktopPromptRecovery.Same(checkpoint.Response, checkpoint.Command.ExpectedAcknowledgment);
+            if (!expectedReplyMatched || !retryObservation.ExactUniqueTitle)
+            {
+                await protocol.PersistCapturedResponseAsync(checkpoint, owned,
+                    CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+                var retryReceipt = await protocol.RetryInitializationAsync(checkpoint, owned, retryObservation, cancellationToken);
+                var retryVersion = CurrentVersion(await StatusAsync(owned.WorkflowId));
+                checkpoint = journal.AuthorizeInitializationRetry(checkpoint, retryReceipt, retryVersion);
+                await report($"The reply or visible title did not match. The server authorized rename retry {retryReceipt.GetProperty("attempt").GetInt32()} with the same prompt.");
+                return await RunPromptWithOwnershipAsync(command, owned, title, stage, body, expected,
+                    body, checkpoint.Command.PreviousResponse, createChat: false, taskId: taskId,
+                    roundId: roundId, executionId: executionId, blockerMessageId: blockerMessageId);
+            }
+        }
         // CaptureStableResponseAsync has already selected and verified this chat.
         // If a prior attempt registered it, continue from the server receipt without
         // navigating back through Search. Otherwise do a read-only check of the
@@ -1137,16 +1167,6 @@ internal sealed class ProductionConversationRunner
         }
         var saved = await protocol.PersistCapturedResponseAsync(checkpoint, owned,
             CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-        if (planningRename && !DesktopPromptRecovery.Same(checkpoint.Response, checkpoint.Command.ExpectedAcknowledgment))
-        {
-            var retryObservation = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
-            var retryReceipt = await protocol.RetryInitializationAsync(checkpoint, owned, retryObservation, cancellationToken);
-            var retryVersion = CurrentVersion(await StatusAsync(owned.WorkflowId));
-            checkpoint = journal.AuthorizeInitializationRetry(checkpoint, retryReceipt, retryVersion);
-            await report($"The initialization reply did not match the exact title. The server authorized rename retry {retryReceipt.GetProperty("attempt").GetInt32()} with the same prompt.");
-            return await RunPromptWithOwnershipAsync(command, owned, title, stage, body, expected,
-                body, checkpoint.Command.PreviousResponse, createChat: false, taskId, roundId, executionId, blockerMessageId);
-        }
         return (journal.Transition(checkpoint, DesktopPromptPhase.Reported,
             responseRef: WorkflowV2Client.RequiredString(saved, "responseRef")), owned);
     }
@@ -1189,7 +1209,15 @@ internal sealed class ProductionConversationRunner
                 await Task.Delay(1500, cancellationToken);
                 continue;
             }
-            if (!current.ExactUniqueTitle)
+            var planningRename = owned.Slot == "PLANNING" && checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE;
+            var retryableRenameTurn = planningRename && current.Idle && !current.Generating && current.Draft == "" &&
+                DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body) &&
+                !string.IsNullOrWhiteSpace(current.LastResponse);
+            if (!current.ExactUniqueTitle && retryableRenameTurn)
+            {
+                await report("The submitted rename prompt has a stable reply, but the visible title is still incorrect. Checking the reply so the server can authorize a retry.");
+            }
+            else if (!current.ExactUniqueTitle)
             {
                 if (initial && current.Idle && !current.Generating && current.Draft == "")
                 {
@@ -1274,8 +1302,6 @@ internal sealed class ProductionConversationRunner
                     leaseNeedsReconciliation = false;
                     await report("The expired Planning lease was reconciled from two matching observations. The submitted prompt remains unchanged and will not be resent.");
                 }
-                var planningRename = checkpoint.Command.Role == "PLANNING" &&
-                    checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE;
                 if (!planningRename && DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command))
                     RequireExpectedAcknowledgment(checkpoint.Command.ExpectedAcknowledgment, current.LastResponse);
                 var captureAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
@@ -1342,17 +1368,20 @@ internal sealed class ProductionConversationRunner
                 nextRenewal = DateTimeOffset.UtcNow.AddSeconds(20);
             }
             var visibleTitle = await Task.Run(() => DesktopChatAdapter.ReadCurrentConversation()?.Title, cancellationToken);
-            var reopen = !string.Equals(visibleTitle, checkpoint.Command.ExactTitle, StringComparison.Ordinal) && !searchAttempted;
-            if (reopen) searchAttempted = true;
-            var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
             var planningRename = checkpoint.Command.Role == "PLANNING" &&
                 checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE;
+            var reopen = !planningRename &&
+                !string.Equals(visibleTitle, checkpoint.Command.ExactTitle, StringComparison.Ordinal) && !searchAttempted;
+            if (reopen) searchAttempted = true;
+            var current = await Task.Run(() => ProductionConversation.ObserveVerified(checkpoint.Command, reopen), cancellationToken);
+            var retryingPlanningRename = planningRename && checkpoint.Command.PreviousPrompt == checkpoint.Command.Body &&
+                checkpoint.Command.PreviousResponse is not null;
             var responseMatches = current.LastResponse is not null &&
-                !DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.PreviousResponse) &&
+                (retryingPlanningRename || !DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.PreviousResponse)) &&
                 (planningRename || !DesktopPromptRecovery.RequiresExpectedAcknowledgment(checkpoint.Command) ||
                  checkpoint.Command.ExpectedAcknowledgment is null ||
                  DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.ExpectedAcknowledgment));
-            if (current.Readable && current.ExactUniqueTitle && current.Idle && !current.Generating && current.Draft == "" &&
+            if (current.Readable && (current.ExactUniqueTitle || planningRename) && current.Idle && !current.Generating && current.Draft == "" &&
                 DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
             {
                 if (prior is not null && MatchesRecoveredTurn(checkpoint.Command, prior, current)) return true;
@@ -1368,9 +1397,11 @@ internal sealed class ProductionConversationRunner
     internal static bool MatchesRecoveredTurn(DesktopPromptCommand command, ProductionChatObservation first, ProductionChatObservation second)
     {
         var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
-        bool Valid(ProductionChatObservation sample) => sample.Readable && sample.ExactUniqueTitle && sample.Idle &&
+        var retryingPlanningRename = planningRename && command.PreviousPrompt == command.Body && command.PreviousResponse is not null;
+        bool Valid(ProductionChatObservation sample) => sample.Readable && (sample.ExactUniqueTitle || planningRename) && sample.Idle &&
             !sample.Generating && sample.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(sample.LastPrompt, command.Body) &&
-            !string.IsNullOrWhiteSpace(sample.LastResponse) && !DesktopPromptRecovery.Same(sample.LastResponse, command.PreviousResponse) &&
+            !string.IsNullOrWhiteSpace(sample.LastResponse) &&
+            (retryingPlanningRename || !DesktopPromptRecovery.Same(sample.LastResponse, command.PreviousResponse)) &&
             (planningRename || !DesktopPromptRecovery.RequiresExpectedAcknowledgment(command) || command.ExpectedAcknowledgment is null ||
              DesktopPromptRecovery.Same(sample.LastResponse, command.ExpectedAcknowledgment));
         return Valid(first) && Valid(second) && DesktopPromptRecovery.Same(first.LastResponse, second.LastResponse);
