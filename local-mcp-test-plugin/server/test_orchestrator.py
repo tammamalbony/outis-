@@ -232,6 +232,62 @@ class FoundationTests(unittest.TestCase):
                              "responseStable": True, "responseFingerprint": response_fp}, self.key())
         self.assertEqual(reconcile["nextAction"], "CAPTURE_RESPONSE")
 
+    def test_pending_instructions_can_retry_only_when_previous_turn_is_proven_unchanged(self):
+        workflow = self.upload()["workflowId"]
+        corr = self.planning(workflow)
+        previous_prompt = "Captured initialization prompt"
+        previous_response = "AGENTSYNC2-READY"
+        prior = self.capture(workflow, corr, "A_INITIALIZE", content=previous_response,
+                             prompt_content=previous_prompt)
+        self.message(workflow, "INITIALIZATION_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "acknowledgedIdentity": True,
+                     "waitConfirmed": True}, prior)
+        pending, submission = self.prepare(workflow, corr, "B_INSTRUCTIONS", prompt_content="Planning instructions")
+        body_fp = v2.digest("Planning instructions")
+
+        def action(observation):
+            return self.call(self.desktop, "chat_action", {
+                "workflowId": workflow, "agentId": corr["agentId"], "conversationId": corr["conversationId"],
+                "ownershipEpoch": corr["ownershipEpoch"], "promptId": pending["promptId"],
+                "observation": observation, "expectedVersion": self.status(workflow)["version"],
+                "idempotencyKey": self.key()})
+
+        self.assertEqual(action({"chatPresent": True, "identityMatched": True, "idle": True,
+                                 "composerEmpty": True})["nextAction"], "PREPARE_DRAFT")
+        first_submit = action({"chatPresent": True, "identityMatched": True, "idle": True,
+                               "draftFingerprint": body_fp})
+        self.assertEqual(first_submit["nextAction"], "SUBMIT_PROMPT")
+        self.message(workflow, "PROMPT_SUBMISSION", submission, pending)
+
+        completed_turn = action({"chatPresent": True, "identityMatched": True, "idle": True,
+                                 "composerEmpty": True, "lastPromptFingerprint": body_fp,
+                                 "responseStable": True,
+                                 "responseFingerprint": v2.digest("AGENTSYNC2-READY")})
+        self.assertEqual(completed_turn["nextAction"], "CAPTURE_RESPONSE")
+
+        previous_response_fp = v2.digest(previous_response)
+        unsafe = action({"chatPresent": True, "identityMatched": True, "idle": True, "composerEmpty": True,
+                         "lastPromptFingerprint": v2.digest(previous_prompt), "responseStable": True,
+                         "responseFingerprint": "0" * 64})
+        self.assertEqual(unsafe["nextAction"], "RECONCILE_SUBMISSION")
+        with v2.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM v2_prompts WHERE id=?", (pending["promptId"],)).fetchone()[0],
+                             "SUBMISSION_PENDING")
+
+        safe = action({"chatPresent": True, "identityMatched": True, "idle": True, "composerEmpty": True,
+                       "lastPromptFingerprint": v2.digest(previous_prompt), "responseStable": True,
+                       "responseFingerprint": previous_response_fp})
+        self.assertEqual(safe["nextAction"], "PREPARE_DRAFT")
+        with v2.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM v2_prompts WHERE id=?", (pending["promptId"],)).fetchone()[0],
+                             "PREPARED")
+            self.assertEqual(db.execute("SELECT action FROM v2_chat_actions WHERE id=?", (first_submit["actionId"],)).fetchone()[0],
+                             "SUBMIT_PROMPT_NOT_DELIVERED")
+        retried = action({"chatPresent": True, "identityMatched": True, "idle": True,
+                          "draftFingerprint": body_fp})
+        self.assertEqual(retried["nextAction"], "SUBMIT_PROMPT")
+        self.assertNotEqual(retried["actionId"], first_submit["actionId"])
+
     def test_a0_readiness_is_server_supplied(self):
         body = {"agentId": "agent", "conversationId": "chat", "promptProtocol": {"conversationTitle": "A0 chat"}}
         ready = v2.readiness_prompt("workflow", "INITIALIZE_A0", body)
@@ -309,7 +365,10 @@ class FoundationTests(unittest.TestCase):
             "recommendedOptionId": "one", "blockedScope": ["planning"], "partialWork": "MUST_PAUSE"}
         with v2.transaction(self.path) as db:
             ref = db.execute("SELECT response_ref FROM v2_prompts WHERE id=?", (corr["promptId"],)).fetchone()[0]
-            raw = v2.encoded({"type": "BLOCKER", "payload": blocker})
+            # ChatGPT Desktop UI Automation can insert line breaks between text
+            # nodes inside a structured response string. Accept those copied-text
+            # artifacts through the same normalizer used by other response paths.
+            raw = v2.encoded({"type": "BLOCKER", "payload": blocker}).replace("Which option?", "Which\r\noption?")
             db.execute("UPDATE v2_responses SET body=?,fingerprint=? WHERE id=?", (raw, v2.digest(raw), ref))
         request = {"workflowId": wid, "promptId": corr["promptId"], "responseRef": ref,
                    "expectedVersion": self.status(wid)["version"], "idempotencyKey": self.key()}
@@ -859,6 +918,37 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(resumed_command["dispatchAllowed"])
         with self.assertRaises(v2.Rejected):
             self.mutate(wid, "claim_initialization", commandId=command_id)
+
+    def test_reclaim_expired_planning_command_with_captured_initialization_and_pending_instructions(self):
+        wid = self.upload()["workflowId"]
+        command = self.call(self.desktop, "commands", {})["commands"][0]
+        command_id = command["commandId"]
+        agent = self.status(wid)["agents"][0]
+        corr = {key: agent[key] for key in ("agentId", "conversationId", "ownershipEpoch")}
+        evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed exact server-issued Planning chat")
+        title = command["payload"]["promptProtocol"]["conversationTitle"]
+        self.mutate(wid, "conversation", **corr, verifiedProviderReference="desktop-title:" + title,
+                    evidenceRef=evidence["ref"])
+        initialization = self.capture(wid, corr, "A_INITIALIZE", content="Ready")
+        self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"],
+                     "conversationId": corr["conversationId"], "acknowledgedIdentity": True,
+                     "waitConfirmed": True}, initialization)
+        instructions, submission = self.prepare(wid, corr, "B_INSTRUCTIONS", prompt_content="Instructions")
+        self.message(wid, "PROMPT_SUBMISSION", submission, instructions)
+
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE v2_conversations SET expires=0 WHERE workflow_id=?", (wid,))
+            db.commit()
+        queued = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertEqual(queued["commandId"], command_id)
+        self.assertFalse(queued["dispatchAllowed"])
+        self.assertTrue(queued["reclaimable"])
+
+        resumed = self.mutate(wid, "claim_initialization", commandId=command_id)
+        self.assertEqual(resumed["ownershipEpoch"], corr["ownershipEpoch"])
+        queued = self.call(self.desktop, "commands", {})["commands"][0]
+        self.assertTrue(queued["dispatchAllowed"])
+        self.assertFalse(queued["reclaimable"])
 
     def test_unregistered_coordinator_recovery_fences_stale_owner_and_preserves_submission(self):
         wid = self.upload()["workflowId"]

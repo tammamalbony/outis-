@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 
 namespace AgentSync.Desktop;
@@ -39,6 +40,9 @@ internal sealed class DesktopPromptJournal
     internal static string Fingerprint(string body) => Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(body.Replace("\r\n", "\n")))).ToLowerInvariant();
 
+    internal static string ServerRecordFingerprint(string body) => Convert.ToHexString(
+        SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
+
     internal DesktopPromptCheckpoint Open(DesktopPromptCommand command)
     {
         Validate(command);
@@ -47,8 +51,18 @@ internal sealed class DesktopPromptJournal
             var key = KeyFor(command.CommandId, command.PromptId);
             if (checkpoints.TryGetValue(key, out var previous))
             {
-                if (previous.Command != command)
+                // ExpectedVersion is a live server concurrency token. It naturally
+                // advances while a prompt is pending (for example, when the same
+                // owner reclaims its expired command); it is not part of the durable
+                // prompt identity. Keep every other command field pinned.
+                var priorIdentity = previous.Command with { ExpectedVersion = command.ExpectedVersion };
+                if (priorIdentity != command)
                     throw new InvalidOperationException("Command changed after journaling; reconcile ownership and payload.");
+                if (previous.Command.ExpectedVersion != command.ExpectedVersion)
+                {
+                    previous = previous with { Command = command };
+                    checkpoints[key] = previous;
+                }
                 return previous;
             }
             var checkpoint = new DesktopPromptCheckpoint(command, DesktopPromptPhase.Prepared, null, null, null, null);
@@ -81,7 +95,7 @@ internal sealed class DesktopPromptJournal
                 !submissionReceipt.TryGetProperty("retryAllowed", out var retry) || retry.ValueKind != JsonValueKind.False ||
                 !observed.Readable || !observed.ExactUniqueTitle || !observed.Idle || observed.Generating || observed.Draft != "" ||
                 !stable.Readable || !stable.ExactUniqueTitle || !stable.Idle || stable.Generating || stable.Draft != "" ||
-                !DesktopPromptRecovery.Same(observed.LastPrompt, command.Body) || !DesktopPromptRecovery.Same(stable.LastPrompt, command.Body) ||
+                !DesktopPromptRecovery.SameVisiblePrompt(observed.LastPrompt, command.Body) || !DesktopPromptRecovery.SameVisiblePrompt(stable.LastPrompt, command.Body) ||
                 !DesktopPromptRecovery.Same(observed.LastResponse, command.ExpectedAcknowledgment) ||
                 !DesktopPromptRecovery.Same(stable.LastResponse, command.ExpectedAcknowledgment))
                 throw new InvalidOperationException("Matching server receipts and two verified idle observations are required for instruction recovery.");
@@ -128,12 +142,31 @@ internal sealed class DesktopPromptJournal
         lock (gate)
         {
             if (current.Phase != DesktopPromptPhase.Prepared || current.Command.Role != "PLANNING" ||
-                current.Command.Stage != DesktopPromptStage.A_INITIALIZE)
-                throw new InvalidOperationException("Only a server-confirmed Planning initialization can be recovered without its local checkpoint.");
+                current.Command.Stage is not (DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS))
+                throw new InvalidOperationException("Only a server-confirmed Planning prompt can be recovered without its local checkpoint.");
             var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
             var stored = Read(key);
             if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
             var adopted = current with { Phase = DesktopPromptPhase.Submitted };
+            checkpoints[key] = adopted;
+            return adopted;
+        }
+    }
+
+    internal DesktopPromptCheckpoint AdoptServerCapturedResponse(DesktopPromptCheckpoint current,
+        string response, string responseRef)
+    {
+        lock (gate)
+        {
+            if (current.Phase != DesktopPromptPhase.Prepared || current.Command.Role != "PLANNING" ||
+                current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+                string.IsNullOrWhiteSpace(response) || string.IsNullOrWhiteSpace(responseRef))
+                throw new InvalidOperationException("Only a server-captured Planning initialization response can be resumed without its local checkpoint.");
+            var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
+            var stored = Read(key);
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before continuing.");
+            var adopted = current with { Phase = DesktopPromptPhase.Reported, Response = response,
+                ResponseFingerprint = Fingerprint(response), CapturedAt = DateTimeOffset.UtcNow, ResponseRef = responseRef };
             checkpoints[key] = adopted;
             return adopted;
         }
@@ -223,7 +256,7 @@ internal static class DesktopPromptRecovery
             // view was created during its current, continuously observed operation, not just reopen any blank chat.
             return DesktopPromptObservation.Reconcile;
 
-        var submitted = Same(now.LastPrompt, command.Body);
+        var submitted = SameVisiblePrompt(now.LastPrompt, command.Body);
         if (journal.Phase is DesktopPromptPhase.SendIntended or DesktopPromptPhase.Submitted)
         {
             if (!now.ExactUniqueTitle || !submitted || now.Draft.Length != 0)
@@ -240,14 +273,14 @@ internal static class DesktopPromptRecovery
                 return DesktopPromptObservation.Reconcile;
             if (previousStableSample is null || !previousStableSample.Readable || !previousStableSample.Idle ||
                 previousStableSample.Generating || !previousStableSample.ExactUniqueTitle ||
-                previousStableSample.Draft != "" || !Same(previousStableSample.LastPrompt, command.Body) ||
+                previousStableSample.Draft != "" || !SameVisiblePrompt(previousStableSample.LastPrompt, command.Body) ||
                 !Same(previousStableSample.LastResponse, now.LastResponse))
                 return DesktopPromptObservation.WaitingForStableResponse;
             return DesktopPromptObservation.Captured;
         }
         var verifiedTarget = command.Stage == DesktopPromptStage.A_INITIALIZE
             ? now.NewEmptyChat && now.LastPrompt is null && now.LastResponse is null
-            : now.ExactUniqueTitle && Same(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
+            : now.ExactUniqueTitle && SameVisiblePrompt(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
         if (!verifiedTarget || !now.Idle || submitted) return DesktopPromptObservation.Reconcile;
         if (now.Draft.Length == 0) return DesktopPromptObservation.ReadyForDraft;
         return journal.Phase == DesktopPromptPhase.DraftIntended && SameDraft(now.Draft, command.Body)
@@ -265,4 +298,25 @@ internal static class DesktopPromptRecovery
     internal static bool Same(string? actual, string? expected) =>
         actual is not null && expected is not null &&
         string.Equals(actual.Replace("\r\n", "\n"), expected.Replace("\r\n", "\n"), StringComparison.Ordinal);
+
+    // ChatGPT Desktop's accessibility tree splits markdown separators, list markers,
+    // and punctuation into adjacent text nodes. Reassemble those presentation breaks
+    // before comparing a visible submitted turn to the server's immutable prompt.
+    // Draft readback and assistant response comparison remain byte-for-byte strict.
+    internal static bool SameVisiblePrompt(string? actual, string? expected) =>
+        actual is not null && expected is not null &&
+        string.Equals(NormalizeVisiblePrompt(actual), NormalizeVisiblePrompt(expected), StringComparison.Ordinal);
+
+    private static string NormalizeVisiblePrompt(string value)
+    {
+        var text = value.Replace("\r\n", "\n").Replace('\r', '\n')
+            .Replace("\n-\n--\n", "\n---\n")
+            .Replace("\n#\n ", "\n# ");
+        text = Regex.Replace(text, @"\n([1-9])\n\.\n ", "\n$1. ");
+        text = Regex.Replace(text, @"\n(?=[:,])", "");
+        text = Regex.Replace(text, "(?<=[,:])\\n", "");
+        text = Regex.Replace(text, "\\n{2,}", "\n");
+        text = Regex.Replace(text, "\\n(?=})", "");
+        return text.Trim();
+    }
 }

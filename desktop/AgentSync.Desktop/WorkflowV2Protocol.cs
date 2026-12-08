@@ -103,6 +103,7 @@ internal sealed class WorkflowServerReceipts
 
 internal sealed class WorkflowV2Protocol
 {
+    private const string ChatActionPolicyVersion = "pending-turn-capture-v1";
     private readonly WorkflowV2Client client;
     private readonly WorkflowServerReceipts journal;
 
@@ -209,7 +210,7 @@ internal sealed class WorkflowV2Protocol
     {
         Match(checkpoint, owned);
         if (!observation.Readable || !observation.ExactUniqueTitle || !observation.Idle || observation.Generating ||
-            observation.Draft != "" || !DesktopPromptRecovery.Same(observation.LastPrompt, checkpoint.Command.Body) ||
+            observation.Draft != "" || !DesktopPromptRecovery.SameVisiblePrompt(observation.LastPrompt, checkpoint.Command.Body) ||
             !DesktopPromptRecovery.Same(observation.LastResponse, checkpoint.Response))
             throw new IOException("Exact verified idle chat and captured turn required.");
         var verifiedProviderReference = "desktop-title:" + checkpoint.Command.ExactTitle;
@@ -231,7 +232,7 @@ internal sealed class WorkflowV2Protocol
         var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
         if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
             throw new IOException("Server workflow version is unavailable for chat action authorization.");
-        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + expectedVersion + ":" +
+        var requestKey = checkpoint.Command.PromptId + ":chat-action:" + ChatActionPolicyVersion + ":" + expectedVersion + ":" +
             DesktopPromptJournal.Fingerprint(JsonSerializer.Serialize(observation));
         var result = await client.CallAsync("chat_action", new
         {

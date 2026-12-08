@@ -53,8 +53,8 @@ internal static class ProductionConversation
         var generating = common.activity == "WORKING";
         // The title is necessary, but we also correlate with either the previous accepted turn
         // or the exact current prompt. Ambiguous readback is not interpreted as absence.
-        var verified = DesktopPromptRecovery.Same(chat.LastMessage, command.Body) ||
-            DesktopPromptRecovery.Same(chat.LastMessage, command.PreviousPrompt) &&
+        var verified = DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.Body) ||
+            DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, command.PreviousPrompt) &&
             DesktopPromptRecovery.Same(chat.LastResponse, command.PreviousResponse);
         return new(verified, verified, false, generating, idle, composer.Detail, chat.LastMessage, chat.LastResponse);
     }

@@ -783,7 +783,7 @@ internal sealed class ProductionConversationRunner
                 throw new IOException("Invalid record pagination response.");
             offset = nextOffset;
         }
-        if (DesktopPromptJournal.Fingerprint(builder.ToString()) != fingerprint)
+        if (DesktopPromptJournal.ServerRecordFingerprint(builder.ToString()) != fingerprint)
             throw new IOException("Downloaded record fingerprint mismatch.");
         return builder.ToString();
     }
@@ -830,8 +830,19 @@ internal sealed class ProductionConversationRunner
         var checkpoint = journal.Open(desktopCommand);
 
         var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
+        if (serverPromptState == "RESPONSE_CAPTURED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
+            owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE &&
+            existingPrompt.ValueKind == JsonValueKind.Object &&
+            !string.IsNullOrWhiteSpace(ReadRecoveryText(existingPrompt, "responseRef")))
+        {
+            var responseRef = ReadRecoveryText(existingPrompt, "responseRef")!;
+            var response = await ReadWholeRecordAsync(owned.WorkflowId, "RESPONSE", responseRef);
+            checkpoint = journal.AdoptServerCapturedResponse(checkpoint, response, responseRef);
+            createChat = false;
+            await report("Resuming from the response already captured by the server; no chat is created or prompt sent again.");
+        }
         if (serverPromptState == "SUBMITTED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
-            owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE)
+            owned.Slot == "PLANNING" && stage is DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS)
         {
             // A restarted executor can lose its in-memory checkpoint after the server
             // already confirmed submission. Adopt only that server-owned barrier; this
@@ -843,7 +854,9 @@ internal sealed class ProductionConversationRunner
         if (!createChat && checkpoint.Phase == DesktopPromptPhase.Prepared)
         {
             var action = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new { }, cancellationToken);
-            if (action != "FIND_CHAT") throw new IOException("Server did not authorize finding the registered conversation.");
+            if (action != "FIND_CHAT" &&
+                !(action == "RECONCILE_SUBMISSION" && serverPromptState == "SUBMISSION_PENDING"))
+                throw new IOException("Server did not authorize finding or reconciling the registered conversation.");
         }
         if (serverPromptState == "RECONCILING")
         {
@@ -951,6 +964,34 @@ internal sealed class ProductionConversationRunner
                 ["composerEmpty"] = target.Draft == ""
             };
             if (!string.IsNullOrEmpty(target.Draft)) chatObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
+            var submittedTurnStable = false;
+            if (serverPromptState == "SUBMISSION_PENDING" && stage == DesktopPromptStage.B_INSTRUCTIONS &&
+                target.ExactUniqueTitle && target.Idle && !target.Generating && target.Draft == "")
+            {
+                await Task.Delay(500, cancellationToken);
+                var stableTurn = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
+                if (stableTurn.Readable && stableTurn.ExactUniqueTitle && stableTurn.Idle && !stableTurn.Generating &&
+                    stableTurn.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(stableTurn.LastPrompt, body) &&
+                    !string.IsNullOrWhiteSpace(stableTurn.LastResponse))
+                {
+                    // A prior Desktop process may have submitted this exact server
+                    // prompt before its local journal reached SendIntended. Report the
+                    // visible, stable completed turn so the server can capture it; do
+                    // not prepare or send another copy.
+                    chatObservation["lastPromptFingerprint"] = checkpoint.Command.Fingerprint;
+                    chatObservation["responseFingerprint"] = DesktopPromptJournal.Fingerprint(stableTurn.LastResponse!);
+                    chatObservation["responseStable"] = true;
+                    submittedTurnStable = true;
+                }
+                else if (stableTurn.Readable && stableTurn.ExactUniqueTitle && stableTurn.Idle && !stableTurn.Generating &&
+                    stableTurn.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(stableTurn.LastPrompt, previousPrompt) &&
+                    DesktopPromptRecovery.Same(stableTurn.LastResponse, previousResponse))
+                {
+                    chatObservation["lastPromptFingerprint"] = DesktopPromptJournal.Fingerprint(previousPrompt!);
+                    chatObservation["responseFingerprint"] = DesktopPromptJournal.Fingerprint(stableTurn.LastResponse!);
+                    chatObservation["responseStable"] = true;
+                }
+            }
             var serverAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, chatObservation, cancellationToken);
             if (serverAction == "FIND_CHAT")
             {
@@ -970,49 +1011,64 @@ internal sealed class ProductionConversationRunner
                 if (!string.IsNullOrEmpty(target.Draft)) foundObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
                 serverAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, foundObservation, cancellationToken);
             }
-            if (serverAction == "PREPARE_DRAFT")
+            if (serverAction == "CAPTURE_RESPONSE")
             {
-                var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
-                if (!await Task.Run(() => ReadExactDraft(body), cancellationToken))
-                    throw new IOException($"Prompt draft did not pass exact readback. {entered.Detail} It was not sent.");
-            }
-            else if (serverAction != "SUBMIT_PROMPT")
-                throw new IOException("The owned ChatGPT conversation is not uniquely verified and ready. Draft was preserved; reconcile in the UI.");
-            if (createChat && owned.Slot == "PLANNING" &&
-                !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
-                throw new IOException("Codex workspace changed before Send. The coordinator draft was preserved.");
-            var submitAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
-            {
-                chatPresent = true, identityMatched = target.ExactUniqueTitle, freshChat = target.NewEmptyChat,
-                idle = target.Idle && !target.Generating,
-                draftFingerprint = DesktopPromptJournal.Fingerprint(body)
-            }, cancellationToken);
-            if (submitAction != "SUBMIT_PROMPT") throw new IOException("Server did not authorize submission of the exact prompt.");
-            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
-            await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
-                CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-            var sent = await Task.Run(() => DesktopChatAdapter.SendDraft(body), cancellationToken);
-            var submission = sent.Supported ? await DesktopChatService.Check(
-                () => (ReadSubmission(body), "Waiting for ChatGPT to show the exact submitted turn and an empty composer."),
-                TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken) : null;
-            cancellationToken.ThrowIfCancellationRequested();
-            var recovered = submission is { Ready: true } ||
-                (!createChat && await WaitForExistingTurnAsync(checkpoint, owned));
-            if (!recovered)
-            {
-                await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
+                if (!submittedTurnStable || checkpoint.Phase != DesktopPromptPhase.DraftIntended)
+                    throw new IOException("The server authorized response capture without a locally verified stable submitted turn.");
+                // The exact prompt and its response are already visible in the owned
+                // chat. Record the observed submission in the local journal and server
+                // before entering the ordinary stable-response capture path.
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
+                await protocol.RecordSubmissionAsync(checkpoint, owned, "CONFIRMED",
                     CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
-                throw new IOException("ChatGPT did not expose the exact sent turn. Submission remains uncertain; do not resend.");
             }
-            checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
-            await protocol.RecordSubmissionAsync(checkpoint, owned, "CONFIRMED",
-                CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+            else
+            {
+                if (serverAction == "PREPARE_DRAFT")
+                {
+                    var entered = await Task.Run(() => DesktopChatAdapter.EditDraft(body, clear: false), cancellationToken);
+                    if (!await Task.Run(() => ReadExactDraft(body), cancellationToken))
+                        throw new IOException($"Prompt draft did not pass exact readback. {entered.Detail} It was not sent.");
+                }
+                else if (serverAction != "SUBMIT_PROMPT")
+                    throw new IOException("The owned ChatGPT conversation is not uniquely verified and ready. Draft was preserved; reconcile in the UI.");
+                if (createChat && owned.Slot == "PLANNING" &&
+                    !DesktopChatService.IsCodexWorkspace(await Task.Run(DesktopChatAdapter.Observe, cancellationToken)))
+                    throw new IOException("Codex workspace changed before Send. The coordinator draft was preserved.");
+                var submitAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, new
+                {
+                    chatPresent = true, identityMatched = target.ExactUniqueTitle, freshChat = target.NewEmptyChat,
+                    idle = target.Idle && !target.Generating,
+                    draftFingerprint = DesktopPromptJournal.Fingerprint(body)
+                }, cancellationToken);
+                if (submitAction != "SUBMIT_PROMPT") throw new IOException("Server did not authorize submission of the exact prompt.");
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.SendIntended);
+                await protocol.RecordSubmissionAsync(checkpoint, owned, "INTENDED",
+                    CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+                var sent = await Task.Run(() => DesktopChatAdapter.SendDraft(body), cancellationToken);
+                var submission = sent.Supported ? await DesktopChatService.Check(
+                    () => (ReadSubmission(body), "Waiting for ChatGPT to show the exact submitted turn and an empty composer."),
+                    TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500), null, cancellationToken) : null;
+                cancellationToken.ThrowIfCancellationRequested();
+                var recovered = submission is { Ready: true } ||
+                    (!createChat && await WaitForExistingTurnAsync(checkpoint, owned));
+                if (!recovered)
+                {
+                    await protocol.RecordSubmissionAsync(checkpoint, owned, "UNCERTAIN",
+                        CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+                    throw new IOException("ChatGPT did not expose the exact sent turn. Submission remains uncertain; do not resend.");
+                }
+                checkpoint = journal.Transition(checkpoint, DesktopPromptPhase.Submitted);
+                await protocol.RecordSubmissionAsync(checkpoint, owned, "CONFIRMED",
+                    CurrentVersion(await StatusAsync(owned.WorkflowId)), cancellationToken);
+            }
         }
         else if (checkpoint.Phase == DesktopPromptPhase.SendIntended)
         {
             var observed = await ObserveExactAsync(checkpoint, createChat);
             var confirmed = observed.Idle && !observed.Generating && observed.Draft == "" &&
-                DesktopPromptRecovery.Same(observed.LastPrompt, body);
+                DesktopPromptRecovery.SameVisiblePrompt(observed.LastPrompt, body);
             if (!confirmed && !createChat)
                 confirmed = await WaitForExistingTurnAsync(checkpoint, owned);
             if (!confirmed)
@@ -1150,8 +1206,8 @@ internal sealed class ProductionConversationRunner
             if (!waitAuthorized && !leaseNeedsReconciliation)
             {
                 var waitObservation = new Dictionary<string, object> { ["identityMatched"] = current.ExactUniqueTitle };
-                if (DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body))
-                    waitObservation["lastPromptFingerprint"] = DesktopPromptJournal.Fingerprint(current.LastPrompt!);
+                if (DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body))
+                    waitObservation["lastPromptFingerprint"] = checkpoint.Command.Fingerprint;
                 var waitAction = await protocol.AuthorizeChatActionAsync(checkpoint, owned, waitObservation, cancellationToken);
                 if (waitAction is not ("WAIT_RESPONSE" or "CAPTURE_RESPONSE"))
                     throw new IOException("Server requested submission reconciliation before response monitoring.");
@@ -1193,7 +1249,9 @@ internal sealed class ProductionConversationRunner
                 {
                     identityMatched = current.ExactUniqueTitle, idle = current.Idle && !current.Generating,
                     responseStable = true,
-                    lastPromptFingerprint = DesktopPromptJournal.Fingerprint(current.LastPrompt ?? ""),
+                    lastPromptFingerprint = DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body)
+                        ? checkpoint.Command.Fingerprint
+                        : DesktopPromptJournal.Fingerprint(current.LastPrompt ?? ""),
                     responseFingerprint = DesktopPromptJournal.Fingerprint(current.LastResponse ?? "")
                 }, cancellationToken);
                 if (captureAction != "CAPTURE_RESPONSE") throw new IOException("Server did not authorize capture of the stable response.");
@@ -1260,7 +1318,7 @@ internal sealed class ProductionConversationRunner
                  checkpoint.Command.ExpectedAcknowledgment is null ||
                  DesktopPromptRecovery.Same(current.LastResponse, checkpoint.Command.ExpectedAcknowledgment));
             if (current.Readable && current.ExactUniqueTitle && current.Idle && !current.Generating && current.Draft == "" &&
-                DesktopPromptRecovery.Same(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
+                DesktopPromptRecovery.SameVisiblePrompt(current.LastPrompt, checkpoint.Command.Body) && responseMatches)
             {
                 if (prior is not null && MatchesRecoveredTurn(checkpoint.Command, prior, current)) return true;
                 prior = current;
@@ -1275,7 +1333,7 @@ internal sealed class ProductionConversationRunner
     internal static bool MatchesRecoveredTurn(DesktopPromptCommand command, ProductionChatObservation first, ProductionChatObservation second)
     {
         bool Valid(ProductionChatObservation sample) => sample.Readable && sample.ExactUniqueTitle && sample.Idle &&
-            !sample.Generating && sample.Draft == "" && DesktopPromptRecovery.Same(sample.LastPrompt, command.Body) &&
+            !sample.Generating && sample.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(sample.LastPrompt, command.Body) &&
             !string.IsNullOrWhiteSpace(sample.LastResponse) && !DesktopPromptRecovery.Same(sample.LastResponse, command.PreviousResponse) &&
             (!DesktopPromptRecovery.RequiresExpectedAcknowledgment(command) || command.ExpectedAcknowledgment is null ||
              DesktopPromptRecovery.Same(sample.LastResponse, command.ExpectedAcknowledgment));
@@ -1292,7 +1350,7 @@ internal sealed class ProductionConversationRunner
     {
         var chat = DesktopChatAdapter.ReadCurrentConversation();
         var composer = DesktopChatAdapter.ReadCurrentComposer();
-        return chat is not null && DesktopPromptRecovery.Same(chat.LastMessage, expected) && composer.Supported && composer.Detail == "";
+        return chat is not null && DesktopPromptRecovery.SameVisiblePrompt(chat.LastMessage, expected) && composer.Supported && composer.Detail == "";
     }
 
     private DesktopPromptJournal Journal(OwnedDesktopConversation owned) => new(client.ServerOrigin, client.ClientId!);

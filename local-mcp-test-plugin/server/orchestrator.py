@@ -43,6 +43,16 @@ def normalize_copied_json(raw):
     while index < len(raw):
         char = raw[index]
         if in_string:
+            if char in "\r\n\t":
+                # Desktop UI Automation can split adjacent text nodes while copying
+                # structured assistant output. Raw JSON control characters are
+                # invalid inside strings, so rejoin those visible words with spaces.
+                output.append(" ")
+                if char == "\r" and index + 1 < len(raw) and raw[index + 1] == "\n":
+                    index += 2
+                else:
+                    index += 1
+                continue
             output.append(char)
             if escaped:
                 escaped = False
@@ -1117,7 +1127,40 @@ def chat_action_operation(db, client, body):
             raise Rejected("CONFLICT", "observation", "Chat is not ready for the next server-directed action", 409)
     elif p["state"] in ("SUBMISSION_PENDING", "RECONCILING"):
         exact_submitted_prompt = identity and observation.get("lastPromptFingerprint") == prompt_fp
-        if not exact_submitted_prompt:
+        if (p["state"] == "SUBMISSION_PENDING" and p["stage"] == "B_INSTRUCTIONS" and
+                observation.get("chatPresent") is True and identity and idle and
+                observation.get("composerEmpty") is True and observation.get("responseStable") is True):
+            previous = db.execute("""SELECT p.fingerprint AS prompt_fingerprint,r.fingerprint AS response_fingerprint
+                FROM v2_prompts p JOIN v2_responses r ON r.id=p.response_ref
+                WHERE p.conversation_id=? AND p.stage='A_INITIALIZE' AND p.state='RESPONSE_CAPTURED'
+                ORDER BY p.rowid DESC LIMIT 1""", (c["id"],)).fetchone()
+            safe_previous_turn = (previous and
+                observation.get("lastPromptFingerprint") == previous["prompt_fingerprint"] and
+                observation.get("responseFingerprint") == previous["response_fingerprint"])
+            submitted_action = db.execute("SELECT id FROM v2_chat_actions WHERE prompt_id=? AND action='SUBMIT_PROMPT'",
+                                          (p["id"],)).fetchone()
+            if (exact_submitted_prompt and observation.get("responseFingerprint") and
+                    observation.get("responseStable") is True):
+                # A previous Desktop process may have completed the send and received
+                # its reply before recording confirmation. The exact server-issued
+                # prompt and a stable idle response are sufficient to capture that
+                # existing turn; no new send is authorized here.
+                action = "CAPTURE_RESPONSE"
+            elif safe_previous_turn and submitted_action:
+                # The chat is still exactly on its server-captured previous turn. Preserve
+                # the old one-use authorization as audit evidence, but permit one fresh
+                # server-authorized attempt after a client restart or interrupted send.
+                db.execute("UPDATE v2_chat_actions SET action='SUBMIT_PROMPT_NOT_DELIVERED' WHERE id=?",
+                           (submitted_action["id"],))
+                db.execute("UPDATE v2_prompts SET state='PREPARED' WHERE id=?", (p["id"],))
+                w = bump(db, w, client, "UNSUBMITTED_PROMPT_RETRY_AUTHORIZED",
+                         {"promptId": p["id"], "stage": p["stage"],
+                          "previousPromptFingerprint": previous["prompt_fingerprint"],
+                          "previousResponseFingerprint": previous["response_fingerprint"]})
+                action = "PREPARE_DRAFT"
+            else:
+                action = "RECONCILE_SUBMISSION"
+        elif not exact_submitted_prompt:
             action = "RECONCILE_SUBMISSION"
         elif idle and observation.get("responseStable") is True and observation.get("responseFingerprint"):
             action = "CAPTURE_RESPONSE"
@@ -2719,10 +2762,19 @@ def prepared_coordinator(db, command, payload, state, client_id):
     verified_reference = "desktop-title:" + title
     return db.execute("""SELECT c.id,c.epoch FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id
         WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=? AND c.epoch=?
-        AND (c.provider_ref IS NULL OR c.provider_ref=?) AND c.expires<? AND a.state='INITIALIZING'
-        AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1
-        AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
-                    AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED'))""",
+        AND (c.provider_ref IS NULL OR c.provider_ref=?) AND c.expires<? AND a.state IN ('INITIALIZING','INITIALIZED')
+        AND (
+            ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1 AND
+             EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                     AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED')))
+            OR
+            ((SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=2 AND
+             EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                     AND p.stage='A_INITIALIZE' AND p.state='RESPONSE_CAPTURED') AND
+             EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
+                     AND p.stage='B_INSTRUCTIONS' AND p.state IN
+                         ('PREPARED','SUBMISSION_PENDING','SUBMITTED','RECONCILING','RESPONSE_CAPTURED')))
+        )""",
         (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
          payload.get("ownershipEpoch"), verified_reference, time.time())).fetchone()
 
@@ -3302,7 +3354,7 @@ def run(db, client, operation, body):
                 result[key] = value
             return result
         try:
-            packet = json.loads(normalize_copied_json(row["response_body"]), object_pairs_hook=unique_pairs)
+            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
         except (ValueError, RecursionError):
             raise Rejected("INVALID", "responseRef", "Worker response must contain valid JSON", 400) from None
         kinds = ("WORKER_RESULT", "BLOCKER") if row["stage"] in ("C_WORK", "D_FOLLOW_UP") else ("FINISH_ACK",)
@@ -3613,7 +3665,7 @@ def run(db, client, operation, body):
                 result[key] = value
             return result
         try:
-            packet = json.loads(row["response_body"], object_pairs_hook=unique_pairs)
+            packet = json.loads(normalize_copied_json(row["response_body"]), object_pairs_hook=unique_pairs)
         except (ValueError, RecursionError):
             raise Rejected("INVALID", "responseRef", "Planning response must be a single valid JSON object", 400) from None
         need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and packet["type"] in ("TASK_LIST_SUBMITTED", "BLOCKER") and isinstance(packet["payload"], dict),
