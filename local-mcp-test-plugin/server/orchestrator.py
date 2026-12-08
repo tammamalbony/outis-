@@ -2723,8 +2723,8 @@ def prepared_coordinator(db, command, payload, state, client_id):
         AND (SELECT COUNT(*) FROM v2_prompts p WHERE p.conversation_id=c.id)=1
         AND EXISTS (SELECT 1 FROM v2_prompts p WHERE p.conversation_id=c.id
                     AND p.stage='A_INITIALIZE' AND p.state IN ('PREPARED','SUBMITTED'))""",
-        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"), verified_reference,
-         payload.get("ownershipEpoch"), time.time())).fetchone()
+        (payload.get("conversationId"), command["workflow_id"], client_id, payload.get("agentId"),
+         payload.get("ownershipEpoch"), verified_reference, time.time())).fetchone()
 
 
 def claim_initialization(db, client, body):
