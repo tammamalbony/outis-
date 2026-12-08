@@ -718,7 +718,7 @@ internal sealed class ProductionConversationRunner
         {
             var snapshot = DesktopChatAdapter.Observe();
             var ready = DesktopChatService.IsCodexWorkspace(snapshot) &&
-                snapshot.Conversation is { IsNew: false } chat && chat.Title == title &&
+                snapshot.Conversation is { IsNew: false } chat && DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, title) &&
                 snapshot.Controls.GetValueOrDefault("Stop") == "Not detected";
             return (ready, "Waiting for the exact coordinator chat to become idle; no prompt will be resent.");
         }, TimeSpan.FromMinutes(6), TimeSpan.FromMilliseconds(1500), null, cancellationToken);
@@ -732,7 +732,7 @@ internal sealed class ProductionConversationRunner
             ReadinessPrompt(command).Expected;
         bool Valid(DesktopChatAdapter.DesktopSignals snapshot) => DesktopChatService.IsCodexWorkspace(snapshot) &&
             snapshot.Controls.GetValueOrDefault("Stop") == "Not detected" && snapshot.Conversation is { IsNew: false } chat &&
-            chat.Title == title && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
+            DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, title) && DesktopPromptRecovery.Same(chat.LastMessage, prompt) && DesktopPromptRecovery.Same(chat.LastResponse, expected);
         if (!Valid(first) || !Valid(second) || first.Conversation != second.Conversation)
             throw new IOException("The exact coordinator title, submitted prompt and stable expected reply could not all be verified. No recovery was performed and nothing was resent.");
         return $"Coordinator recovery inspection | Workflow {workflowId}\nChat: {title}\nStage: {stage}\nServer prompt state: {ReadRecoveryText(prompts[0], "state")}\n" +
@@ -1343,7 +1343,7 @@ internal sealed class ProductionConversationRunner
         var snapshot = DesktopChatAdapter.Observe();
         var chat = snapshot.Conversation;
         var composer = DesktopChatAdapter.ReadCurrentComposer();
-        var exact = chat is not null && chat.Title == checkpoint.Command.ExactTitle && !chat.IsNew;
+        var exact = chat is not null && DesktopChatAdapter.HasSearchTitlePrefix(chat.Title, checkpoint.Command.ExactTitle) && !chat.IsNew;
         var common = DesktopChatObservation.FromSignals(snapshot, composer, checkpoint.Command.Body);
         var idle = common.activity == "IDLE";
         return new(DesktopChatService.IsUsableWindow(snapshot, owned.Slot != "PLANNING") && chat is not null && composer.Supported,

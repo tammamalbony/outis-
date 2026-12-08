@@ -409,7 +409,7 @@ internal static partial class DesktopChatAdapter
         for (var attempt = 0; attempt < 40; attempt++)
         {
             Thread.Sleep(100);
-            if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
+            if (FindChatSearchField(window) is null && HasSearchTitlePrefix(ReadConversation(window).Title, query))
                 return results.Count == 1 ? "Opened the exact chat title match." :
                     "Opened the first exact-title match.";
         }
@@ -427,13 +427,13 @@ internal static partial class DesktopChatAdapter
                 for (var attempt = 0; attempt < 40; attempt++)
                 {
                     Thread.Sleep(100);
-                    if (FindChatSearchField(window) is null && ReadConversation(window).Title == query)
+                    if (FindChatSearchField(window) is null && HasSearchTitlePrefix(ReadConversation(window).Title, query))
                         return results.Count == 1 ? "Opened the exact chat title match." :
                             "Opened the first exact-title match.";
                 }
             }
         }
-        return "The matching result was activated, but neither its shortcut nor click opened a chat with the exact requested title.";
+        return "The matching result was activated, but neither its shortcut nor click opened a chat whose title starts with the complete query.";
     }
 
     private static string? ReadSearchAbsence(AutomationElement window, List<AutomationElement> containers,
@@ -484,12 +484,12 @@ internal static partial class DesktopChatAdapter
     internal static bool HasExactSearchTitle(string? rowName, string? title, string expected, bool inChatsGroup = false)
     {
         if (string.Equals(rowName?.Trim(), expected, StringComparison.Ordinal) ||
-            string.Equals(title?.Trim(), expected, StringComparison.Ordinal))
+            HasSearchTitlePrefix(title, expected))
             return true;
         // ChatGPT's search row can append a separator and preview immediately after
         // the exact title (for example, "<title>\\ Alt+1 ...prompt preview...").
         // Treat that as the title result only inside the Chats group. The opened
-        // conversation is still checked against the exact title before success.
+        // conversation must still start with the complete query.
         return inChatsGroup && HasSearchTitlePrefix(rowName, expected);
     }
 
@@ -507,15 +507,10 @@ internal static partial class DesktopChatAdapter
         return match.Success ? match.Groups[1].Value[0] - '0' : null;
     }
 
-    private static bool HasSearchTitlePrefix(string? label, string expected)
+    internal static bool HasSearchTitlePrefix(string? label, string expected)
     {
         label = label?.TrimStart();
-        if (string.IsNullOrEmpty(expected) || label is null ||
-            !label.StartsWith(expected, StringComparison.Ordinal)) return false;
-
-        if (label.Length == expected.Length) return true;
-        var boundary = label[expected.Length];
-        return !char.IsLetterOrDigit(boundary) && boundary != '_';
+        return !string.IsNullOrEmpty(expected) && label?.StartsWith(expected, StringComparison.Ordinal) == true;
     }
 
     private static bool IsInChatsGroup(AutomationElement row)
