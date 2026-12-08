@@ -203,6 +203,42 @@ internal sealed class DesktopPromptJournal
         }
     }
 
+    internal DesktopPromptCheckpoint AuthorizeInitializationRetry(DesktopPromptCheckpoint current,
+        JsonElement receipt, long expectedVersion)
+    {
+        lock (gate)
+        {
+            if (current.Command.Role != "PLANNING" || current.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+                current.Phase is not (DesktopPromptPhase.ResponseCaptured or DesktopPromptPhase.Reported) || current.Response is null ||
+                DesktopPromptRecovery.Same(current.Response, current.Command.ExpectedAcknowledgment) ||
+                !receipt.TryGetProperty("retryAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True ||
+                !receipt.TryGetProperty("promptId", out var promptId) || promptId.GetString() != current.Command.PromptId ||
+                !receipt.TryGetProperty("promptFingerprint", out var fingerprint) || fingerprint.GetString() != current.Command.Fingerprint ||
+                !receipt.TryGetProperty("attempt", out var attempt) || !attempt.TryGetInt32(out var attemptNumber) || attemptNumber is < 1 or > 2)
+                throw new InvalidOperationException("The server did not authorize this exact initialization retry.");
+            var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
+            var stored = Read(key);
+            if (stored != current) throw new InvalidOperationException("Checkpoint changed; reconcile before retrying.");
+            var command = current.Command with
+            {
+                ExpectedVersion = expectedVersion,
+                PreviousPrompt = current.Command.Body,
+                PreviousResponse = current.Response
+            };
+            var retry = current with
+            {
+                Command = command,
+                Phase = DesktopPromptPhase.DraftIntended,
+                Response = null,
+                ResponseFingerprint = null,
+                CapturedAt = null,
+                ResponseRef = null
+            };
+            checkpoints[key] = retry;
+            return retry;
+        }
+    }
+
     private static void Validate(DesktopPromptCommand command)
     {
         if (command.Role is not ("PLANNING" or "A0") || command.OwnershipEpoch < 1 ||
@@ -233,12 +269,8 @@ internal sealed record ProductionChatObservation(bool Readable, bool ExactUnique
 // No observation authorizes a send; a separate live server lease/version and durable intent are mandatory.
 internal static class DesktopPromptRecovery
 {
-    // Planning initialization is acknowledged by the exact, unique server-issued
-    // conversation title plus the captured server-issued turn. Older submitted
-    // prompts may still ask the model to emit a title token it cannot produce in
-    // Codex, so that token must not block capturing the real response.
-    internal static bool RequiresExpectedAcknowledgment(DesktopPromptCommand command) =>
-        !(command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE);
+    // Planning initialization requires the exact reply to the server-issued rename prompt.
+    internal static bool RequiresExpectedAcknowledgment(DesktopPromptCommand command) => true;
 
     internal static DesktopPromptObservation Inspect(DesktopPromptCheckpoint journal, ProductionChatObservation now,
         ProductionChatObservation? previousStableSample = null)
@@ -265,10 +297,10 @@ internal static class DesktopPromptRecovery
             if (!now.Idle || string.IsNullOrWhiteSpace(now.LastResponse) ||
                 Same(now.LastResponse, command.PreviousResponse))
                 return DesktopPromptObservation.WaitingForStableResponse;
-            // The exact registered title and submitted prompt establish the Planning
-            // conversation identity. Its first response may explain a title-rename
-            // limitation instead of returning the legacy token.
-            if (RequiresExpectedAcknowledgment(command) && command.ExpectedAcknowledgment is not null &&
+            // A stable response is not enough for initialization: it must match the
+            // server-issued expected acknowledgment exactly.
+            var planningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE;
+            if (!planningRename && RequiresExpectedAcknowledgment(command) && command.ExpectedAcknowledgment is not null &&
                 !Same(now.LastResponse, command.ExpectedAcknowledgment))
                 return DesktopPromptObservation.Reconcile;
             if (previousStableSample is null || !previousStableSample.Readable || !previousStableSample.Idle ||
@@ -278,10 +310,12 @@ internal static class DesktopPromptRecovery
                 return DesktopPromptObservation.WaitingForStableResponse;
             return DesktopPromptObservation.Captured;
         }
-        var verifiedTarget = command.Stage == DesktopPromptStage.A_INITIALIZE
+        var retryingPlanningRename = command.Role == "PLANNING" && command.Stage == DesktopPromptStage.A_INITIALIZE &&
+            command.PreviousPrompt == command.Body && command.PreviousResponse is not null;
+        var verifiedTarget = command.Stage == DesktopPromptStage.A_INITIALIZE && !retryingPlanningRename
             ? now.NewEmptyChat && now.LastPrompt is null && now.LastResponse is null
             : now.ExactUniqueTitle && SameVisiblePrompt(now.LastPrompt, command.PreviousPrompt) && Same(now.LastResponse, command.PreviousResponse);
-        if (!verifiedTarget || !now.Idle || submitted) return DesktopPromptObservation.Reconcile;
+        if (!verifiedTarget || !now.Idle || (submitted && !retryingPlanningRename)) return DesktopPromptObservation.Reconcile;
         if (now.Draft.Length == 0) return DesktopPromptObservation.ReadyForDraft;
         return journal.Phase == DesktopPromptPhase.DraftIntended && SameDraft(now.Draft, command.Body)
             ? DesktopPromptObservation.DraftPresent : DesktopPromptObservation.Reconcile;

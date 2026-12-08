@@ -198,7 +198,7 @@ internal sealed class WorkflowV2Protocol
             submissionState == "CONFIRMED" && checkpoint.Phase != DesktopPromptPhase.Submitted)
             throw new InvalidOperationException("Submission state does not match durable local intent/evidence.");
         var command = checkpoint.Command;
-        return MessageAsync(command.PromptId + ":submission:" + submissionState, command.WorkflowId, "PROMPT_SUBMISSION",
+        return MessageAsync(command.PromptId + ":submission:" + expectedVersion + ":" + submissionState, command.WorkflowId, "PROMPT_SUBMISSION",
             new { promptId = command.PromptId, agentId = command.AgentId, conversationId = command.ConversationId,
                 stage = command.Stage.ToString(), promptFingerprint = command.Fingerprint, submissionState },
             owned.Correlation(command.PromptId, command.TaskId, command.RoundId, command.ExecutionId,
@@ -245,6 +245,41 @@ internal sealed class WorkflowV2Protocol
         return WorkflowV2Client.RequiredString(result, "nextAction");
     }
 
+    internal async Task<JsonElement> RetryInitializationAsync(DesktopPromptCheckpoint checkpoint,
+        OwnedDesktopConversation owned, ProductionChatObservation observation, CancellationToken ct)
+    {
+        Match(checkpoint, owned);
+        if (checkpoint.Command.Role != "PLANNING" || checkpoint.Command.Stage != DesktopPromptStage.A_INITIALIZE ||
+            checkpoint.Phase is not (DesktopPromptPhase.ResponseCaptured or DesktopPromptPhase.Reported) ||
+            checkpoint.ResponseFingerprint is null ||
+            !observation.Readable || !observation.ExactUniqueTitle || !observation.Idle || observation.Generating ||
+            observation.Draft != "" || !DesktopPromptRecovery.SameVisiblePrompt(observation.LastPrompt, checkpoint.Command.Body) ||
+            !DesktopPromptRecovery.Same(observation.LastResponse, checkpoint.Response))
+            throw new IOException("A verified stable Planning initialization response is required before retrying.");
+        var status = await client.CallAsync("status", new { workflowId = owned.WorkflowId }, ct);
+        if (!status.GetProperty("version").TryGetInt64(out var expectedVersion))
+            throw new IOException("Server workflow version is unavailable for initialization retry authorization.");
+        var result = await client.CallAsync("retry_initialization", new
+        {
+            workflowId = owned.WorkflowId, agentId = owned.AgentId, conversationId = owned.ConversationId,
+            ownershipEpoch = owned.OwnershipEpoch, promptId = checkpoint.Command.PromptId,
+            observation = new
+            {
+                identityMatched = observation.ExactUniqueTitle,
+                idle = observation.Idle && !observation.Generating,
+                lastPromptFingerprint = checkpoint.Command.Fingerprint,
+                responseFingerprint = checkpoint.ResponseFingerprint
+            },
+            expectedVersion,
+            idempotencyKey = checkpoint.Command.PromptId + ":initialization-retry:" + expectedVersion + ":" + checkpoint.ResponseFingerprint
+        }, ct);
+        if (!result.TryGetProperty("retryAllowed", out var allowed) || allowed.ValueKind != JsonValueKind.True ||
+            WorkflowV2Client.RequiredString(result, "promptId") != checkpoint.Command.PromptId ||
+            WorkflowV2Client.RequiredString(result, "promptFingerprint") != checkpoint.Command.Fingerprint)
+            throw new IOException("Server did not authorize retrying the exact initialization prompt.");
+        return result;
+    }
+
     internal async Task<JsonElement> PersistCapturedResponseAsync(DesktopPromptCheckpoint checkpoint,
         OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
     {
@@ -255,11 +290,11 @@ internal sealed class WorkflowV2Protocol
         var command = checkpoint.Command;
         var correlation = owned.Correlation(command.PromptId, command.TaskId, command.RoundId, command.ExecutionId,
             command.BlockerMessageId);
-        var result = await journal.InvokeAsync(command.PromptId + ":response-record", "record",
+        var result = await journal.InvokeAsync(command.PromptId + ":response-record:" + expectedVersion + ":" + checkpoint.ResponseFingerprint, "record",
             new { correlation, response }, key => new { workflowId = owned.WorkflowId, kind = "RESPONSE",
                 content = response, correlation, expectedVersion, idempotencyKey = key }, ct);
         var receipt = RecordReceipt(result, response);
-        return await MessageAsync(command.PromptId + ":response", owned.WorkflowId, "AGENT_RESPONSE",
+        return await MessageAsync(command.PromptId + ":response:" + expectedVersion + ":" + checkpoint.ResponseFingerprint, owned.WorkflowId, "AGENT_RESPONSE",
             new { promptId = command.PromptId, agentId = owned.AgentId, conversationId = owned.ConversationId,
                 responseRef = receipt.Reference, responseFingerprint = receipt.Fingerprint,
                 complete = true, capturedAt = capturedAt.ToString("O") }, correlation, expectedVersion, ct);
@@ -269,10 +304,7 @@ internal sealed class WorkflowV2Protocol
         OwnedDesktopConversation owned, long expectedVersion, CancellationToken ct)
     {
         Match(checkpoint, owned);
-        var registeredPlanningIdentity = checkpoint.Command.Role == "PLANNING" &&
-            checkpoint.Command.Stage == DesktopPromptStage.A_INITIALIZE &&
-            checkpoint.Phase == DesktopPromptPhase.Reported && !string.IsNullOrWhiteSpace(checkpoint.ResponseRef);
-        if (!registeredPlanningIdentity) RequireAcknowledgment(checkpoint, DesktopPromptStage.A_INITIALIZE);
+        RequireAcknowledgment(checkpoint, DesktopPromptStage.A_INITIALIZE);
         return MessageAsync(checkpoint.Command.PromptId + ":initialized", owned.WorkflowId, "INITIALIZATION_ACK",
             new { agentId = owned.AgentId, conversationId = owned.ConversationId,
                 acknowledgedIdentity = true, waitConfirmed = true },

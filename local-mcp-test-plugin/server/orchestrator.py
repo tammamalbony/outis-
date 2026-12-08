@@ -321,14 +321,33 @@ def initialization_prompt(workflow_id, kind, body):
     slot = "PLANNING" if kind == "PREPARE_TASK_LIST" else "A0"
     agent, conversation = body["agentId"], body["conversationId"]
     title = body.get("promptProtocol", {}).get("conversationTitle") or f"AgentSync2-{workflow_id}-{slot}-{agent}"
-    expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
-    prompt = (f"Exact conversation title: {title}. Desktop has already created or selected this chat and verifies its visible title.\n"
-              f"AgentSync tracking conversation ID: {conversation} (internal server ID only; it is not a Codex thread ID). "
-              "Do not try to rename, search for, or access a Codex chat by using this ID. "
-              f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}. "
-              "Initialize this role and wait for the next server-issued instruction. Do not claim external actions or repository access. "
-              f"Reply with exactly this line and nothing else: {expected}")
+    if slot == "PLANNING":
+        expected = title
+        prompt = (f"Rename this conversation to exactly: {title}. Desktop has created or selected this chat; "
+                  "the title shown in the ChatGPT interface must match exactly. If it does not match yet, retry the rename "
+                  "until it does. Do not report failure or continue to another task while the title is wrong.\n"
+                  f"AgentSync tracking conversation ID: {conversation} (internal server ID only; it is not a Codex thread ID). "
+                  "Do not search for or access a Codex chat using this ID. "
+                  f"You are the dedicated AgentSync 2 Planning conversation for workflow {workflow_id}, agent {agent}. "
+                  "Do not claim external actions or repository access. Once the conversation title is exactly correct, "
+                  f"reply with exactly this line and nothing else: {expected}")
+    else:
+        expected = f"AGENTSYNC2-INITIALIZED/{workflow_id}/{agent}"
+        prompt = (f"Exact conversation title: {title}. Desktop has already created or selected this chat and verifies its visible title.\n"
+                  f"AgentSync tracking conversation ID: {conversation} (internal server ID only; it is not a Codex thread ID). "
+                  "Do not try to rename, search for, or access a Codex chat by using this ID. "
+                  f"You are the dedicated AgentSync 2 {slot} conversation for workflow {workflow_id}, agent {agent}. "
+                  "Initialize this role and wait for the next server-issued instruction. Do not claim external actions or repository access. "
+                  f"Reply with exactly this line and nothing else: {expected}")
     return {"body": prompt, "expectedResponse": expected}
+
+
+def planning_title_for_agent(db, workflow_id, agent_id):
+    command = db.execute("""SELECT body FROM v2_commands WHERE workflow_id=? AND kind='PREPARE_TASK_LIST'
+        AND json_extract(body,'$.agentId')=? ORDER BY rowid DESC LIMIT 1""", (workflow_id, agent_id)).fetchone()
+    protocol = json.loads(command["body"]).get("promptProtocol", {}) if command else {}
+    title = protocol.get("conversationTitle")
+    return title if isinstance(title, str) and title else None
 
 
 def readiness_prompt(workflow_id, kind, body):
@@ -1214,6 +1233,64 @@ def chat_action_operation(db, client, body):
             "observation": observation}
 
 
+def retry_initialization_operation(db, client, body):
+    fields(body, ("workflowId", "agentId", "conversationId", "ownershipEpoch", "promptId",
+                  "observation", "expectedVersion", "idempotencyKey"))
+    w = member(db, client, body["workflowId"])
+    corr = {"agentId": body["agentId"], "conversationId": body["conversationId"],
+            "ownershipEpoch": body["ownershipEpoch"]}
+    c, agent = owned_conversation(db, client, w, corr)
+    p = db.execute("SELECT * FROM v2_prompts WHERE id=? AND workflow_id=? AND conversation_id=?",
+                   (body["promptId"], w["id"], c["id"])).fetchone()
+    need(p and p["stage"] == "A_INITIALIZE" and agent["slot"] == "PLANNING" and c["provider_ref"],
+         "promptId", "Only a Planning initialization prompt can be retried", "CONFLICT", 409)
+    key = string(body["idempotencyKey"], "idempotencyKey", 200)
+    request_fingerprint = digest(encoded(body))
+    existing = db.execute("SELECT * FROM v2_chat_actions WHERE request_key=?", (key,)).fetchone()
+    if existing:
+        need(existing["workflow_id"] == w["id"] and existing["client_id"] == client["id"] and
+             existing["prompt_id"] == p["id"] and existing["request_fingerprint"] == request_fingerprint and
+             existing["action"] == "INITIALIZATION_RETRY_AUTHORIZED",
+             "idempotencyKey", "Retry key conflicts with another operation", "CONFLICT", 409)
+        return {"retryAllowed": True, "promptId": p["id"], "promptFingerprint": p["fingerprint"],
+                "attempt": json.loads(existing["body"])["attempt"], "workflowVersion": w["version"]}
+    need(p["state"] == "RESPONSE_CAPTURED", "promptId",
+         "Only a captured Planning rename response can be retried", "CONFLICT", 409)
+    expected(w, body)
+    need(client["kind"] == "DESKTOP" and w["state"] not in ("PAUSED", "RECOVERING", "CANCELLED", "FAILED", "COMPLETED") and
+         not dispatch_paused(db), "workflowId", "Server does not currently authorize a rename retry", "CONFLICT", 409)
+    observation = body["observation"]
+    fields(observation, ("identityMatched", "idle", "lastPromptFingerprint", "responseFingerprint"))
+    need(type(observation["identityMatched"]) is bool and type(observation["idle"]) is bool and
+         re.fullmatch(r"[a-f0-9]{64}", string(observation["lastPromptFingerprint"], "observation.lastPromptFingerprint", 64)) and
+         re.fullmatch(r"[a-f0-9]{64}", string(observation["responseFingerprint"], "observation.responseFingerprint", 64)) and
+         observation["identityMatched"] is True and observation["idle"] is True and
+         observation["lastPromptFingerprint"] == p["fingerprint"],
+         "observation", "Exact idle registered chat turn required", "CONFLICT", 409)
+    response = db.execute("SELECT * FROM v2_responses WHERE id=? AND prompt_id=?",
+                          (p["response_ref"], p["id"])).fetchone()
+    need(response and response["fingerprint"] == observation["responseFingerprint"],
+         "observation.responseFingerprint", "Captured response changed; reconcile it", "CONFLICT", 409)
+    expected_title = planning_title_for_agent(db, w["id"], agent["id"])
+    need(isinstance(expected_title, str) and expected_title and response["body"] != expected_title,
+         "response", "Rename response already matches the exact title or command is unavailable", "CONFLICT", 409)
+    retries = db.execute("SELECT count(*) FROM v2_chat_actions WHERE prompt_id=? AND action='INITIALIZATION_RETRY_AUTHORIZED'",
+                         (p["id"],)).fetchone()[0]
+    need(retries < 2, "promptId", "Planning rename retry limit reached; inspect the chat manually", "CONFLICT", 409)
+    db.execute("UPDATE v2_chat_actions SET action='SUBMIT_PROMPT_RETRIED' WHERE prompt_id=? AND action='SUBMIT_PROMPT'",
+               (p["id"],))
+    db.execute("UPDATE v2_prompts SET state='PREPARED',response_ref=NULL WHERE id=?", (p["id"],))
+    action_id = uid()
+    action_body = {"observation": observation, "attempt": retries + 1}
+    db.execute("INSERT INTO v2_chat_actions VALUES(?,?,?,?,?,?,?,?,?)",
+               (action_id, w["id"], client["id"], p["id"], key, request_fingerprint,
+                "INITIALIZATION_RETRY_AUTHORIZED", encoded(action_body), now()))
+    w = bump(db, w, client, "INITIALIZATION_RETRY_AUTHORIZED",
+             {"promptId": p["id"], "attempt": retries + 1, "responseFingerprint": response["fingerprint"]})
+    return {"retryAllowed": True, "promptId": p["id"], "promptFingerprint": p["fingerprint"],
+            "attempt": retries + 1, "workflowVersion": w["version"]}
+
+
 def chat_state_operation(db, client, body):
     fields(body, ("workflowId", "conversationId"))
     w = member(db, client, body["workflowId"])
@@ -1657,6 +1734,11 @@ def apply_message(db, client, body):
                 need(prompt["stage"] == "A_INITIALIZE" and a["state"] == "INITIALIZING" and
                      p["agentId"] == a["id"] and p["conversationId"] == c["id"] and
                      p["acknowledgedIdentity"] and p["waitConfirmed"], "payload", "Initialization acknowledgment invalid")
+                if a["slot"] == "PLANNING":
+                    captured = db.execute("SELECT body FROM v2_responses WHERE id=? AND prompt_id=?",
+                                          (prompt["response_ref"], prompt["id"])).fetchone()
+                    need(captured and captured["body"] == planning_title_for_agent(db, w["id"], a["id"]),
+                         "payload", "Planning initialization requires the exact conversation title reply", "CONFLICT", 409)
                 db.execute("UPDATE v2_agents SET state='INITIALIZED' WHERE id=?", (a["id"],))
                 db.execute("UPDATE v2_conversations SET state='INITIALIZED' WHERE id=?", (c["id"],))
                 w = bump(db, w, client, "INITIALIZATION_CONFIRMED", {"agentId": a["id"]})
@@ -3243,6 +3325,8 @@ def delete_workflow(db, client, body):
 def run(db, client, operation, body):
     if operation == "chat_action":
         return chat_action_operation(db, client, body)
+    if operation == "retry_initialization":
+        return retry_initialization_operation(db, client, body)
     if operation == "chat_state":
         return chat_state_operation(db, client, body)
     if operation in ("desktop_a0_closeout_response_status", "accept_desktop_a0_closeout_response"):
@@ -4208,7 +4292,7 @@ def run(db, client, operation, body):
     raise Rejected("NOT_IMPLEMENTED", "operation", "Operation not supported", 501)
 
 
-MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "accept_desktop_a0_closeout_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization", "chat_action"}
+MUTATIONS = {"submit_a0_report_text", "observe_a0_response", "accept_a0_response", "accept_worker_response", "accept_chrome_ack", "accept_planning_response", "accept_desktop_a0_plan_response", "accept_desktop_a0_followup_response", "accept_desktop_a0_review_response", "accept_desktop_a0_closeout_response", "delete_workflow", "coordinator_review", "a0_report", "coordinator_repository_setup", "upload", "start_server_test", "ack", "reserve", "record", "message", "control", "conversation", "lease", "cleanup_intent", "claim_initialization", "chat_action", "retry_initialization"}
 
 
 def dispatch(path, operation, body, token=None):

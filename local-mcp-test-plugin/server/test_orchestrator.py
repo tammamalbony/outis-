@@ -175,8 +175,10 @@ class FoundationTests(unittest.TestCase):
         command = next(c for c in self.call(self.desktop, "commands", {})["commands"]
                        if c["workflowId"] == workflow and c["kind"] == "PREPARE_TASK_LIST")
         payload = command["payload"]
-        expected = f"AGENTSYNC2-INITIALIZED/{workflow}/{payload['agentId']}"
+        expected = payload["promptProtocol"]["conversationTitle"]
         self.assertEqual(payload["initializationPrompt"]["expectedResponse"], expected)
+        self.assertIn(f"Rename this conversation to exactly: {expected}", payload["initializationPrompt"]["body"])
+        self.assertIn("retry the rename", payload["initializationPrompt"]["body"])
         self.assertIn(payload["promptProtocol"]["conversationTitle"], payload["initializationPrompt"]["body"])
         self.assertIn(payload["conversationId"], payload["initializationPrompt"]["body"])
         ready = payload["readinessPrompt"]
