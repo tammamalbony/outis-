@@ -32,10 +32,12 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const id=(e:HTMLElement|undefined)=>e?.getAttribute('data-message-id')||e?.getAttribute('data-dil-message-id')||'';
   const text=(e:HTMLElement|undefined)=>e?.innerText??'';
   const buttons=()=>Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(enabled);
-  const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send (?:prompt|message)$/i.test(b.getAttribute('aria-label')||''));
+  const sendReady=()=>buttons().some(b=>b.dataset.testid==='send-button'||/^send(?: (?:prompt|message))?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
   const stop=()=>buttons().some(b=>b.dataset.testid==='stop-button'||/stop generating|stop streaming|cancel response/i.test(b.getAttribute('aria-label')||''));
   const voice=()=>buttons().some(b=>b.getAttribute('data-composer-voice-start')==='true'||/^start voice(?: mode)?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
-  const blocked=()=>Array.from(document.querySelectorAll<HTMLElement>('[role="alert"],[data-testid*="error" i],[data-testid*="toast" i]')).filter(visible)
+  const workMode=()=>buttons().some(b=>b.getAttribute('aria-pressed')==='true'&&
+    /^work$/i.test(b.getAttribute('aria-label')||b.innerText.trim()));
+  const blocked=()=>workMode()||Array.from(document.querySelectorAll<HTMLElement>('[role="alert"],[data-testid*="error" i],[data-testid*="toast" i]')).filter(visible)
     .some(e=>/error|limit|failed|try again|verify|captcha|sign in|account changed/i.test(e.innerText))||
     !!document.querySelector('iframe[src*="captcha"],[data-testid*="login" i]');
   const snapshot=():PageEvidence=>{
@@ -92,7 +94,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     if(canonical()!==expected||blocked()||stop()||snapshot().latestUserId!==before.latestUserId||
       value(composer()).replace(/\r\n/g,'\n')!==prompt.replace(/\r\n/g,'\n'))
       throw new Error('Page, draft or message identity changed before Send.');
-    const send=buttons().filter(b=>b.dataset.testid==='send-button'||/^send (?:prompt|message)$/i.test(b.getAttribute('aria-label')||''));
+    const send=buttons().filter(b=>b.dataset.testid==='send-button'||/^send(?: (?:prompt|message))?$/i.test(b.getAttribute('aria-label')||b.title||b.innerText.trim()));
     if(send.length===1&&canonical()===expected&&Date.now()<deadline){
       send[0].click();
       return snapshot();
