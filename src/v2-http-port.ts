@@ -191,6 +191,8 @@ export const v2HttpPort:WorkerServerPort={
       }
       const s=await status(c,string(row.workflowId));const agents=array(s.agents).map(object),agent=agents.find(a=>a.agentId===payload.agentId);if(!agent)continue;
       const owned=array(s.ownedConversations).map(object).find(v=>v.conversationId===payload.conversationId);if(!owned)continue;
+      // A stale lease on another workflow must not abort this batch at renewal.
+      if(owned.leaseExpired===true&&row.dispatchAllowed!==true&&row.reclaimable!==true)continue;
       const prior=array(owned.prompts).map(object);
       const isFinish=row.kind==='WORKER_FINISH',isDecision=row.kind==='WORKER_DECISION';
       const decisionCorrelation=isDecision?object(payload.correlation):undefined;
