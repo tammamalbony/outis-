@@ -351,6 +351,24 @@ internal static class DesktopPromptRecovery
         text = Regex.Replace(text, "(?<=[,:])\\n", "");
         text = Regex.Replace(text, "\\n{2,}", "\n");
         text = Regex.Replace(text, "\\n(?=})", "");
+        // In the coordinator report UI, UI Automation exposes the rendered JSON
+        // evidence array without its opening bracket and includes markdown link
+        // brackets/padding around URL spans. Normalize only that known rendering
+        // boundary; ordinary prompt text and all evidence values still compare
+        // character-for-character.
+        if (text.StartsWith("Review this AgentSync A0 report as the coordinator.", StringComparison.Ordinal))
+        {
+            text = Regex.Replace(text, "[ \\t]*\\n[ \\t]*", " ");
+            text = Regex.Replace(text, "[ \\t]{2,}", " ");
+            text = Regex.Replace(text, "(\"evidence\"\\s*:)\\s*\\[", "$1");
+            text = Regex.Replace(text, "(?<=\")\\[(?=https?://)", "");
+            // UI Automation may include the opening Markdown bracket before the
+            // URL in a pull-request evidence entry. Preserve the URL and all other
+            // evidence characters.
+            text = Regex.Replace(text, "(\\b(?:Pull request|Draft PR):\\s*)\\[(?=https?://)", "$1");
+            text = Regex.Replace(text, "\\s+(?=\")", "");
+            text = Regex.Replace(text, "(?<=\")\\s+(?=https?://)", "");
+        }
         return text.Trim();
     }
 }

@@ -18,6 +18,13 @@ internal static class Program
             return 0;
         }
 
+        if (args is ["--coordinator-handoff"])
+        {
+            CheckCoordinatorHandoffRecovery();
+            Console.WriteLine("PASS Desktop coordinator handoff recovery.");
+            return 0;
+        }
+
         var previousDataRoot = Environment.GetEnvironmentVariable("AGENTSYNC_DATA_ROOT");
         try
         {
@@ -92,6 +99,7 @@ internal static class Program
         Require(generatingCommon.activity == "WORKING", "Stop with an empty composer should be working.");
         var sentCommon = DesktopChatObservation.FromSignals(hiddenSwitcher with { Conversation = blank with { IsNew = false, LastMessage = "sent text" } }, (true, ""), "sent text");
         Require(sentCommon.prompt == "SUBMITTED", "An empty composer and exact attempted message should be submitted.");
+        CheckCoordinatorHandoffRecovery();
         var knownExisting = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat", LastMessage = "sent text" } }, (true, ""));
         var missingTurn = DesktopChatObservation.FromSignals(hiddenSwitcher with { Controls = new() { ["Stop"] = "Not detected", ["Voice"] = "Visible" }, Conversation = blank with { IsNew = false, Title = "fixture chat" } }, (true, ""));
         Require(knownExisting.activity == "IDLE" && missingTurn.activity == "UNKNOWN", "A saved idle chat must have its name and a readable last user turn.");
@@ -346,6 +354,26 @@ internal static class Program
             Console.WriteLine("PASS Coordinator journal migration preserves submission and fences the old epoch.");
         }
         finally { Environment.SetEnvironmentVariable("AGENTSYNC_DATA_ROOT", oldRoot); }
+    }
+
+    private static void CheckCoordinatorHandoffRecovery()
+    {
+        const string draftPrReview = "Review this AgentSync A0 report as the coordinator.\n\n{\"evidence\":[\"Repository: owner/repo\",\"Draft PR: https://github.com/owner/repo/pull/7\",\"PR status: open\"]}";
+        const string renderedDraftPrReview = "Review this AgentSync A0 report as the coordinator.\r\n\r\n{\"evidence\"\r\n:\r\n\"Repository: owner/repo\",\"Draft PR: [https://github.com/owner/repo/pull/7 \r\n\",\"PR status: open\"]}";
+        Require(DesktopPromptRecovery.SameVisiblePrompt(renderedDraftPrReview, draftPrReview),
+            "Desktop must match a submitted coordinator handoff with the UIA-rendered draft PR link.");
+        Require(!DesktopPromptRecovery.SameVisiblePrompt(renderedDraftPrReview.Replace("/pull/7", "/pull/8", StringComparison.Ordinal), draftPrReview),
+            "A different draft PR must not reconcile the handoff.");
+        var coordinatorCommand = new DesktopPromptCommand("cmd", "desktop", "workflow", "planning", "PLANNING",
+            "chat", 1, 1, "prompt", DesktopPromptStage.C_WORK, "Planning", draftPrReview,
+            DesktopPromptJournal.Fingerprint(draftPrReview), "Previous prompt", "Previous reply", null, "task", null, null);
+        var coordinatorTurn = new ProductionChatObservation(true, true, false, false, true, "", renderedDraftPrReview, "Coordinator review");
+        Require(ProductionConversationRunner.MatchesRecoveredTurn(coordinatorCommand, coordinatorTurn, coordinatorTurn),
+            "The rendered Desktop handoff and a stable reply must be recoverable.");
+        Require(!ProductionConversationRunner.MatchesRecoveredTurn(coordinatorCommand, coordinatorTurn, coordinatorTurn with { Draft = "unsent" }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(coordinatorCommand, coordinatorTurn, coordinatorTurn with { LastResponse = "changed" }) &&
+            !ProductionConversationRunner.MatchesRecoveredTurn(coordinatorCommand, coordinatorTurn with { LastPrompt = "other" }, coordinatorTurn),
+            "Coordinator recovery must preserve a draft and require the same submitted prompt and reply twice.");
     }
 
     private static void CheckProductionRunnerDecisions()

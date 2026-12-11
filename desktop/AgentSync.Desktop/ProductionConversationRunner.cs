@@ -1025,14 +1025,15 @@ internal sealed class ProductionConversationRunner
             }
             if (!string.IsNullOrEmpty(target.Draft)) chatObservation["draftFingerprint"] = DesktopPromptJournal.Fingerprint(target.Draft);
             var submittedTurnStable = false;
-            if (serverPromptState == "SUBMISSION_PENDING" && stage == DesktopPromptStage.B_INSTRUCTIONS &&
+            var recoveringCoordinatorReview = stage == DesktopPromptStage.C_WORK &&
+                owned.Slot == "PLANNING" && ReadRecoveryText(command, "kind") == "COORDINATOR_A0_REPORT";
+            if (serverPromptState == "SUBMISSION_PENDING" &&
+                (stage == DesktopPromptStage.B_INSTRUCTIONS || recoveringCoordinatorReview) &&
                 target.ExactUniqueTitle && target.Idle && !target.Generating && target.Draft == "")
             {
                 await Task.Delay(500, cancellationToken);
                 var stableTurn = await Task.Run(() => ObserveOwned(owned, checkpoint), cancellationToken);
-                if (stableTurn.Readable && stableTurn.ExactUniqueTitle && stableTurn.Idle && !stableTurn.Generating &&
-                    stableTurn.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(stableTurn.LastPrompt, body) &&
-                    !string.IsNullOrWhiteSpace(stableTurn.LastResponse))
+                if (MatchesRecoveredTurn(checkpoint.Command, target, stableTurn))
                 {
                     // A prior Desktop process may have submitted this exact server
                     // prompt before its local journal reached SendIntended. Report the
@@ -1043,7 +1044,7 @@ internal sealed class ProductionConversationRunner
                     chatObservation["responseStable"] = true;
                     submittedTurnStable = true;
                 }
-                else if (stableTurn.Readable && stableTurn.ExactUniqueTitle && stableTurn.Idle && !stableTurn.Generating &&
+                else if (stage == DesktopPromptStage.B_INSTRUCTIONS && stableTurn.Readable && stableTurn.ExactUniqueTitle && stableTurn.Idle && !stableTurn.Generating &&
                     stableTurn.Draft == "" && DesktopPromptRecovery.SameVisiblePrompt(stableTurn.LastPrompt, previousPrompt) &&
                     DesktopPromptRecovery.Same(stableTurn.LastResponse, previousResponse))
                 {
