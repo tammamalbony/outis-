@@ -277,6 +277,22 @@ export async function observeOpenSupervisorChat(rawUrl:string):Promise<WorkerPag
   return page.url===url?page:undefined;
 }
 
+function selectInitializationTab(pages:(WorkerPage|undefined)[],saved:number|undefined,fingerprint:string):WorkerPage|undefined {
+  const fresh=pages.filter((page):page is WorkerPage=>page?.url===home&&page.state==='NEW'&&!page.latestUserId);
+  const ownDrafts=fresh.filter(page=>page.draft&&page.draftFingerprint===fingerprint);
+  const savedPage=fresh.find(page=>page.tabId===saved);
+  if(savedPage&&(!savedPage.draft||savedPage.draftFingerprint===fingerprint))return savedPage;
+  if(ownDrafts.length===1)return ownDrafts[0];
+  if(ownDrafts.length>1)return;
+  // A verified foreign draft in a provisional tab does not prevent the same
+  // command from taking a separate blank tab. An unreadable provisional tab
+  // remains ambiguous until it can be observed again.
+  if(pages.some(page=>!page)||saved!==undefined&&
+     (!savedPage?.draftFingerprint||savedPage.draftFingerprint===fingerprint))return;
+  const blank=fresh.filter(page=>!page.draft);
+  return blank.length===1?blank[0]:undefined;
+}
+
 export const v2ChromeWorkerPort:WorkerBrowserPort={
   async prepare(command){
     await requireAccess();
@@ -308,13 +324,16 @@ export const v2ChromeWorkerPort:WorkerBrowserPort={
     const claimed=new Set(Object.entries(storage).filter(([key])=>key.startsWith(sessionKey(''))).map(([,id])=>id));
     const candidates=(await browser.tabs.query({url:home})).filter(tab=>
       tab.id!==undefined&&tab.url===home&&!tab.pendingUrl&&!tab.incognito&&
-      (saved!==undefined?tab.id===saved:!claimed.has(tab.id))
+      (tab.id===saved||!claimed.has(tab.id))
     );
-    const pages=await Promise.all(candidates.map(tab=>inspect(tab.id!,home,null,command.leaseExpiresAt,false,command.prompt)));
-    const fresh=pages.filter(page=>page.url===home&&page.state==='NEW'&&!page.latestUserId);
-    const drafted=fresh.filter(page=>page.draftFingerprint===command.promptFingerprint);
-    const selected=drafted.length===1?drafted[0]:
-      drafted.length===0&&candidates.length===1&&fresh.length===1&&!fresh[0].draft?fresh[0]:undefined;
+    const pages=await Promise.all(candidates.map(async tab=>{
+      // Chrome may discard a background tab. Never reload a draft tab as part
+      // of recovery. Only consider tabs whose current composer can be read.
+      if(tab.discarded||tab.status!=='complete')return;
+      try{return await inspect(tab.id!,home,null,command.leaseExpiresAt,false,command.prompt);}
+      catch{return;}
+    }));
+    const selected=selectInitializationTab(pages,saved,command.promptFingerprint);
     if(!selected)return;
     await browser.storage.session.set({[sessionKey(command.promptId)]:selected.tabId});
     return {tabId:selected.tabId,url:home};

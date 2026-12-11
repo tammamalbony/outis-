@@ -11,6 +11,24 @@ const url = 'https://chatgpt.com/c/fixture-worker';
 const client = {clientId:'client-1', installationId:'profile-1'};
 const lease = '2099-01-01T00:00:00Z';
 
+test('initialization can adopt one blank tab alongside a verified foreign draft',()=>{
+  const source=readFileSync(new URL('../../src/v2-chrome-worker.ts',import.meta.url),'utf8');
+  const start=source.indexOf('function selectInitializationTab(');
+  const end=source.indexOf('export const v2ChromeWorkerPort',start);
+  assert.ok(start>=0&&end>start);
+  const home='https://chatgpt.com/';
+  const select=runInNewContext(stripTypeScriptTypes(source.slice(start,end))+'\nselectInitializationTab',{home});
+  const blank={tabId:2,url:home,state:'NEW',latestUserId:'',draft:false};
+  const foreign=Object.freeze({...blank,tabId:1,draft:true,draftFingerprint:'prior-task'});
+  const matching={...foreign,draftFingerprint:'current-task'};
+  assert.equal(select([foreign,blank],1,'current-task'),blank);
+  assert.equal(select([matching,blank],1,'current-task'),matching);
+  assert.equal(select([foreign,blank,{...blank,tabId:3}],1,'current-task'),undefined);
+  assert.equal(select([undefined,blank],1,'current-task'),undefined);
+  assert.equal(select([foreign],1,'current-task'),undefined);
+  assert.equal(foreign.draftFingerprint,'prior-task');
+});
+
 test('Chrome observes follow-up text from the nested bubble and keeps the outer turn identity',async()=>{
   const source=readFileSync(new URL('../../src/v2-chrome-worker.ts',import.meta.url),'utf8');
   const start=source.indexOf('async function pageOperation(');
