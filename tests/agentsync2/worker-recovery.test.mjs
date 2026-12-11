@@ -2,11 +2,62 @@
  // Not a Chrome/provider live smoke, and not an HTTP/server authorization test.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { WorkerExecutor, fingerprint } from '../../src/v2-worker-executor.ts';
 
 const url = 'https://chatgpt.com/c/fixture-worker';
 const client = {clientId:'client-1', installationId:'profile-1'};
 const lease = '2099-01-01T00:00:00Z';
+
+test('Chrome observes follow-up text from the nested bubble and keeps the outer turn identity',async()=>{
+  const source=readFileSync(new URL('../../src/v2-chrome-worker.ts',import.meta.url),'utf8');
+  const start=source.indexOf('async function pageOperation(');
+  const end=source.indexOf('async function inspect(',start);
+  assert.ok(start>=0&&end>start,'locate the isolated Chrome page operation');
+  const observation=stripTypeScriptTypes(source.slice(start,end));
+  const prompt='Coordinator reply for your report:\n\nReady for review.';
+  const element=(attributes={},extra={})=>({
+    dataset:{},getAttribute:name=>attributes[name]??null,hasAttribute:name=>name in attributes,
+    querySelectorAll:()=>[],getClientRects:()=>[{}],closest:()=>null,...extra,
+  });
+  const bubble=element({'data-user-message-bubble':'true'},{innerText:prompt});
+  const outer=element({'data-message-id':'follow-up-user'},{
+    dataset:{messageAuthorRole:'user'},innerText:prompt+'\nCopy message',
+    querySelectorAll:selector=>selector==='[data-user-message-bubble="true"]'?[bubble]:[],
+  });
+  const reply=element({'data-message-id':'follow-up-reply'},{
+    dataset:{messageAuthorRole:'assistant'},innerText:'Existing reply',
+  });
+  const composer=element({},{isContentEditable:true,innerText:''});
+  const voice=element({'aria-label':'Start voice'});
+  const document={
+    readyState:'complete',
+    querySelector:()=>null,
+    querySelectorAll:selector=>selector.startsWith('[data-message-author-role=')?[outer,reply]:
+      selector.startsWith('[data-testid="prompt-textarea"]')?[composer]:selector==='button'?[voice]:[],
+  };
+  const pageOperation=runInNewContext(observation+'\npageOperation',{
+    document,location:new URL(url),TextEncoder,crypto,HTMLTextAreaElement:class {},HTMLInputElement:class {},
+  });
+  const page=await pageOperation(url,null,lease);
+  assert.equal(page.latestUser,prompt);
+  assert.equal(page.latestUserId,'follow-up-user');
+  assert.equal(page.reply,'Existing reply');
+  assert.equal(page.replyId,'follow-up-reply');
+  assert.equal(page.replyAfterUser,true);
+  assert.equal(page.complete,true);
+
+  outer.getAttribute=()=>null;
+  const first=await pageOperation(url,null,lease);
+  assert.equal(first.latestUserId,'user-text-'+await fingerprint(prompt));
+  bubble.innerText='Another prompt at the same position.';
+  const second=await pageOperation(url,null,lease);
+  assert.equal(second.latestUserId,'user-text-'+await fingerprint(bubble.innerText));
+  assert.notEqual(first.latestUserId,second.latestUserId);
+  assert.equal(second.replyId,page.replyId);
+});
 const at = (seconds) => new Date(Date.UTC(2026,10,28,20,0,seconds)).toISOString();
 
 async function fixture(chatAction) {

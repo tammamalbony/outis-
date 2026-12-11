@@ -64,14 +64,17 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
       document.readyState==='complete'&&visible(composer())&&(voice()||sendReady())?
       (url==='https://chatgpt.com/'&&!nodes.length?'NEW':/^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+$/.test(url)?'IDLE':'UNKNOWN'):'UNKNOWN';
     // Do not truncate. If too large, capture is blocked instead of persisting a partial reply.
-    const latestUser=text(user),body=text(reply);
+    // The outer user turn can include controls and layout text. A single nested
+    // message bubble belongs to that same turn and provides the message body.
+    const bubbles=user?.querySelectorAll<HTMLElement>('[data-user-message-bubble="true"]');
+    const latestUser=text(bubbles?.length===1?bubbles[0]:user),body=text(reply);
     const complete=state==='IDLE'&&!!userId&&!!replyId&&!!reply&&!!user&&
       nodes.indexOf(reply)>nodes.indexOf(user)&&new TextEncoder().encode(body).length<=250_000;
     return {url,state,draft,latestUser:latestUser.length<=40_000?latestUser:'',
       latestUserId:userId,reply:complete?body:'',replyId,
       replyAfterUser:!!reply&&!!user&&nodes.indexOf(reply)>nodes.indexOf(user),complete,observedAt:new Date().toISOString()};
   };
-  const draftFingerprint=async(text:string)=>Array.from(
+  const fingerprintText=async(text:string)=>Array.from(
     new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),v=>v.toString(16).padStart(2,'0')
   ).join('');
   const editorText=(text:string)=>text.replace(/\r\n/g,'\n').replace(/\n{2,}/g,'\n');
@@ -79,9 +82,13 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   const draftMatches=(text:string)=>editorText(currentDraft())===editorText(text);
   if(prompt===null){
     const page=snapshot();
+    // ChatGPT virtualizes turns, so an ordinal can refer to a different message
+    // on the next read. Keep provider IDs, and bind the fallback to the full text.
+    if (/^user-turn-\d+$/.test(page.latestUserId)&&page.latestUser)
+      page.latestUserId='user-text-'+await fingerprintText(page.latestUser);
     if(!page.draft)return page;
     const verified=typeof expectedDraft==='string'&&draftMatches(expectedDraft)?expectedDraft:currentDraft();
-    return {...page,draftFingerprint:await draftFingerprint(verified)};
+    return {...page,draftFingerprint:await fingerprintText(verified)};
   }
   const before=snapshot();
   if(canonical()!==expected||!(Date.parse(expiresAt)>Date.now())||
@@ -105,7 +112,7 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
   if(draftOnly){
     if(canonical()!==expected||!draftMatches(prompt))
       throw new Error('Could not verify the recovery draft.');
-    return {...snapshot(),draftFingerprint:await draftFingerprint(prompt)};
+    return {...snapshot(),draftFingerprint:await fingerprintText(prompt)};
   }
   const deadline=Math.min(Date.now()+4000,Date.parse(expiresAt));
   while(Date.now()<deadline){

@@ -24,7 +24,7 @@ export interface WorkerJournal {
   url?: string;
   baselineUserId?: string;
   intendedAt?: string;
-  candidate?: {replyId: string; fingerprint: string; observedAt: string};
+  candidate?: {userId?: string; replyId: string; fingerprint: string; observedAt: string};
   submission?: SubmissionEvidence;
   capture?: RawCapture;
   receipt?: ResponseReceipt;
@@ -248,7 +248,7 @@ export class WorkerExecutor {
           return;
         }
         if(!matchesSentPrompt(page.latestUser)||!page.latestUserId||page.latestUserId===j.baselineUserId){
-          const detail=c.observeOnly
+          const detail=c.observeOnly||c.agentSlot==='A0'&&c.stage==='D_FOLLOW_UP'
             ? ` (prompt matches: ${matchesSentPrompt(page.latestUser)}, message ID present: ${!!page.latestUserId}, previous message: ${page.latestUserId===j.baselineUserId}, rendered length: ${page.latestUser.length})`
             : '';
           await report('Latest user message does not prove the recorded prompt was submitted.'+detail);return;
@@ -256,8 +256,8 @@ export class WorkerExecutor {
         const url=exactConversation(page.url);
         if(j.url!==home&&j.url!==url) throw new Error('Unexpected conversation navigation.');
         const hash=await fingerprint(page.reply);
-        if(!j.candidate||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
-          j.candidate={replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
+        if(!j.candidate||j.candidate.userId!==page.latestUserId||j.candidate.replyId!==page.replyId||j.candidate.fingerprint!==hash){
+          j.candidate={userId:page.latestUserId,replyId:page.replyId,fingerprint:hash,observedAt:page.observedAt};await save();return;
         }
         if(Date.parse(page.observedAt)-Date.parse(j.candidate.observedAt)<this.stableMs) return;
         if(j.phase==='ATTEMPTED'){
