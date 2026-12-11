@@ -3900,7 +3900,19 @@ def run(db, client, operation, body):
                 result[key] = value
             return result
         try:
-            packet = json.loads(normalize_copied_json(row["response_body"]), object_pairs_hook=unique_pairs)
+            raw = row["response_body"]
+            try:
+                packet = json.loads(normalize_copied_json(raw), object_pairs_hook=unique_pairs)
+            except json.JSONDecodeError:
+                # Desktop rich text exposes a quoted literal ending in a printed
+                # backslash escape as separate quote, text, slash and letter spans.
+                # Preserve the literal as JSON string content before strict parsing.
+                pattern = r'\r?\n"\r?\n([^\r\n"\\]+)\r?\n\\\r?\n([nrt])\r?\n"\r?\n'
+                restored, count = re.subn(pattern, lambda m: json.dumps(
+                    '"' + m[1] + chr(92) + m[2] + '"', ensure_ascii=False)[1:-1], raw)
+                if not count:
+                    raise
+                packet = json.loads(normalize_copied_json(restored), object_pairs_hook=unique_pairs)
         except (ValueError, RecursionError):
             raise Rejected("INVALID", "responseRef", "Planning response must be a single valid JSON object", 400) from None
         need(isinstance(packet, dict) and set(packet) == {"type", "payload"} and packet["type"] in ("TASK_LIST_SUBMITTED", "BLOCKER") and isinstance(packet["payload"], dict),

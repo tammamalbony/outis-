@@ -835,7 +835,7 @@ internal sealed class ProductionConversationRunner
 
         var serverPromptState = await PromptStateAsync(owned.WorkflowId, prompt.Reference);
         if (serverPromptState == "RESPONSE_CAPTURED" && checkpoint.Phase == DesktopPromptPhase.Prepared &&
-            owned.Slot == "PLANNING" && stage == DesktopPromptStage.A_INITIALIZE &&
+            owned.Slot == "PLANNING" && stage is (DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS) &&
             existingPrompt.ValueKind == JsonValueKind.Object &&
             !string.IsNullOrWhiteSpace(ReadRecoveryText(existingPrompt, "responseRef")))
         {

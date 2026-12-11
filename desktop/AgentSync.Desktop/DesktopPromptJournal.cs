@@ -159,7 +159,7 @@ internal sealed class DesktopPromptJournal
         lock (gate)
         {
             if (current.Phase != DesktopPromptPhase.Prepared || current.Command.Role != "PLANNING" ||
-                current.Command.Stage is not (DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.C_WORK) ||
+                current.Command.Stage is not (DesktopPromptStage.A_INITIALIZE or DesktopPromptStage.B_INSTRUCTIONS or DesktopPromptStage.C_WORK) ||
                 string.IsNullOrWhiteSpace(response) || string.IsNullOrWhiteSpace(responseRef))
                 throw new InvalidOperationException("Only a server-captured Planning response can be resumed without its local checkpoint.");
             var key = KeyFor(current.Command.CommandId, current.Command.PromptId);
@@ -346,6 +346,8 @@ internal static class DesktopPromptRecovery
         var text = value.Replace("\r\n", "\n").Replace('\r', '\n')
             .Replace("\n-\n--\n", "\n---\n")
             .Replace("\n#\n ", "\n# ");
+        // Desktop can expose the opening angle bracket of a placeholder as its own span.
+        text = Regex.Replace(text, @"\n<\n(?=[a-zA-Z][\w-]*>)", "<");
         text = Regex.Replace(text, @"\n([1-9])\n\.\n ", "\n$1. ");
         text = Regex.Replace(text, @"\n(?=[:,])", "");
         text = Regex.Replace(text, "(?<=[,:])\\n", "");
