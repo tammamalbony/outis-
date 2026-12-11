@@ -10,7 +10,7 @@ autoMerge: false
 
 # Feature 001 — Deliver and verify a release status file
 
-A release manager needs a one-line status file and independent evidence of delivery. Use the Desktop coordinator, the Chrome supervisor and assigned workers. Keep the implementation and all GitHub test activity in tammamalbony/AgentSyncTest. Select RETAIN so the operator can inspect the conversations.
+A release manager needs a one-line status file and independent evidence of delivery. Use the Desktop coordinator, the Chrome supervisor and assigned workers. Keep the implementation and all GitHub test activity in tammamalbony/AgentSyncTest. At workflow start, select the paired Chrome installation for the raghid profile and enter raghid as the profile label. Select RETAIN so the operator can inspect the conversations.
 
 ## Task 1 — Plan and check the release
 
