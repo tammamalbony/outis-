@@ -9,7 +9,7 @@ const client = {clientId:'client-1', installationId:'profile-1'};
 const lease = '2099-01-01T00:00:00Z';
 const at = (seconds) => new Date(Date.UTC(2026,10,28,20,0,seconds)).toISOString();
 
-async function fixture() {
+async function fixture(chatAction) {
   const command = {
     workflowId:'workflow-1',taskId:'task-1',roundId:'round-1',agentId:'agent-1',
     executionId:'exec-1',promptId:'prompt-1',conversationId:'chat-1',ownershipEpoch:1,
@@ -33,6 +33,7 @@ async function fixture() {
   const browser = {
     async prepare(){calls.push('prepare');return {tabId:1,url};},
     async observe(){calls.push('observe');return structuredClone(page);},
+    async findSubmitted(){calls.push('findSubmitted');return structuredClone(page);},
     async submit(){
       calls.push('send');
       if(submitError)throw new Error('simulated lost Send acknowledgment');
@@ -40,7 +41,9 @@ async function fixture() {
   };
   const server = {
     async authorize(){return structuredClone(grant);},
+    chatAction,
     async recordSubmission(_client,_cmd,evidence){calls.push(evidence.state);},
+    async reconcileSubmission(){calls.push('reconcile');},
     async reportRecovery(_client,_cmd,evidence){recovery.push(evidence);},
     async storeResponse(_client,_cmd,capture,key){
       calls.push('store:'+key);
@@ -63,6 +66,31 @@ async function fixture() {
       state:'IDLE',reply:'complete reply',replyId:'r1',replyAfterUser:true,complete:true,observedAt:at(seconds)};},
   };
 }
+
+test('expired A0 instructions capture the existing rendered reply without sending',async()=>{
+  const f=await fixture(async (_client,_command,_observation,key)=>{
+    assert.match(key, /:capture-decision/);
+    return 'CAPTURE_RESPONSE';
+  });
+  const prompt='AgentSync instructions\n\nWait for the task.';
+  Object.assign(f.command,{agentSlot:'A0',stage:'B_INSTRUCTIONS',prompt,promptFingerprint:await fingerprint(prompt)});
+  await f.journal.put({command:structuredClone(f.command),phase:'ATTEMPTED',tabId:1,url,baselineUserId:'u0'});
+  Object.assign(f.command,{ownershipEpoch:2,observeOnly:true,serverPromptState:'RECONCILING'});
+  f.setGrant({ownershipEpoch:2,maySubmit:false});
+  f.response(2);
+  f.setPage({latestUser:'AgentSync instructionsWait for the task.',draft:true,draftFingerprint:f.command.promptFingerprint});
+  await f.step();
+  assert.equal(f.count('send'),0);
+  assert.equal(f.count('reconcile'),0);
+  f.setPage({draft:false,draftFingerprint:undefined});
+  await f.step();
+  f.setPage({observedAt:at(4)});
+  await f.step();
+  assert.equal(await f.phase(),'ACCEPTED');
+  assert.equal(f.count('reconcile'),1);
+  assert.equal(f.count('accept'),1);
+  assert.equal(f.count('send'),0);
+});
 
 test('worker instructions keep the assignment available until work begins',async()=>{
   const f=await fixture();

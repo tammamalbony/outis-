@@ -89,9 +89,18 @@ export class WorkerExecutor {
     try {
       if(await fingerprint(c.prompt)!==c.promptFingerprint) throw new Error('Prompt fingerprint mismatch.');
       let j=await this.journal.get(c.promptId);
-      if(j && commandIdentity(j.command)!==commandIdentity(c)) throw new Error('Conflicting prompt replay; do not operate chat.');
+      if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==exactConversation(j.url))
+        throw new Error('Conflicting provider URL on replay.');
+      if(j && commandIdentity(j.command)!==commandIdentity(c)){
+        const recoverInstructions=c.observeOnly&&c.stage==='B_INSTRUCTIONS'&&c.agentSlot==='A0'&&
+          c.serverPromptState==='RECONCILING'&&j.phase!=='ACKED'&&j.command.ownershipEpoch<c.ownershipEpoch&&
+          commandIdentity({...j.command,ownershipEpoch:c.ownershipEpoch})===commandIdentity(c);
+        if(recoverInstructions){
+          j={command:c,phase:'ATTEMPTED',url:c.conversationUrl,baselineUserId:j.baselineUserId};
+        }else throw new Error('Conflicting prompt replay; do not operate chat.');
+        await this.journal.put(j);
+      }
       if(j?.phase==='ACKED') return;
-      if(j?.url && c.conversationUrl && j.url!==home && exactConversation(c.conversationUrl)!==j.url) throw new Error('Conflicting provider URL on replay.');
       // A following server command proves that the prior structured transition
       // committed, even if the browser journal was interrupted before its ACK write.
       if(c.stage==='B_INSTRUCTIONS'||c.stage==='E_FINISH'||c.stage==='C_WORK'||c.stage==='D_FOLLOW_UP'){
@@ -114,6 +123,11 @@ export class WorkerExecutor {
       if(serverHasSendIntent&&['PREPARED','OPENING','INTENDED'].includes(j.phase)){
         j.phase='ATTEMPTED';await this.journal.put(j);
       }
+      // ChatGPT can collapse line breaks in a rendered instructions message.
+      // Compare all other characters against the durable prompt in this recovery only.
+      const matchesSentPrompt=(text:string)=>sameText(text,c.prompt)||(
+        c.observeOnly&&c.agentSlot==='A0'&&c.stage==='B_INSTRUCTIONS'&&
+        text.replace(/\r?\n/g,'')===c.prompt.replace(/\r?\n/g,''));
       const save=async()=>{await this.journal.put(j!);};
       const authorize=async(action:'submit'|'observe')=>{
         const g=await this.server.authorize(client,c,action);assertGrant(c,g,action);
@@ -207,7 +221,7 @@ export class WorkerExecutor {
             throw new Error('Server did not authorize response monitoring.');
         }
         if(page.state==='BLOCKED'){await report('Provider blocked the conversation; legitimate access must be restored.');return;}
-        if(c.stage==='B_INSTRUCTIONS'&&serverHasSendIntent&&c.serverPromptState!=='SUBMITTED'&&
+        if(!c.observeOnly&&c.stage==='B_INSTRUCTIONS'&&serverHasSendIntent&&c.serverPromptState!=='SUBMITTED'&&
           page.state==='IDLE'&&page.draftFingerprint===c.promptFingerprint&&page.complete&&page.replyAfterUser&&
           !sameText(page.latestUser,c.prompt)){
           const responseFingerprint=await fingerprint(page.reply);
@@ -233,8 +247,11 @@ export class WorkerExecutor {
           if(j.candidate){delete j.candidate;await save();}
           return;
         }
-        if(!sameText(page.latestUser,c.prompt)||!page.latestUserId||page.latestUserId===j.baselineUserId){
-          await report('Latest user message does not prove the recorded prompt was submitted.');return;
+        if(!matchesSentPrompt(page.latestUser)||!page.latestUserId||page.latestUserId===j.baselineUserId){
+          const detail=c.observeOnly
+            ? ` (prompt matches: ${matchesSentPrompt(page.latestUser)}, message ID present: ${!!page.latestUserId}, previous message: ${page.latestUserId===j.baselineUserId}, rendered length: ${page.latestUser.length})`
+            : '';
+          await report('Latest user message does not prove the recorded prompt was submitted.'+detail);return;
         }
         const url=exactConversation(page.url);
         if(j.url!==home&&j.url!==url) throw new Error('Unexpected conversation navigation.');
@@ -257,16 +274,17 @@ export class WorkerExecutor {
         }
         j.capture={body:page.reply,fingerprint:hash,providerMessageId:page.replyId,capturedAt:page.observedAt};
         const captureAction=await this.server.chatAction(client,c,{identityMatched,idle:true,responseStable:true,
-          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture-decision');
+          lastPromptFingerprint:c.promptFingerprint,responseFingerprint:hash,providerMessageId:page.replyId},c.promptId+':capture-decision'+(c.observeOnly?':'+c.ownershipEpoch:''));
         if(captureAction!=='CAPTURE_RESPONSE')throw new Error('Server did not authorize response capture.');
         j.phase='CAPTURED';await save();
       }
       if(j.phase==='CAPTURED'){
         await authorize('observe');
-        const receipt=await this.server.storeResponse(client,c,j.capture!,c.promptId+':response');
+        const responseKey=c.observeOnly?c.promptId+':recovered:'+c.ownershipEpoch:c.promptId;
+        const receipt=await this.server.storeResponse(client,c,j.capture!,responseKey+':response');
         if(!receipt.responseRef||receipt.fingerprint!==j.capture!.fingerprint) throw new Error('Response receipt mismatch.');
         j.receipt=receipt;await save();
-        await this.server.acceptResponse(client,c,receipt,c.promptId+':accept');
+        await this.server.acceptResponse(client,c,receipt,responseKey+':accept');
         j.phase='ACCEPTED';await save();
       }
       if(j.phase==='ACCEPTED'){

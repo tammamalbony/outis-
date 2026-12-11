@@ -1200,7 +1200,9 @@ def chat_action_operation(db, client, body):
                 # prompt and a stable idle response are sufficient to capture that
                 # existing turn; no new send is authorized here.
                 action = "CAPTURE_RESPONSE"
-            elif safe_previous_turn and submitted_action and not db.execute(
+            elif safe_previous_turn and submitted_action and not db.execute("""SELECT 1 FROM v2_commands
+                    WHERE workflow_id=? AND client_id=? AND kind='A0_TASK_HANDOFF'
+                        AND json_extract(body,'$.observeOnlyPromptId')=?""", (w["id"], client["id"], p["id"])).fetchone() and not db.execute(
                     "SELECT 1 FROM v2_chat_actions WHERE prompt_id=? AND action='SUBMIT_PROMPT_NOT_DELIVERED'",
                     (p["id"],)).fetchone():
                 # The chat is still exactly on its server-captured previous turn. Preserve
@@ -2980,6 +2982,23 @@ def prepared_coordinator(db, command, payload, state, client_id):
          payload.get("ownershipEpoch"), verified_reference, time.time())).fetchone()
 
 
+def expired_a0_instructions(db, command, payload, state, client_id):
+    """Find an attempted A0 instructions prompt whose existing turn must be observed."""
+    if command["acked"] or command["kind"] != "A0_TASK_HANDOFF" or state != "EXECUTING_TASKS":
+        return None
+    return db.execute("""SELECT c.id,c.epoch,p.id AS prompt_id
+        FROM v2_conversations c JOIN v2_agents a ON a.id=c.agent_id AND a.workflow_id=c.workflow_id
+        JOIN v2_tasks t ON t.id=? AND t.workflow_id=c.workflow_id
+        JOIN v2_prompts p ON p.conversation_id=c.id AND p.workflow_id=c.workflow_id AND p.task_id=t.id
+        WHERE c.id=? AND c.workflow_id=? AND c.client_id=? AND c.agent_id=?
+            AND c.epoch=? AND c.expires<? AND c.provider_ref IS NOT NULL
+            AND a.slot='A0' AND a.state='INITIALIZED' AND t.state='ACTIVE'
+            AND p.stage='B_INSTRUCTIONS' AND p.state IN ('SUBMISSION_PENDING','SUBMITTED','RECONCILING')
+        ORDER BY p.rowid DESC LIMIT 1""",
+        (payload.get("taskId"), payload.get("conversationId"), command["workflow_id"],
+         client_id, payload.get("agentId"), payload.get("ownershipEpoch"), time.time())).fetchone()
+
+
 def claim_initialization(db, client, body):
     fields(body, ("workflowId", "commandId", "expectedVersion", "idempotencyKey"))
     w = member(db, client, body["workflowId"])
@@ -3004,6 +3023,19 @@ def claim_initialization(db, client, body):
                    (time.time() + limit("LEASE_SECONDS", 600), prepared["id"]))
         w = bump(db, w, client, "PREPARED_COORDINATOR_RESUMED", {"commandId": command["id"]})
         return {"version": w["version"], "ownershipEpoch": prepared["epoch"]}
+    instructions = expired_a0_instructions(db, command, payload, w["state"], client["id"])
+    if instructions:
+        need(not dispatch_paused(db), "workflowId", "All workflows are paused", "CONFLICT", 409)
+        epoch = instructions["epoch"] + 1
+        payload.update(ownershipEpoch=epoch, observeOnlyPromptId=instructions["prompt_id"])
+        db.execute("UPDATE v2_conversations SET epoch=?,expires=? WHERE id=?",
+                   (epoch, time.time() + limit("LEASE_SECONDS", 600), instructions["id"]))
+        db.execute("UPDATE v2_prompts SET state='RECONCILING' WHERE id=?", (instructions["prompt_id"],))
+        db.execute("UPDATE v2_commands SET body=? WHERE id=?", (encoded(payload), command["id"]))
+        w = bump(db, w, client, "A0_INSTRUCTIONS_RECOVERY_CLAIMED",
+                 {"commandId": command["id"], "conversationId": instructions["id"],
+                  "promptId": instructions["prompt_id"], "ownershipEpoch": epoch})
+        return {"version": w["version"], "ownershipEpoch": epoch}
     conversation = unused_initialization(db, command, payload, w["state"], client["id"])
     need(conversation, "commandId", "Expired unused initialization required", "CONFLICT", 409)
     epoch = conversation["epoch"] + 1
@@ -4164,14 +4196,17 @@ def run(db, client, operation, body):
             lease_valid = not conv or (conv["expires"] >= time.time() and payload.get("ownershipEpoch") == conv["epoch"])
             reclaimable = (not paused and not history and eligible and not lease_valid and
                            (kind == "A0_COORDINATOR_REPLY" or unused_initialization(db, c, payload, state, client["id"]) is not None
-                            or prepared_coordinator(db, c, payload, state, client["id"]) is not None))
+                            or prepared_coordinator(db, c, payload, state, client["id"]) is not None
+                            or expired_a0_instructions(db, c, payload, state, client["id"]) is not None))
             automatic = (client["kind"] == "DESKTOP" and
                          (kind in ("PREPARE_TASK_LIST", "COORDINATOR_REPOSITORY_SETUP", "COORDINATOR_A0_REPORT", "EXECUTION_DECISION", "DESKTOP_A0_PLAN", "DESKTOP_A0_REVIEW", "DESKTOP_A0_CLOSEOUT") or
                           kind == "CLEANUP_CONVERSATION" and bool(payload.get("taskId")) and payload.get("operation") == "ARCHIVE"))
+            next_stage = chrome_command_stage(db, kind, payload)
+            observe_only = payload.get("observeOnlyPromptId") and next_stage == "B_INSTRUCTIONS"
             commands.append({"commandId": c["id"], "workflowId": c["workflow_id"], "kind": kind, "payload": payload,
-                             "nextStage": chrome_command_stage(db, kind, payload),
+                             "nextStage": next_stage,
                              "automaticDispatch": bool(automatic and not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or reclaimable or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped)),
-                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
+                             "acknowledged": bool(c["acked"]), "dispatchAllowed": not observe_only and not paused and not history and eligible and cleanup_dispatch_allowed and not c["acked"] and (lease_valid or kind == "COORDINATOR_A0_REPORT" or kind == "CLEANUP_CONVERSATION" and scoped),
                              "currentOwnershipEpoch": conv["epoch"] if conv else None,
                              "reclaimable": reclaimable})
             if conversation_id and not history:

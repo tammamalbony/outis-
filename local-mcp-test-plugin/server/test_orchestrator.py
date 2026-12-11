@@ -68,7 +68,7 @@ class FoundationTests(unittest.TestCase):
         agent = self.status(wid)["agents"][0]
         corr = {k: agent[k] for k in ("agentId", "conversationId", "ownershipEpoch")}
         evidence = self.mutate(wid, "record", kind="EVIDENCE", content="Observed exact fixture chat")
-        self.mutate(wid, "conversation", **corr, verifiedProviderReference="fixture:" + wid, evidenceRef=evidence["ref"])
+        self.mutate(wid, "conversation", **corr, verifiedProviderReference="desktop-title:AgentSync " + wid + " PLANNING", evidenceRef=evidence["ref"])
         return corr
 
     def prepare(self, wid, corr, stage, actor=None, prompt_content=None):
@@ -82,6 +82,9 @@ class FoundationTests(unittest.TestCase):
         pc, payload = self.prepare(wid, corr, stage, actor, prompt_content)
         self.message(wid, "PROMPT_SUBMISSION", payload, pc, actor)
         self.message(wid, "PROMPT_SUBMISSION", {**payload, "submissionState": "CONFIRMED"}, pc, actor)
+        return self.capture_response(wid, pc, stage, actor, content)
+
+    def capture_response(self, wid, pc, stage, actor, content):
         response = self.mutate(wid, "record", actor, kind="RESPONSE", content=content if content is not None else "Captured " + stage, correlation=pc)
         self.message(wid, "AGENT_RESPONSE",
                      {"promptId": pc["promptId"], "agentId": pc["agentId"], "conversationId": pc["conversationId"],
@@ -115,7 +118,7 @@ class FoundationTests(unittest.TestCase):
 
     def ready_planning(self, wid):
         corr = self.planning(wid)
-        pc = self.capture(wid, corr, "A_INITIALIZE")
+        pc = self.capture(wid, corr, "A_INITIALIZE", content="done")
         self.message(wid, "INITIALIZATION_ACK", {"agentId": corr["agentId"], "conversationId": corr["conversationId"],
                      "acknowledgedIdentity": True, "waitConfirmed": True}, pc)
         pc = self.capture(wid, corr, "B_INSTRUCTIONS")
@@ -678,8 +681,33 @@ class FoundationTests(unittest.TestCase):
                              "acknowledgedIdentity": True, "waitConfirmed": True}, init, paired)
             self.assertEqual(self.accept_chrome_ack(wid, init, paired)["type"], "INITIALIZATION_ACK")
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "B_INSTRUCTIONS")
-            instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired,
-                content='{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"supervisor-1","ready":true}}')
+            instructions_reply = '{"type":"INSTRUCTIONS_ACK","payload":{"instructionVersion":"supervisor-1","ready":true}}'
+            if pass_number == 1:
+                instructions, submission = self.prepare(wid, chrome, "B_INSTRUCTIONS", paired)
+                self.message(wid, "PROMPT_SUBMISSION", submission, instructions, paired)
+                with v2.transaction(self.path) as db:
+                    db.execute("UPDATE v2_conversations SET expires=0 WHERE id=?", (chrome["conversationId"],))
+                expired = pending(paired, "A0_TASK_HANDOFF")
+                self.assertTrue(expired["reclaimable"])
+                self.assertFalse(expired["dispatchAllowed"])
+                reclaimed = self.mutate(wid, "claim_initialization", paired, commandId=command["commandId"])
+                self.assertEqual(reclaimed["ownershipEpoch"], chrome["ownershipEpoch"] + 1)
+                recovered = pending(paired, "A0_TASK_HANDOFF")
+                self.assertEqual(recovered["payload"]["observeOnlyPromptId"], instructions["promptId"])
+                self.assertFalse(recovered["dispatchAllowed"])
+                with self.assertRaisesRegex(v2.Rejected, "Stale owner epoch"):
+                    self.message(wid, "PROMPT_SUBMISSION", submission, instructions, paired)
+                chrome["ownershipEpoch"] = instructions["ownershipEpoch"] = reclaimed["ownershipEpoch"]
+                with self.assertRaises(v2.Rejected):
+                    self.message(wid, "PROMPT_SUBMISSION", submission, instructions, paired)
+                observed = self.mutate(wid, "record", paired, kind="EVIDENCE", content="Observed existing A0 turn")
+                receipt = self.message(wid, "RECOVERY_REPORT", {
+                    "scope": "PROMPT", "action": "SUBMISSION_CONFIRMED", "outcome": "RECONCILED",
+                    "evidenceRefs": [observed["ref"]], "retryAllowed": False}, instructions, paired)
+                self.assertEqual(receipt["promptState"], "SUBMITTED")
+                self.capture_response(wid, instructions, "B_INSTRUCTIONS", paired, instructions_reply)
+            else:
+                instructions = self.capture(wid, chrome, "B_INSTRUCTIONS", paired, content=instructions_reply)
             self.assertEqual(self.accept_chrome_ack(wid, instructions, paired)["type"], "INSTRUCTIONS_ACK")
             self.assertEqual(pending(paired, "A0_TASK_HANDOFF")["nextStage"], "C_WORK")
             a0_work = self.capture(wid, chrome, "C_WORK", paired)

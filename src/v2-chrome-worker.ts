@@ -38,7 +38,8 @@ async function pageOperation(expected:string, prompt:string|null, expiresAt:stri
     const body=(e?.innerText||e?.textContent||'').trim();
     if(role(e)!=='user')return body;
     const toggle=Array.from(e?.querySelectorAll<HTMLElement>('button,[role="button"]')??[])
-      .map(button=>button.innerText.trim())
+      .flatMap(button=>[button.innerText,button.getAttribute('aria-label'),button.textContent])
+      .map(label=>label?.trim()??'')
       .find(label=>/^Show (?:more|less)$/.test(label)&&body.endsWith('\n'+label));
     return toggle?body.slice(0,-toggle.length).trimEnd():body;
   };

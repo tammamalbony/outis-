@@ -24,6 +24,7 @@ export interface Correlation {
 }
 export interface PromptCommand extends Correlation {
   serverPromptState?: string;
+  observeOnly?: boolean;
   commandId: string;
   ownerClientId: string;
   stateVersion: number;

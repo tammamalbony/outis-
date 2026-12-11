@@ -216,6 +216,7 @@ export const v2HttpPort:WorkerServerPort={
       let ready:PromptCommand;
       if(current){const record=await readRecord(c,baseCommand.workflowId,'PROMPT',baseCommand.promptId);
         baseCommand.serverPromptState=typeof current.state==='string'?current.state:undefined;
+        baseCommand.observeOnly=payload.observeOnlyPromptId===baseCommand.promptId;
         baseCommand.prompt=string(record.content);baseCommand.promptFingerprint=string(record.fingerprint);ready=baseCommand;
       }else{
         if(row.dispatchAllowed!==true)continue;
@@ -277,7 +278,7 @@ export const v2HttpPort:WorkerServerPort={
         s.dispatchPaused!==true&&s.state==='EXECUTING_TASKS'&&prepared&&row.workflowId===command.workflowId&&row.currentOwnershipEpoch===command.ownershipEpoch;
     }
     if(!row||row.workflowId!==command.workflowId||
-      (action==='submit'&&row.dispatchAllowed!==true&&!decisionGrant)||
+      (action==='submit'&&(object(row.payload).observeOnlyPromptId===command.promptId||row.dispatchAllowed!==true&&!decisionGrant))||
       (action==='observe'&&row.currentOwnershipEpoch!==command.ownershipEpoch))throw new Error('Server command is not authorized for this action.');
     const key=leaseKey(command.commandId,command.ownershipEpoch);
     const lease=await mutate(c,'lease',key,{workflowId:command.workflowId,agentId:command.agentId,conversationId:command.conversationId,
@@ -286,7 +287,7 @@ export const v2HttpPort:WorkerServerPort={
     const conv=array(s.ownedConversations).map(object).find(v=>v.conversationId===command.conversationId);
     const registered=typeof conv?.providerReference==='string'?conv.providerReference:undefined;
     return {commandId:command.commandId,ownerClientId:command.ownerClientId,ownershipEpoch:version(lease.ownershipEpoch),stateVersion:version(lease.version),
-      leaseExpiresAt:expiresAt,maySubmit:valid&&(row.dispatchAllowed===true||decisionGrant),mayObserve:valid,
+      leaseExpiresAt:expiresAt,maySubmit:valid&&object(row.payload).observeOnlyPromptId!==command.promptId&&(row.dispatchAllowed===true||decisionGrant),mayObserve:valid,
       ...(registered?{conversationUrl:registered}:{})};
   },
   async chatAction(client,command,observation,key){
@@ -312,7 +313,7 @@ export const v2HttpPort:WorkerServerPort={
   },
   async reconcileSubmission(client,command,evidence){
     const c=await credential(client);
-    const key=command.promptId+':verified-existing-turn';
+    const key=command.promptId+':verified-existing-turn'+(command.observeOnly?':'+command.ownershipEpoch:'');
     const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({
       ...evidence,promptFingerprint:command.promptFingerprint,stable:true,
     }),key+':evidence');
@@ -348,6 +349,7 @@ export const v2HttpPort:WorkerServerPort={
       responseRef:receipt.responseRef,ownershipEpoch:command.ownershipEpoch,idempotencyKey:key+':server-result'});
   },
   async reportRecovery(client,command,observation:RecoveryObservation,key){
+    if(command.observeOnly)key+=':epoch:'+command.ownershipEpoch;
     const c=await credential(client);const evidenceRef=await recordEvidence(c,command.workflowId,JSON.stringify({action:observation.action,outcome:observation.outcome,
       evidence:observation.evidence.slice(0,1000),retryAllowed:false}),key+':evidence');
     if(observation.outcome==='UNCERTAIN'||observation.outcome==='BLOCKED'){
